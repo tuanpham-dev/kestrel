@@ -5,6 +5,35 @@ separate computer. It brings its own runtime to run Linux programs, its own Wayl
 desktop in an Android window, and a Mesa build that uses the device's Adreno GPU. You pick a distribution
 (Debian, Ubuntu, Fedora or Arch) and a desktop in the app, and it downloads, checks and installs the system for you.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="screenshots/tablet-home.jpg" alt="Kestrel home screen with four Linux systems"></td>
+    <td width="50%"><img src="screenshots/tablet-kde-desktop.jpg" alt="KDE Plasma desktop with Konsole and Dolphin"></td>
+  </tr>
+  <tr>
+    <td>The home screen with four systems: Debian XFCE, Debian KDE Plasma, Fedora GNOME and Arch Linux XFCE (light theme).</td>
+    <td>Debian with KDE Plasma on a tablet: Konsole and the Dolphin file manager, drawn on the Adreno GPU.</td>
+  </tr>
+  <tr>
+    <td><img src="screenshots/tablet-kde-pc-keyboard.jpg" alt="PC keyboard over the KDE Plasma desktop"></td>
+    <td><img src="screenshots/supertux-game-layout.jpg" alt="Game layout over SuperTux"></td>
+  </tr>
+  <tr>
+    <td>The PC keyboard, with Esc, F-keys, Ctrl, Alt and Super.</td>
+    <td>SuperTux with the Game layout: a stick, face buttons and shoulder keys mapped to keyboard keys.</td>
+  </tr>
+  <tr>
+    <td><img src="screenshots/supertux-game-layout-edit.jpg" alt="Game layout in Edit mode over SuperTux with the stick selected"></td>
+    <td align="center"><img src="screenshots/phone-desktop.jpg" alt="XFCE desktop on a phone in portrait" width="220"></td>
+  </tr>
+  <tr>
+    <td>Edit mode: move, resize or remap each control, and keep a layout per game.</td>
+    <td>Debian XFCE on a phone (Galaxy Note10+, portrait).</td>
+  </tr>
+</table>
+
 ## Supported devices
 
 - Android 12 (API 31) or later, on a 64-bit ARM (arm64) device.
