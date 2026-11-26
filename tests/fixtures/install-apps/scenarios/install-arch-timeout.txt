@@ -1,0 +1,17 @@
+# Arch Linux: no answer in time; the wait is shortened for the test.
+#env KESTREL_INSTALL_APPS_SIZE_WAIT=1
+list list-arch.txt
+watch 0 distro\tarch\tArch Linux
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp
+  delay 30
+  out 640000000 900000000 exact
+@wait-idle
+@click gimp Install
+@expect-dialog Checking the size
+@expect-dialog-button !Install
+@expect-dialog Arch Linux also updates the system with every install. The size could not be worked out.
+@expect-dialog-button Install
+@click-dialog Install

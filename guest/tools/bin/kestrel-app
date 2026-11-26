@@ -1,0 +1,1328 @@
+#!/bin/sh
+# kestrel-app: Kestrel's list of installable apps (guest/tools/share/apps) and the root-only steps
+# kestrel-desktopd takes for each of them. One definition per app, read by this program and by the
+# Kestrel app.
+#
+#   kestrel-app list [--full]        ID<TAB>STATE<TAB>NAME for every app, in ORDER's order; --full adds CATEGORY, ICON (the icon
+#                                    file's path, empty when there is none) and LINE (the app's line; on Arch Linux it ends with
+#                                    " · Also updates the system"): the Install apps window reads the list this way
+#   kestrel-app check ID             prints the state; exit status 0 for "installed"
+#   kestrel-app install ID ID...     two or more apps as one operation (the page's Select mode); prints each app's result at
+#                                    the end; needs a Linux that was started after this version (its installer announces it)
+#   kestrel-app install|patch ID | remove [-y] ID    the same operation as the Install apps page (Linux must be running):
+#                                    the request (with a token of its own) goes to kestrel-desktopd's pipe and the progress is
+#                                    printed; exit status 0 when done; Ctrl-C cancels a download, a second one stops waiting
+#                                    (KESTREL_APP_IDLE=SECONDS, KESTREL_APP_FIRST=SECONDS: the two waits of an unanswered request)
+#   kestrel-app size ID...           1 to 15 apps: what installing them would download, asked of the installer (Linux must be running);
+#                                    prints "DOWNLOAD+APPROX INSTALLED exact|about" (bytes); KESTREL_APP_SIZE_WAIT=SECONDS (200)
+#   kestrel-app plan-remove ID       what removing the app would remove: prints "ok N" (N packages) or "refused PKG...", exit status 1
+#   kestrel-app watch                one line per change of the installer's state, for a window (tab separated, see watch_lines);
+#                                    never writes; ends when its reader has gone (KESTREL_APP_WATCH_TICK, KESTREL_APP_WATCH_ONCE=1)
+#   kestrel-app cancel               stops the running download of an app or a selection, whoever started it
+#   STATE: unavailable (no package here) | missing | unpatched (installed, Kestrel's options not applied) | installed
+# Steps for kestrel-desktopd and the session (root; they act only on catalog ids and the catalog's files):
+#   __pkgs ID                        the packages of ID on this distribution (a query, no root needed)
+#   __repo-setup ID | __repo-remove ID     the vendor repository entry and key (recipes in share/apps/*.sh)
+#   __repo-present ID                exit 0 when the app has no repository here or its entry is there (a query)
+#   __approx ID                      the catalog's approximate download in bytes (approx.<distribution>), 0 when absent (a query)
+#   __sizeinfo ID...                 per id: ID STATE PRESENT(0|1) APPROX_BYTES PKG... (queries, one call; PKG empty when unavailable)
+#   __patch ID | __unpatch ID        Kestrel's options for the app (options file or wrapper)
+#   __plan-remove ID                 prints "ok PKG..." (what a removal removes) or "refused PKG..."; changes nothing
+#   __refresh                        re-applies patches, drops those of removed apps and half-done repository entries
+#   __setup                          Ubuntu: snapd pin and Mozilla's repository (files only, no network); __mesa-dpkg's file
+#   __mesa-dpkg                      Debian, Ubuntu: dpkg skips /opt/kestrel/mesa while the app's Mesa is mounted there
+#   __distro                         debian | ubuntu | fedora | arch
+#   catalog [--hash]                 "built-in SERIAL" or "downloaded SERIAL" (which list this run reads); --hash: the content
+#                                    hash recorded with the serial (line 2 of SERIAL)
+# The catalog folder, resolved once per run to its physical path:
+#   1. KESTREL_APP_TEST=1 and KESTREL_APP_CAT=DIR: DIR
+#   2. KESTREL_APP_CATALOG=DIR (kestrel-desktopd sets it once per request, so every step of a request reads one catalog):
+#      only /opt/kestrel/catalog/store/N or /opt/kestrel/tools/share/apps-builtin, with an ORDER file, that already is its
+#      own physical path; anything else is ignored
+#   3. the first of ../share/apps, ../share/apps-builtin, /opt/kestrel/tools/share/apps-builtin that has an ORDER file
+#      (in the tools bundle share/apps is a link to the chosen catalog, share/apps-builtin is the one in the APK)
+# Catalog files: ORDER, ID.app, SERIAL, RECIPES (repository recipe, script, key files), flags.sh, keys/, icons/. A key of ID.app
+# no reader knows is ignored. Two keys are read here: "needs N" (the engine level this program has must be at least N, read from
+# ../share/catalog-engine or ../CATALOG_ENGINE, 1 when neither is there: a higher entry is neither listed nor valid) and
+# "retired 1" (list shows it only while it is installed or unpatched; install refuses it, __pkgs only while it is not installed: "ID is no longer offered").
+# Test switches, honoured only with KESTREL_APP_TEST=1: KESTREL_APP_ROOT=DIR prefixes every system path,
+# KESTREL_APP_FAKE_PM=DIR answers the package manager's queries from files (see tools/test-kestrel-app.sh),
+# KESTREL_APP_GPG=NAME names the gpg program, KESTREL_APP_RPM=NAME the rpm program (none by default),
+# KESTREL_APP_SETS=FILE is desktop-sets.tsv.
+set -eu
+LC_ALL=C
+export LC_ALL
+
+TEST=
+R=
+FAKEPM=
+GPG=gpg
+RPM=rpm
+if [ "${KESTREL_APP_TEST:-}" = 1 ]; then
+    TEST=1
+    R=${KESTREL_APP_ROOT:-}
+    FAKEPM=${KESTREL_APP_FAKE_PM:-}
+    GPG=${KESTREL_APP_GPG:-gpg}
+    RPM=${KESTREL_APP_RPM:-}
+else
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+fi
+export PATH
+here=$(cd "$(dirname "$0")" && pwd)
+
+CAT=
+PINIGN=
+CATFIXED=
+if [ -n "$TEST" ] && [ -n "${KESTREL_APP_CAT:-}" ]; then
+    CAT=$KESTREL_APP_CAT
+    CATFIXED=1
+elif [ -n "${KESTREL_APP_CATALOG:-}" ]; then
+    # (the two allowed paths are under $R in test mode, so the real checks can be tested; $R is empty otherwise)
+    case $KESTREL_APP_CATALOG in
+        "$R"/opt/kestrel/catalog/store/*[!0-9]*|"$R"/opt/kestrel/catalog/store/) ;;
+        "$R"/opt/kestrel/catalog/store/[0-9]*|"$R"/opt/kestrel/tools/share/apps-builtin)
+            if [ -f "$KESTREL_APP_CATALOG/ORDER" ] && [ "$(cd "$KESTREL_APP_CATALOG" 2>/dev/null && pwd -P)" = "$KESTREL_APP_CATALOG" ]; then
+                CAT=$KESTREL_APP_CATALOG
+                CATFIXED=1
+            fi ;;
+    esac
+    [ -n "$CAT" ] || PINIGN=$KESTREL_APP_CATALOG
+fi
+if [ -z "$CAT" ]; then
+    for d in "$here/../share/apps" "$here/../share/apps-builtin" /opt/kestrel/tools/share/apps-builtin; do
+        [ -f "$d/ORDER" ] && { CAT=$d; break; }
+    done
+fi
+[ -f "$CAT/ORDER" ] || { echo "kestrel-app: Kestrel's app list is missing" >&2; exit 1; }
+CAT=$(cd "$CAT" && pwd -P)
+# the project's own folder (a checkout) and the tools bundle's apps-builtin are the built-in catalog
+OWN=
+[ -L "$here/../share/apps" ] || OWN=$(cd "$here/../share/apps" 2>/dev/null && pwd -P) || OWN=
+case $CAT in */apps-builtin) CATKIND=built-in ;; *) if [ -n "$OWN" ] && [ "$CAT" = "$OWN" ]; then CATKIND=built-in; else CATKIND=downloaded; fi ;; esac
+CATSERIAL=$(sed -n 1p "$CAT/SERIAL" 2>/dev/null) || CATSERIAL=
+case $CATSERIAL in ''|*[!0-9]*) CATSERIAL=0 ;; esac
+# the engine level of the tools this program belongs to
+LEVEL=
+for lf in "$here/../share/catalog-engine" "$here/../CATALOG_ENGINE"; do
+    [ -f "$lf" ] && { LEVEL=$(sed -n 1p "$lf"); break; }
+done
+case $LEVEL in ''|*[!0-9]*) LEVEL=1 ;; esac
+STATE_DIR=$R/var/lib/kestrel/apps
+
+usage() {
+    echo "usage: kestrel-app list [--full] | check ID | install ID... | patch ID | remove [-y] ID | size ID... | plan-remove ID | watch | cancel" >&2
+    exit 2
+}
+
+# the distribution, as desktop-sets.tsv names it (the mapping of kestrel-desktopd's distro_key):
+# debian, ubuntu, fedora, arch (Arch Linux ARM's ID is archarm)
+distro_key() {
+    ( ID= ID_LIKE=
+      [ -r "$R/etc/os-release" ] && . "$R/etc/os-release"
+      case " $ID $ID_LIKE " in
+          *" ubuntu "*) echo ubuntu ;;
+          *" debian "*) echo debian ;;
+          *" fedora "*) echo fedora ;;
+          *" arch "*|*" archarm "*) echo arch ;;
+          *) if command -v apt-get >/dev/null 2>&1; then echo debian
+             elif command -v dnf5 >/dev/null 2>&1 || command -v dnf >/dev/null 2>&1; then echo fedora
+             elif command -v pacman >/dev/null 2>&1; then echo arch; fi ;;
+      esac )
+}
+DISTRO=$(distro_key)
+case $DISTRO in debian|ubuntu) PMK=apt ;; fedora) PMK=dnf ;; arch) PMK=pacman ;; *) PMK= ;; esac
+
+# --- catalog
+valid_id() { # ID: a name of the list (letters, digits, "-"; never a path) whose engine level this program has
+    case ${1:-} in ''|*[!a-z0-9-]*) return 1 ;; esac
+    { [ -f "$CAT/$1.app" ] && grep -qxF "$1" "$CAT/ORDER"; } || return 1
+    vn=$(awk -F '\t' '$1 == "needs" { print $2 }' "$CAT/$1.app")
+    case $vn in '') return 0 ;; *[!0-9]*) return 1 ;; esac
+    [ "$vn" -le "$LEVEL" ]
+}
+# 0 when the entry is retired ("retired 1" exactly; any other value is not a retirement)
+retired_id() { [ "$(get "$1" retired)" = 1 ]; }
+# 0 when the app is listed: it is not retired, or it is installed or unpatched still
+offered() { # ID
+    retired_id "$1" || return 0
+    case $(state "$1") in installed|unpatched) return 0 ;; esac
+    return 1
+}
+need_offered() {
+    offered "$1" || { echo "kestrel-app: $1 is no longer offered" >&2; exit 1; }
+}
+need_id() {
+    valid_id "${1:-}" || { echo "kestrel-app: unknown app '${1:-}'" >&2; exit 2; }
+}
+get() { # ID KEY: the value of KEY.<distribution>, else of KEY; empty when absent
+    awk -F '\t' -v a="$2.$DISTRO" -v b="$2" '
+        /^#/ { next }
+        $1 == a { x = $2; f = 1 }
+        $1 == b { y = $2; g = 1 }
+        END { if (f) print x; else if (g) print y }' "$CAT/$1.app"
+}
+# 0 when PATH exists in the system; with a test root a symlink is followed inside the root, as the
+# guest's [ -e ] sees it
+exists() {
+    [ -n "$R" ] || { [ -e "$1" ]; return; }
+    p=$R$1 n=0
+    while [ -L "$p" ] && [ "$n" -lt 10 ]; do
+        t=$(readlink "$p")
+        case $t in /*) p=$R$t ;; *) p=$(dirname "$p")/$t ;; esac
+        n=$((n + 1))
+    done
+    [ -e "$p" ]
+}
+any_exists() {
+    for p in "$@"; do exists "$p" && return 0; done
+    return 1
+}
+state() { # ID: unavailable | missing | unpatched | installed (installed wins over unavailable)
+    set -f
+    inst=$(get "$1" installed)
+    pat=$(get "$1" patched)
+    if any_exists $inst; then
+        if [ -n "$pat" ] && ! any_exists $pat; then echo unpatched; else echo installed; fi
+    elif [ -z "$(get "$1" pkgs)" ]; then echo unavailable
+    else echo missing; fi
+    set +f
+}
+# --- end catalog
+
+# --- files and keys
+klog() { # one line in the installer's log, when there is one
+    [ -d "$R/var/log/kestrel" ] && echo "kestrel-app: $*" >> "$R/var/log/kestrel/desktop-install.log" 2>/dev/null || true
+}
+[ -z "$PINIGN" ] || klog "the catalog pin $PINIGN is not a catalog folder of Kestrel's, ignored"
+same_file() { # A B: equal content (cksum: Fedora has no cmp)
+    [ -e "$1" ] && [ -e "$2" ] && [ "$(cksum < "$1")" = "$(cksum < "$2")" ]
+}
+# Kestrel's Mesa: the app mounts its own Mesa read-only at /opt/kestrel/mesa, over the kestrel-mesa package's copy (Debian and
+# Ubuntu images have the package; Kestrel's apt source publishes its newer builds). dpkg cannot write there: an upgrade of the
+# package failed at its first file and left it half-installed, so every later apt run (an app's install, a removal check, the
+# person's own `apt upgrade`) tried it again and failed. While the mount is there, dpkg skips the package's files below it (its
+# other files, the Vulkan and EGL manifests, are installed as usual; the version the system records is the new one, the files
+# under the mount are the app's). Without the mount the file is removed again, so the package installs its files itself.
+MESA_DPKG_CFG=/etc/dpkg/dpkg.cfg.d/kestrel-mesa-mount
+MESA_DPKG_TEXT='# Kestrel: /opt/kestrel/mesa is the app'"'"'s Mesa, mounted read-only over the kestrel-mesa package'"'"'s files
+# (written and removed by kestrel-app at each start of the system; do not edit)
+path-exclude=/opt/kestrel/mesa/*'
+mesa_mounted() { # 0 when /opt/kestrel/mesa is a mount point (the app's Mesa), in both modes (the trap backend lists its bindings)
+    awk '$5 == "/opt/kestrel/mesa" { f = 1 } END { exit !f }' "$R/proc/self/mountinfo" 2>/dev/null
+}
+mesa_dpkg_setup() {
+    [ "$PMK" = apt ] && [ -d "$R/etc/dpkg/dpkg.cfg.d" ] || return 0
+    f=$R$MESA_DPKG_CFG
+    if mesa_mounted; then
+        [ "$(cat "$f" 2>/dev/null)" = "$MESA_DPKG_TEXT" ] && return 0
+        printf '%s\n' "$MESA_DPKG_TEXT" > "$f.kestrel-tmp" && mv -f "$f.kestrel-tmp" "$f" && klog "dpkg skips /opt/kestrel/mesa (the app's Mesa is mounted there)"
+    elif [ -e "$f" ] && grep -q '^# Kestrel: /opt/kestrel/mesa' "$f" 2>/dev/null; then
+        rm -f "$f" && klog "dpkg installs /opt/kestrel/mesa again (no mount there)"
+    fi
+    return 0
+}
+tmp_of() { # FILE: a temporary name beside it that no directory-wide reader picks up (a dot file: /etc/chromium.d/* skips it)
+    echo "$(dirname "$1")/.$(basename "$1").kestrel-tmp"
+}
+put() { # FILE CONTENT: written only when different (the file is replaced by renaming)
+    mkdir -p "$(dirname "$1")"
+    pt=$(tmp_of "$1")
+    printf '%s' "$2" > "$pt" && { if same_file "$pt" "$1"; then rm -f "$pt"; else chmod 644 "$pt"; mv -f "$pt" "$1"; fi; }
+}
+test_switch() { # NAME: a test switch of kestrel-desktopd is set
+    [ "${KESTREL_DESKTOPD_TEST:-}" = 1 ] && [ -e "$R/run/kestrel-desktopd/$1" ]
+}
+key_fprs() { # FILE: the primary-key fingerprints of a key file (armored or binary), sorted
+    "$GPG" --show-keys --with-colons "$1" 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } $1 == "fpr" && p { print $10; p = 0 }' | sort
+}
+fetch() { # URL OUT
+    case $1 in
+        file://*) [ -n "$TEST" ] && cp "${1#file://}" "$2"; return ;;
+    esac
+    if command -v wget >/dev/null 2>&1; then wget -q -T 20 -t 1 -O "$2" "$1"
+    elif command -v curl >/dev/null 2>&1; then curl -fsS -m 20 -o "$2" "$1"
+    else return 1; fi
+}
+# DEST holds the shipped key SHIPPED already; replaced by the vendor's download only when gpg is installed
+# and the download's primary-key fingerprints are the same set as the shipped key's (a key that
+# authorises installs as root needs more than HTTPS). A binary SHIPPED (.gpg) gets a binary DEST.
+key_refresh() { # SHIPPED URL DEST
+    test_switch test-no-key-refresh && return 0
+    command -v "$GPG" >/dev/null 2>&1 || { klog "no gpg, the shipped key for $3 is kept"; return 0; }
+    kd=$(umask 077; mktemp -d) || return 0
+    if fetch "$2" "$kd/key" 2>/dev/null; then
+        a=$(key_fprs "$1")
+        b=$(key_fprs "$kd/key")
+        if [ -n "$a" ] && [ "$a" = "$b" ]; then
+            case $1 in
+                *.gpg) "$GPG" --dearmor < "$kd/key" > "$kd/bin" 2>/dev/null && [ -s "$kd/bin" ] && cp "$kd/bin" "$kd/key" || { klog "the downloaded key for $3 could not be converted, the shipped key is kept"; rm -rf "$kd"; return 0; } ;;
+            esac
+            kt=$(tmp_of "$3")
+            cp "$kd/key" "$kt" && chmod 644 "$kt" && mv -f "$kt" "$3"
+        else
+            klog "the key downloaded for $3 has other fingerprints, the shipped key is kept"
+        fi
+    else
+        klog "no key downloaded for $3, the shipped key is kept"
+    fi
+    rm -rf "$kd"
+}
+# --- end key refresh
+
+# SHIPPED to the system path LOGICAL: the shipped key where none is, or where Kestrel's own (recorded) one is another
+# (never over a test-keep-key key). A key somebody else put there with another fingerprint is never overwritten: that
+# app's setup fails (OWN=own: Mozilla's file name is Mozilla's own convention, a rotated key replaces it).
+key_install() { # SHIPPED LOGICAL [own]
+    kdest=$R$2
+    [ -e "$kdest" ] && test_switch test-keep-key && return 0
+    if [ -e "$kdest" ]; then
+        if command -v "$GPG" >/dev/null 2>&1; then
+            a=$(key_fprs "$1")
+            [ -n "$a" ] && [ "$a" = "$(key_fprs "$kdest")" ] && return 0
+            if [ "${3:-}" != own ] && ! rec_any "$2"; then
+                klog "$2 holds another key than Kestrel's, so it was not overwritten"
+                echo "kestrel-app: $2 holds another key than the shipped one; not overwriting it" >&2
+                return 1
+            fi
+        else
+            same_file "$1" "$kdest" && return 0
+            [ "${3:-}" = own ] || rec_any "$2" || return 0
+        fi
+    fi
+    mkdir -p "$(dirname "$kdest")"
+    kt=$(tmp_of "$kdest")
+    cp "$1" "$kt" && chmod 644 "$kt" && mv -f "$kt" "$kdest"
+}
+
+# the ownership record /var/lib/kestrel/apps/ID.repo lists the files (logical paths) that Kestrel created for an app's
+# repository; only recorded files are ever removed, and a file two apps share goes with the last of them
+rec_path() { echo "$STATE_DIR/$1.repo"; }
+rec_add() { # ID FILE
+    mkdir -p "$STATE_DIR"
+    grep -qxF "$2" "$(rec_path "$1")" 2>/dev/null || echo "$2" >> "$(rec_path "$1")"
+}
+rec_other() { # ID FILE: another app's record lists FILE
+    for rr in "$STATE_DIR"/*.repo; do
+        [ -e "$rr" ] || continue
+        [ "$rr" = "$(rec_path "$1")" ] && continue
+        grep -qxF "$2" "$rr" && return 0
+    done
+    return 1
+}
+rec_any() { # FILE: some record lists FILE
+    rec_other none "$1"
+}
+safe_etc() { # FILE: a path a record or marker may name for deletion
+    case $1 in
+        */../*|*/..) return 1 ;;
+        /etc/*|/usr/share/keyrings/*|/usr/local/bin/*|/usr/local/share/applications/*|/var/lib/kestrel/apps/*) return 0 ;;
+    esac
+    return 1
+}
+entry_put() { # ID FILE CONTENT: writes a repository file Kestrel created or recorded; one a person wrote is left alone
+    if [ ! -e "$R$2" ] || rec_any "$2"; then
+        put "$R$2" "$3"
+        rec_add "$1" "$2"
+    fi
+}
+key_put() { # ID DEST SHIPPED URL: the vendor's key (URL empty: no download)
+    if [ ! -e "$R$2" ] || rec_any "$2"; then rec_add "$1" "$2"; fi
+    key_install "$3" "$2" || return 1
+    [ -z "$4" ] || key_refresh "$3" "$4" "$R$2"
+}
+# an entry or key that exists, is on nobody's record and has exactly Kestrel's or the vendor's content is the
+# vendor's own (the package wrote it): Remove takes it
+adopt_exact() { # ID FILE CONTENT...
+    aid=$1 af=$2; shift 2
+    [ -f "$R$af" ] && ! rec_any "$af" || return 1
+    for ac in "$@"; do
+        [ "$(cat "$R$af")" = "$ac" ] && { rec_add "$aid" "$af"; return 0; }
+    done
+    return 1
+}
+adopt_key() { # ID FILE SHIPPED: a key file with the shipped key's fingerprint
+    [ -f "$R$2" ] && ! rec_any "$2" || return 1
+    if command -v "$GPG" >/dev/null 2>&1; then
+        a=$(key_fprs "$3"); [ -n "$a" ] && [ "$a" = "$(key_fprs "$R$2")" ] || return 1
+    else
+        same_file "$3" "$R$2" || return 1
+    fi
+    rec_add "$1" "$2"
+}
+repo_foreign() { # ID URI: some apt source or dnf repository names the vendor's URI and Kestrel did not write it
+    [ -f "$(rec_path "$1")" ] && return 1
+    grep -qsF "$2" "$R/etc/apt/sources.list" "$R"/etc/apt/sources.list.d/* "$R"/etc/yum.repos.d/*.repo 2>/dev/null
+}
+# a key file goes only when no source that stays names its path
+key_path() { case $1 in /usr/share/keyrings/*|/etc/apt/keyrings/*|/etc/pki/rpm-gpg/*) return 0 ;; esac; return 1; }
+repo_drop() { # ID: deletes the files of ID's record that no other record lists, then the record; KEYS_KEPT=1 when a key stayed
+    rf=$(rec_path "$1")
+    KEYS_KEPT=0
+    [ -f "$rf" ] || return 0
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        safe_etc "$f" || continue
+        key_path "$f" && continue
+        rec_other "$1" "$f" || rm -f "$R$f"
+    done < "$rf"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        safe_etc "$f" || continue
+        key_path "$f" || continue
+        if rec_other "$1" "$f" || grep -rqsF "$f" "$R/etc/apt/sources.list" "$R/etc/apt/sources.list.d" "$R/etc/yum.repos.d" 2>/dev/null; then
+            KEYS_KEPT=1
+        else
+            rm -f "$R$f"
+        fi
+    done < "$rf"
+    rm -f "$rf"
+}
+debconf_set() { # "OWNER QUESTION TYPE VALUE"
+    if [ -n "$R" ]; then echo "$1" >> "$R/debconf-selections"
+    elif command -v debconf-set-selections >/dev/null 2>&1; then echo "$1" | debconf-set-selections >/dev/null 2>&1 || true; fi
+}
+debconf_purge() { # OWNER
+    if [ -n "$R" ]; then echo "purge $1" >> "$R/debconf-selections"
+    elif command -v debconf-communicate >/dev/null 2>&1; then echo PURGE | debconf-communicate "$1" >/dev/null 2>&1 || true; fi
+}
+# the vendor's key in the rpm database: gpg-pubkey-<fingerprint, lower case>-<time> (rpm 6, Fedora 45; older rpm
+# named it by the last 8 digits)
+rpm_key_drop() { # FINGERPRINT (lower case, 40 digits)
+    [ -n "$RPM" ] && command -v "$RPM" >/dev/null 2>&1 || return 0
+    id8=${1#"${1%????????}"}
+    for p in $("$RPM" -qa 'gpg-pubkey*' 2>/dev/null); do
+        case $p in "gpg-pubkey-$1-"*|"gpg-pubkey-$id8-"*) "$RPM" -e "$p" >/dev/null 2>&1 || true ;; esac
+    done
+}
+
+need_root() {
+    [ -n "$TEST" ] || [ "$(id -u)" = 0 ] || { echo "kestrel-app: $1 needs root" >&2; exit 1; }
+}
+load_hook() { # NAME: share/apps/NAME.sh
+    [ -f "$CAT/$1.sh" ] || { echo "kestrel-app: $1.sh is missing" >&2; exit 1; }
+    . "$CAT/$1.sh"
+}
+recipe_hook() { # RECIPE: the hook file that holds it (the catalog's RECIPES: recipe, script, key files, tab separated)
+    awk -F '\t' -v r="$1" '/^#/ { next } $1 == r { print $2; exit }' "$CAT/RECIPES" 2>/dev/null || true
+}
+repo_setup() { # ID
+    r=$(get "$1" repo)
+    [ -n "$r" ] || return 0
+    h=$(recipe_hook "$r")
+    [ -n "$h" ] || { echo "kestrel-app: unknown repository recipe '$r'" >&2; return 1; }
+    load_hook "$h"
+    "recipe_${r}_setup" "$1"
+}
+repo_remove() { # ID
+    r=$(get "$1" repo)
+    [ -n "$r" ] || return 0
+    h=$(recipe_hook "$r")
+    [ -n "$h" ] || return 1
+    load_hook "$h"
+    "recipe_${r}_remove" "$1"
+}
+# 0 when the app has no repository here, or its entry is on the system already (a size can be measured then);
+# 1 when Kestrel adds the source only at install
+repo_present() { # ID
+    r=$(get "$1" repo)
+    [ -n "$r" ] || return 0
+    h=$(recipe_hook "$r")
+    [ -n "$h" ] || return 1
+    load_hook "$h"
+    "recipe_${r}_present" "$1"
+}
+approx_bytes() { # ID: the catalog's approximate download in bytes, 0 when there is none
+    a=$(get "$1" approx)
+    case $a in ''|*[!0-9]*) echo 0 ;; *) echo $((a * 1000000)) ;; esac
+}
+
+# --- patches
+# the block Kestrel owns in a shared file, between these two lines
+BEGIN='# kestrel-begin'
+END='# kestrel-end'
+block_ok() { # FILE: 0 when its blocks are well formed (every begin has its end), else the file is not touched
+    awk -v b="$BEGIN" -v e="$END" '
+        $0 == b { if (open) bad = 1; open = 1 }
+        $0 == e { if (!open) bad = 1; open = 0 }
+        END { exit (bad || open) ? 1 : 0 }' "$1"
+}
+block_put() { # FILE BODY: replaces the block in place, or appends it
+    f=$R$1
+    mkdir -p "$(dirname "$f")"
+    bt=$(tmp_of "$f")
+    printf '%s\n' "$2" > "$bt.body"
+    if [ -e "$f" ] && grep -qxF "$BEGIN" "$f"; then
+        block_ok "$f" || { rm -f "$bt.body"; klog "$1 has a begin line without its end line: left as it is"; echo "kestrel-app: $1 has an unfinished '$BEGIN' block; not touching it" >&2; return 1; }
+        awk -v b="$BEGIN" -v e="$END" -v bf="$bt.body" '
+            $0 == b { print; while ((getline l < bf) > 0) print l; skip = 1; next }
+            $0 == e { skip = 0 }
+            !skip { print }' "$f" > "$bt"
+    else
+        # a file without a final newline gets one before the block
+        { [ -e "$f" ] && { cat "$f"; [ -n "$(tail -c1 "$f")" ] && echo; }; printf '%s\n%s\n%s\n' "$BEGIN" "$(cat "$bt.body")" "$END"; } > "$bt"
+    fi
+    rm -f "$bt.body"
+    if same_file "$bt" "$f"; then rm -f "$bt"; else chmod 644 "$bt"; mv -f "$bt" "$f"; fi
+}
+block_drop() { # FILE: removes the block; the file too when nothing else is left and DELETE is 1
+    f=$R$1
+    [ -e "$f" ] || return 0
+    grep -qxF "$BEGIN" "$f" || return 0
+    block_ok "$f" || { klog "$1 has a begin line without its end line: left as it is"; return 1; }
+    bt=$(tmp_of "$f")
+    awk -v b="$BEGIN" -v e="$END" '$0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip { print }' "$f" > "$bt"
+    if [ "$2" = 1 ] && ! grep -q '[^[:space:]]' "$bt"; then rm -f "$f" "$bt"; else mv -f "$bt" "$f"; fi
+}
+marker_path() { echo "$STATE_DIR/$1.patched"; }
+marker_has() { # ID LINE
+    grep -qxF "$2" "$(marker_path "$1")" 2>/dev/null
+}
+# what one marker line undoes; the sandbox helper's mode is the only mode that is ever restored
+FEDORA_HELPER=/usr/lib64/chromium-browser/chrome-sandbox
+unpatch_line() { # LINE
+    case $1 in
+        # rpm keeps a modified config file of a removed package as FILE.rpmsave: Kestrel's block goes from that copy too
+        "block "*) f=${1#block }; safe_etc "$f" && { p=$f; block_drop "$p" 0; block_drop "$p.rpmsave" 1; } ;;
+        "blocknew "*) f=${1#blocknew }; safe_etc "$f" && { p=$f; block_drop "$p" 1; block_drop "$p.rpmsave" 1; } ;;
+        "mode "*)
+            rest=${1#mode }
+            mode=${rest%% *}
+            f=${rest#* }
+            case $mode in [0-7][0-7][0-7]|0[0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;; *) return 0 ;; esac
+            [ "$f" = "$FEDORA_HELPER" ] && [ -e "$R$f" ] && chmod "$mode" "$R$f" || true ;;
+        *) safe_etc "$1" && rm -f "$R$1" ;;
+    esac
+}
+line_key() { # LINE: block and blocknew lines of a file are the same thing, as are mode lines of a path
+    case $1 in
+        "block "*) echo "block ${1#block }" ;;
+        "blocknew "*) echo "block ${1#blocknew }" ;;
+        "mode "*) rest=${1#mode }; echo "mode ${rest#* }" ;;
+        *) echo "$1" ;;
+    esac
+}
+unpatch() { # ID
+    mf=$(marker_path "$1")
+    [ -f "$mf" ] || return 0
+    while IFS= read -r l; do
+        [ -n "$l" ] || continue
+        unpatch_line "$l"
+    done < "$mf"
+    rm -f "$mf"
+}
+# 0 when FILE is not there or one of Kestrel's (its header is in the first lines); a file a person put there stays
+own_file() {
+    [ ! -e "$1" ] || head -n 3 "$1" | grep -q '# Kestrel:'
+}
+patch_wrapper() { # ID: /usr/local/bin/CMD wrappers and shadow launchers
+    id=$1
+    kind=$(app_flags_kind)
+    main=
+    mkdir -p "$R/usr/local/bin" "$R/usr/local/share/applications"
+    for c in $(get "$id" cmds); do
+        [ -n "$main" ] || main=$c
+        target=$(app_wrapper_target "$c")
+        if ! own_file "$R/usr/local/bin/$c"; then
+            klog "/usr/local/bin/$c is not Kestrel's, so $id's wrapper was not written"
+            echo "kestrel-app: /usr/local/bin/$c exists and is not Kestrel's; leaving it" >&2
+            continue
+        fi
+        put "$R/usr/local/bin/$c" "#!/bin/sh
+# Kestrel: $id with Kestrel's options (kestrel-app __patch $id; kestrel-app __unpatch $id removes it)
+flags=
+if [ -r /opt/kestrel/tools/share/apps/flags.sh ]; then
+    . /opt/kestrel/tools/share/apps/flags.sh
+    flags=\$(kestrel_flags $kind)
+fi
+exec $target \$flags \"\$@\"
+"
+        chmod 755 "$R/usr/local/bin/$c"
+        LINES="$LINES
+/usr/local/bin/$c"
+    done
+    for l in $(get "$id" launchers); do
+        src=$R/usr/share/applications/$l.desktop
+        [ -f "$src" ] || continue
+        dst=$R/usr/local/share/applications/$l.desktop
+        own_file "$dst" || { klog "$dst is not Kestrel's, left as it is"; continue; }
+        dt=$(tmp_of "$dst")
+        { echo "# Kestrel: $id's launcher with Kestrel's options (kestrel-app __patch $id)"; sed "s|^Exec=[^ ]*|Exec=/usr/local/bin/$main|" "$src"; } > "$dt"
+        chmod 644 "$dt"
+        mv -f "$dt" "$dst"
+        LINES="$LINES
+/usr/local/share/applications/$l.desktop"
+    done
+}
+patch_options() { # ID FILE: Kestrel's block in the app's options file
+    id=$1 file=$2
+    if app_options_skip "$file"; then
+        # the session package's own file is the patch: nothing is written, and an earlier block goes
+        unpatch "$id"
+        return 0
+    fi
+    new=0
+    [ -e "$R$file" ] || new=1
+    marker_has "$id" "blocknew $file" && new=1
+    block_put "$file" "$(app_options_block "$file")" || return 1
+    if [ "$new" = 1 ]; then LINES="$LINES
+blocknew $file"; else LINES="$LINES
+block $file"; fi
+    app_options_extra "$id" "$file"
+}
+patch() { # ID
+    id=$1
+    spec=$(get "$id" patch)
+    [ -n "$spec" ] || { echo "$id has no patch on $DISTRO" >&2; return 1; }
+    any_exists $(get "$id" installed) || { echo "$id is not installed" >&2; return 1; }
+    load_hook "$id"
+    mkdir -p "$STATE_DIR"
+    LINES=
+    case $spec in
+        wrapper) patch_wrapper "$id" ;;
+        "options-file "*) patch_options "$id" "${spec#options-file }" || return 1 ;;
+        *) echo "kestrel-app: unknown patch '$spec'" >&2; return 1 ;;
+    esac
+    # what an earlier patch wrote and this one does not any more goes (an option moved, a file is a person's now)
+    if [ -f "$(marker_path "$id")" ]; then
+        newkeys=$(printf '%s\n' "$LINES" | while IFS= read -r l; do [ -n "$l" ] && line_key "$l"; done)
+        while IFS= read -r l; do
+            [ -n "$l" ] || continue
+            printf '%s\n' "$newkeys" | grep -qxF "$(line_key "$l")" || unpatch_line "$l"
+        done < "$(marker_path "$id")"
+    fi
+    # a patch that wrote nothing leaves no marker
+    if [ -n "$LINES" ]; then
+        put "$(marker_path "$id")" "$(printf '%s\n' "$LINES" | sed '/^$/d')
+"
+    else
+        rm -f "$(marker_path "$id")"
+    fi
+}
+refresh() {
+    for mk in "$STATE_DIR"/*.patched; do
+        [ -e "$mk" ] || continue
+        id=$(basename "$mk" .patched)
+        valid_id "$id" || continue
+        if [ "$(state "$id")" = missing ] || [ "$(state "$id")" = unavailable ]; then unpatch "$id"; else patch "$id" || true; fi
+    done
+    for mk in "$STATE_DIR"/*.repo; do
+        [ -e "$mk" ] || continue
+        id=$(basename "$mk" .repo)
+        valid_id "$id" || continue
+        [ "$(state "$id")" = missing ] && { repo_remove "$id" || true; }
+    done
+    return 0
+}
+# --- end patches
+
+# --- removal plan
+# newline lists as sets
+sminus() { # A B: the names of A that are not in B
+    printf '%s\n' "$2" > "$WT/b"
+    printf '%s\n' "$1" | awk 'NR == FNR { b[$0] = 1; next } $0 != "" && !($0 in b) && !($0 in s) { s[$0] = 1; print }' "$WT/b" -
+}
+sinter() { # A B: the names in both
+    printf '%s\n' "$2" > "$WT/b"
+    printf '%s\n' "$1" | awk 'NR == FNR { b[$0] = 1; next } $0 in b && !($0 in s) { s[$0] = 1; print }' "$WT/b" -
+}
+sunion() { printf '%s\n%s\n' "$1" "$2" | awk '$0 != "" && !($0 in s) { s[$0] = 1; print }'; }
+words() { printf '%s' "$*" | tr ' ' '\n'; }
+installed_pkgs() { # PKG...: those installed
+    for p in "$@"; do
+        if [ -n "$FAKEPM" ]; then grep -qxF "$p" "$FAKEPM/installed" 2>/dev/null && echo "$p"
+        else
+            case $PMK in
+                apt) [ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null)" = "ii " ] && echo "$p" ;;
+                dnf) rpm -q "$p" >/dev/null 2>&1 && echo "$p" ;;
+                pacman) pacman -Q "$p" >/dev/null 2>&1 && echo "$p" ;;
+            esac
+        fi
+    done
+    return 0
+}
+# the package manager's dry runs; in a test they are files of the fake directory
+pm_dry() { # NAME ARGS...: output on stdout, the exit status of the command
+    n=$1; shift
+    if [ -n "$FAKEPM" ]; then
+        if [ ! -f "$FAKEPM/$n" ]; then
+            # the last check of a plan: removing exactly the names asked removes exactly those
+            case $n in
+                apt-final) for p in "$@"; do echo "Remv $p [1]"; done; return 0 ;;
+                dnf-final) echo "Removing:"; for p in "$@"; do echo " $p  aarch64 1-1 fedora 1 KiB"; done; echo; echo "Transaction Summary:"; return 0 ;;
+                pacman-final) for p in "$@"; do echo "$p 1-1"; done; return 0 ;;
+            esac
+            return 99
+        fi
+        cat "$FAKEPM/$n"
+        if [ -f "$FAKEPM/$n.rc" ]; then return "$(cat "$FAKEPM/$n.rc")"; fi
+        return 0
+    fi
+    case $n in
+        apt-remove) apt-get -s remove "$@" 2>&1 ;;
+        apt-autoremove-remove) apt-get -s --auto-remove remove "$@" 2>&1 ;;
+        apt-autoremove) apt-get -s autoremove 2>&1 ;;
+        apt-final) apt-get -s -o APT::Get::AutomaticRemove=0 remove "$@" 2>&1 ;;
+        dnf-remove) "$(command -v dnf5 || command -v dnf)" remove --assumeno "$@" 2>&1 ;;
+        dnf-final) "$(command -v dnf5 || command -v dnf)" remove --assumeno --setopt=clean_requirements_on_remove=False "$@" 2>&1 ;;
+        pacman-remove) pacman -Rs --print --print-format '%n %v' "$@" 2>&1 ;;
+        pacman-final) pacman -R --print --print-format '%n %v' "$@" 2>&1 ;;
+    esac
+}
+apt_remv() { awk '/^Remv / { n = $2; sub(/:.*/, "", n); print n }'; }
+apt_other() { # packages a dry run would install or purge: a removal does neither
+    awk '/^(Inst|Purg) / { n = $2; sub(/:.*/, "", n); print n }'
+}
+dnf_rows() { # every row of dnf's table before the summary: SECTION<TAB>NAME
+    awk '/^Transaction Summary:/ { exit } /^[^ ].*:$/ { sec = $0; next } /^ / && NF { print sec "\t" $1 }'
+}
+dnf_names() { # SECTION: the names of its rows (dnf_rows on stdin)
+    awk -F '\t' -v s="$1:" '$1 == s { print $2 }'
+}
+pacman_names() { # "name version" lines (or plain name-version-release lines), without messages
+    awk '
+        /^error:|^:: |^exit=|^warning:/ { next }
+        NF == 2 && $2 ~ /^[0-9]/ { print $1; next }
+        NF == 1 && $1 ~ /-[^-]+-[0-9]+$/ { n = $1; sub(/-[^-]+-[0-9]+$/, "", n); print n }'
+}
+pacman_blockers() { # the "required by" names of "breaks dependency" errors
+    sed -n "s/^:: removing .* breaks dependency .* required by //p" | tr ',' '\n' | tr -d ' ' | sed '/^$/d'
+}
+sets_file() {
+    if [ -n "$TEST" ] && [ -n "${KESTREL_APP_SETS:-}" ]; then [ -r "$KESTREL_APP_SETS" ] && echo "$KESTREL_APP_SETS"; return 0; fi
+    for f in "$here/../share/desktop-sets.tsv" /opt/kestrel/tools/share/desktop-sets.tsv /usr/share/kestrel/desktop-sets.tsv "$here/../../session/share/desktop-sets.tsv"; do
+        [ -r "$f" ] && { echo "$f"; return 0; }
+    done
+    return 0
+}
+guard_names() { # the packages of Kestrel's desktop sets for this distribution ("@ID" tokens expanded), and kestrel-*
+    sf=$(sets_file)
+    for t in $(awk -F '\t' -v d="$DISTRO" '$1 == d { print $4 }' "$sf"); do
+        case $t in
+            *-) ;;
+            @*) get "${t#@}" pkgs | tr ' ' '\n' ;;
+            *) echo "$t" ;;
+        esac
+    done
+}
+plan_fail() { echo "kestrel-app: $*" >&2; return 1; }
+sdiff() { # A B: names in only one of them
+    sunion "$(sminus "$1" "$2")" "$(sminus "$2" "$1")"
+}
+plan_refuse() { echo "refused $(echo $1)"; }
+plan_remove() { # ID: prints ok PKG... | refused PKG...; anything it cannot read in the package manager's answer is a refusal
+    id=$1
+    pk=$(get "$id" pkgs)
+    [ -n "$pk" ] || plan_fail "$id has no packages on $DISTRO" || return 1
+    set -f
+    P=$(installed_pkgs $pk)
+    set +f
+    [ -n "$P" ] || plan_fail "$id is not installed" || return 1
+    # the desktop sets guard what stays: without them (or without this distribution's lines) nothing is planned
+    sf=$(sets_file)
+    [ -n "$sf" ] && awk -F '\t' -v d="$DISTRO" '$1 == d { f = 1 } END { exit !f }' "$sf" || plan_fail "Kestrel's desktop sets are missing, so a removal cannot be planned" || return 1
+    O=
+    case $PMK in
+    apt)
+        out=$(pm_dry apt-remove $(words "$P")) || plan_fail "the dry run of the removal failed" || return 1
+        extra=$(sunion "$(sdiff "$(printf '%s\n' "$out" | apt_remv)" "$P")" "$(printf '%s\n' "$out" | apt_other)")
+        [ -z "$extra" ] || { plan_refuse "$extra"; return 0; }
+        # the orphans of this removal: what --auto-remove adds, less what autoremove alone would remove already;
+        # when either dry run fails or shows more than removals, only the app's own packages go
+        if ao=$(pm_dry apt-autoremove-remove $(words "$P")) && bo=$(pm_dry apt-autoremove) \
+           && [ -z "$(printf '%s\n%s\n' "$ao" "$bo" | apt_other)" ]; then
+            O=$(sminus "$(sminus "$(printf '%s\n' "$ao" | apt_remv)" "$(printf '%s\n' "$bo" | apt_remv)")" "$P")
+        fi
+        ;;
+    dnf)
+        out=$(pm_dry dnf-remove $(words "$P")) || true
+        printf '%s\n' "$out" | grep -q '^Removing:' && printf '%s\n' "$out" | grep -q '^Transaction Summary:' || plan_fail "the dry run of the removal failed" || return 1
+        rows=$(printf '%s\n' "$out" | dnf_rows)
+        allnames=$(printf '%s\n' "$rows" | awk -F '\t' '{ print $2 }')
+        removing=$(printf '%s\n' "$rows" | dnf_names Removing)
+        unused=$(printf '%s\n' "$rows" | dnf_names "Removing unused dependencies")
+        # every row of a section that is not these two (dependent packages, installs, upgrades, ...) refuses
+        extra=$(sunion "$(sminus "$allnames" "$(sunion "$removing" "$unused")")" "$(sdiff "$removing" "$P")")
+        [ -z "$extra" ] || { plan_refuse "$extra"; return 0; }
+        O=$(sminus "$unused" "$P")
+        ;;
+    pacman)
+        rc=0
+        out=$(pm_dry pacman-remove $(words "$P")) || rc=$?
+        if printf '%s\n' "$out" | grep -q 'breaks dependency'; then
+            plan_refuse "$(printf '%s\n' "$out" | pacman_blockers)"; return 0
+        fi
+        [ "$rc" = 0 ] || plan_fail "the dry run of the removal failed" || return 1
+        set=$(printf '%s\n' "$out" | pacman_names)
+        [ -z "$(sminus "$P" "$set")" ] || { plan_refuse "$(sminus "$P" "$set")"; return 0; }
+        O=$(sminus "$set" "$P")
+        ;;
+    *) plan_fail "no package manager" || return 1 ;;
+    esac
+    # what Kestrel's desktops need stays, whatever the orphan list says: then only the app's own packages go
+    G=$(sminus "$(guard_names)" "$P")
+    if [ -n "$(sinter "$O" "$G")" ] || printf '%s\n' "$O" | grep -q '^kestrel-'; then O=; fi
+    names=$(sunion "$P" "$O")
+    # the last check: removing exactly these names removes exactly these names
+    case $PMK in
+    apt)
+        out=$(pm_dry apt-final $(words "$names")) || plan_fail "the dry run of the removal failed" || return 1
+        extra=$(sunion "$(sdiff "$(printf '%s\n' "$out" | apt_remv)" "$names")" "$(printf '%s\n' "$out" | apt_other)")
+        ;;
+    dnf)
+        out=$(pm_dry dnf-final $(words "$names")) || true
+        printf '%s\n' "$out" | grep -q '^Removing:' && printf '%s\n' "$out" | grep -q '^Transaction Summary:' || plan_fail "the dry run of the removal failed" || return 1
+        extra=$(sdiff "$(printf '%s\n' "$out" | dnf_rows | awk -F '\t' '{ print $2 }')" "$names")
+        ;;
+    pacman)
+        rc=0
+        out=$(pm_dry pacman-final $(words "$names")) || rc=$?
+        if printf '%s\n' "$out" | grep -q 'breaks dependency'; then
+            extra=$(printf '%s\n' "$out" | pacman_blockers)
+        else
+            [ "$rc" = 0 ] || plan_fail "the dry run of the removal failed" || return 1
+            extra=$(sdiff "$(printf '%s\n' "$out" | pacman_names)" "$names")
+        fi
+        ;;
+    esac
+    if [ -n "$extra" ]; then plan_refuse "$extra"; else echo "ok $(echo $names)"; fi
+}
+# --- end removal plan
+
+# --- the terminal front end: the request is kestrel-desktopd's (the app's page writes the same lines)
+# Every request carries a token of its own, and the answers name the target as app:ID#TOKEN: a line of another request (the
+# page's, another terminal's: their target has no token or another one) is never taken for the answer. This program never
+# deletes or writes a file of /run/kestrel; it only reads the answers.
+RUN=$R/run/kestrel
+FIFO=$RUN/desktop-request
+STATUS=$RUN/desktop-status
+CLI_IDLE=${KESTREL_APP_IDLE:-600}      # seconds an unchanged line may stay before the wait ends
+CLI_FIRST=${KESTREL_APP_FIRST:-30}     # seconds for the installer's first line of this request
+cli_send() { # LINE: one request on the installer's pipe (never blocks for long when nobody reads it)
+    if command -v timeout >/dev/null 2>&1; then timeout 5 sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$FIFO"
+    else printf '%s\n' "$1" > "$FIFO"; fi
+}
+cli_ino() { stat -c %i "$STATUS" 2>/dev/null || true; }
+distro_label() { case $DISTRO in debian) echo Debian ;; ubuntu) echo Ubuntu ;; fedora) echo Fedora ;; arch) echo "Arch Linux" ;; *) echo "this system" ;; esac; }
+# a line of another request holds the installer: what it does, by its phase
+cli_busy() { # TARGET PHASE
+    case $1 in
+        multi:*)
+            cb_l=${1#multi:}; cb_l=${cb_l%%#*}
+            echo "$(printf '%s\n' "$cb_l" | tr ',' '\n' | wc -l | tr -d ' ') apps are being installed. Wait until it is done." >&2
+            return ;;
+    esac
+    cb_on=
+    cb_id=${1#app:}; cb_id=${cb_id%%#*}
+    valid_id "$cb_id" && cb_on=$(get "$cb_id" name)
+    cb_on=${cb_on:-Another app}
+    case $2 in
+        remove) echo "$cb_on is being removed. Wait until it is done." >&2 ;;
+        patch) echo "Kestrel's options are being applied to $cb_on. Wait until that is done." >&2 ;;
+        *) echo "$cb_on is being installed. Wait until it is done." >&2 ;;
+    esac
+}
+# Ctrl-C: cancels this request's download; at any other time says it cannot be stopped; a second Ctrl-C ends the wait
+# (the operation goes on in Linux)
+CLI_INTS=0 CLI_PHASE= CLI_MULTI=0 CLI_END=
+cli_interrupt() {
+    if [ "$CLI_INTS" -ge 1 ]; then
+        if [ "$CLI_MULTI" = 1 ]; then echo "Stopped waiting. The installation goes on in Linux." >&2
+        else echo "Stopped waiting. $CLI_NAME goes on in Linux." >&2; fi
+        exit 130
+    fi
+    CLI_INTS=1
+    if [ "$CLI_VERB" = install ] && [ "$CLI_PHASE" = download ]; then
+        echo "Cancelling..." >&2
+        cli_send "v2 cancel $CLI_TARGET $CLI_TOKEN" || true
+    else
+        echo "It cannot be cancelled now. Press Ctrl-C again to stop waiting; it goes on in Linux." >&2
+    fi
+}
+# follows the status line of this request: prints each changed line as PHASE PERCENT% TEXT; 0 on done, 1 on failed, busy
+# or when the installer stops answering. Only a file other than the one noted before the request counts. The line of this
+# request names app:ID#TOKEN; "running" of any other target means the installer is busy; "done" and "failed" of other
+# targets are ignored. Until a line of this request has been seen, 30 s is the limit; afterwards a line that stays exactly
+# as it is for CLI_IDLE s.
+cli_follow() { # INODE_BEFORE
+    ino0=$1 tl=$(date +%s) last= seen=0 lastraw= tab=$(printf '\t') own=$CLI_TARGET#$CLI_TOKEN
+    while :; do
+        ino=$(cli_ino)
+        if [ -n "$ino" ] && [ "$ino" != "$ino0" ]; then
+            line=
+            read -r line < "$STATUS" 2>/dev/null || true
+            set -f; set -- $line; set +f
+            kind=${2:-} tg=${3:-} phase=${4:-} pct=${5:-}
+            if [ "${1:-}" = v2 ]; then
+                case $kind in
+                running)
+                    if [ "$tg" != "$own" ]; then
+                        cli_busy "$tg" "$phase"
+                        return 1
+                    fi
+                    if [ "$seen" = 0 ]; then seen=1; trap cli_interrupt INT; fi
+                    CLI_PHASE=$phase
+                    # the text (and the activity after a tab) follow the seventh field
+                    text=$line
+                    for _ in 1 2 3 4 5 6 7; do text=${text#* }; done
+                    [ $# -ge 8 ] || text=
+                    act=
+                    case $text in *"$tab"*) act=${text#*"$tab"}; text=${text%%"$tab"*} ;; esac
+                    key="$phase $pct $(printf '%s' "$text" | sed 's/ ([0-9]* s)$//')"
+                    if [ "$key" != "$last" ]; then
+                        last=$key
+                        printf '%s %s%% %s%s\n' "$phase" "$pct" "$text" "${act:+  $act}"
+                    fi ;;
+                done) [ "$tg" = "$own" ] && { [ "$CLI_MULTI" = 1 ] || echo "$CLI_NAME: done."; CLI_END=done; return 0; } ;;
+                failed)
+                    if [ "$tg" = "$own" ]; then
+                        shift 4
+                        echo "$*" >&2
+                        CLI_END=failed
+                        return 1
+                    fi ;;
+                esac
+                [ "$tg" = "$own" ] && seen=1
+            fi
+            if [ "$line" != "$lastraw" ]; then lastraw=$line; [ "$seen" = 0 ] || tl=$(date +%s); fi
+        fi
+        now=$(date +%s)
+        if [ "$seen" = 0 ] && [ $((now - tl)) -ge "$CLI_FIRST" ]; then
+            echo "Linux's installer did not answer." >&2
+            return 1
+        fi
+        if [ "$seen" = 1 ] && [ $((now - tl)) -ge "$CLI_IDLE" ]; then
+            echo "Linux's installer stopped answering." >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+# install ID ID...: one operation for several apps. Checks that need no installer first, then that Linux is running and has the
+# several-apps installer (its caps file), then the request; the result of each app is read from the record at the end.
+cli_multi() { # ID...
+    ids=
+    for mid in "$@"; do
+        valid_id "$mid" || { echo "$mid is not in Kestrel's list." >&2; exit 1; }
+        ! retired_id "$mid" || { echo "kestrel-app: $mid is no longer offered" >&2; exit 1; }
+        case ",$ids," in *",$mid,"*) continue ;; esac
+        ids=${ids:+$ids,}$mid
+    done
+    for mid in $(echo "$ids" | tr ',' ' '); do
+        [ "$(state "$mid")" != unavailable ] || { echo "$(get "$mid" name) is not available on $(distro_label)." >&2; exit 1; }
+    done
+    case $ids in *,*) ;; *) cli_main install "$ids"; return ;; esac
+    if [ ! -p "$FIFO" ] || { command -v pgrep >/dev/null 2>&1 && ! pgrep -f '(^|/)sh [^ ]*kestrel-desktopd( |$)' >/dev/null 2>&1; }; then
+        echo "Start Linux from Kestrel first." >&2
+        exit 1
+    fi
+    grep -qxF 'v2 multi' "$RUN/desktop-caps" 2>/dev/null || { echo "Restart Linux from Kestrel to install several apps at once." >&2; exit 1; }
+    if [ ! -w "$FIFO" ] && [ -z "$TEST" ]; then
+        exec sudo env -u KESTREL_APP_TEST -u KESTREL_APP_ROOT -u KESTREL_DESKTOPD_TEST "$here/kestrel-app" install $(echo "$ids" | tr ',' ' ')
+    fi
+    CLI_VERB=install CLI_MULTI=1
+    CLI_TARGET=multi:$ids
+    CLI_NAME="$(echo "$ids" | tr ',' '\n' | wc -l | tr -d ' ') apps"
+    CLI_TOKEN=k$$$(date +%s)
+    ino0=$(cli_ino)
+    cli_send "v2 install $CLI_TARGET $CLI_TOKEN"
+    rc=0
+    cli_follow "$ino0" || rc=$?
+    [ -n "$CLI_END" ] || exit "$rc"
+    # the result of each app: the record this operation wrote (another token: another client started something since)
+    rec=$(cat "$RUN/multi-record" 2>/dev/null) || rec=
+    case $rec in
+        "v2 multi $CLI_TOKEN "*) ;;
+        *) echo "The result is not known: check with kestrel-app list." >&2; exit 1 ;;
+    esac
+    bad=0
+    printf '%s\n' "$rec" | while IFS= read -r l; do
+        set -f; set -- $l; set +f
+        [ "${1:-}" = app ] || continue
+        rn=$(get "${2:-}" name)
+        case ${3:-} in
+            installed) echo "$rn: installed." ;;
+            failed) echo "$rn: failed.${l#app $2 failed}" ;;
+        esac
+    done
+    printf '%s\n' "$rec" | awk '$1 == "app" && $3 == "failed" { f = 1 } END { exit f ? 1 : 0 }' || bad=1
+    [ "$CLI_END" = done ] && [ "$bad" = 0 ]
+    exit $?
+}
+# what removing CLI_ID would remove: sends "v2 plan-remove" and waits up to 60 s for the answer naming this request's token;
+# PLAN_ANS is the line (empty when none came). Needs CLI_TARGET and CLI_TOKEN.
+PLAN_ANS=
+cli_plan() {
+    cli_send "v2 plan-remove $CLI_TARGET $CLI_TOKEN"
+    i=0 PLAN_ANS=
+    while [ "$i" -lt 60 ]; do
+        if [ -s "$RUN/app-plan" ]; then
+            read -r PLAN_ANS < "$RUN/app-plan" 2>/dev/null || true
+            case $PLAN_ANS in "$CLI_TARGET#$CLI_TOKEN "*) break ;; esac
+            PLAN_ANS=
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+}
+# no usable answer to a removal check: a running line is another operation holding the installer
+cli_noplan() {
+    set -f; set -- $(sed -n '/^v2 running /p' "$STATUS" 2>/dev/null | head -n 1); set +f
+    if [ "${3:-}" ]; then cli_busy "$3" "${4:-}"
+    else echo "The removal could not be checked." >&2; fi
+    exit 1
+}
+cli_main() { # VERB [-y] ID
+    CLI_VERB=$1; shift
+    if [ "$CLI_VERB" = install ] && [ $# -ge 2 ]; then cli_multi "$@"; return; fi
+    yes=0
+    [ "${1:-}" = -y ] && { yes=1; shift; }
+    need_id "${1:-}"
+    # (installing is refused for every retired id, installed or not)
+    [ "$CLI_VERB" != install ] || ! retired_id "$1" || { echo "kestrel-app: $1 is no longer offered" >&2; exit 1; }
+    CLI_ID=$1
+    CLI_TARGET=app:$CLI_ID
+    CLI_NAME=$(get "$CLI_ID" name)
+    CLI_TOKEN=k$$$(date +%s)
+    # what the system says first (files only): an app that is not there is not removed, one with nothing to patch is not patched
+    st=$(state "$CLI_ID")
+    case $CLI_VERB:$st in
+        install:unavailable) echo "$CLI_NAME is not available on $(distro_label)." >&2; exit 1 ;;
+        remove:missing|remove:unavailable) echo "$CLI_NAME is not installed." >&2; exit 1 ;;
+        patch:installed) echo "$CLI_NAME has nothing to patch." >&2; exit 1 ;;
+        patch:missing|patch:unavailable) echo "$CLI_NAME is not installed." >&2; exit 1 ;;
+    esac
+    if [ ! -p "$FIFO" ] || { command -v pgrep >/dev/null 2>&1 && ! pgrep -f '(^|/)sh [^ ]*kestrel-desktopd( |$)' >/dev/null 2>&1; }; then
+        echo "Start Linux from Kestrel first." >&2
+        exit 1
+    fi
+    if [ ! -w "$FIFO" ] && [ -z "$TEST" ]; then
+        # (the test switches never reach the root instance: they are removed from its environment)
+        if [ "$yes" = 1 ]; then exec sudo env -u KESTREL_APP_TEST -u KESTREL_APP_ROOT -u KESTREL_DESKTOPD_TEST "$here/kestrel-app" "$CLI_VERB" -y "$CLI_ID"; fi
+        exec sudo env -u KESTREL_APP_TEST -u KESTREL_APP_ROOT -u KESTREL_DESKTOPD_TEST "$here/kestrel-app" "$CLI_VERB" "$CLI_ID"
+    fi
+    if [ "$CLI_VERB" = remove ]; then
+        cli_plan
+        case $PLAN_ANS in
+            "$CLI_TARGET#$CLI_TOKEN ok "*) ;;
+            "$CLI_TARGET#$CLI_TOKEN refused "*) echo "$CLI_NAME was not removed: ${PLAN_ANS#"$CLI_TARGET#$CLI_TOKEN refused "} would be removed with it." >&2; exit 1 ;;
+            *) cli_noplan ;;
+        esac
+        if [ "$yes" != 1 ]; then
+            printf 'Remove %s? [y/N] ' "$CLI_NAME" >&2
+            reply=n
+            read -r reply || true
+            case $reply in y|Y|yes|YES) ;; *) exit 1 ;; esac
+        fi
+    fi
+    ino0=$(cli_ino)
+    cli_send "v2 $CLI_VERB $CLI_TARGET $CLI_TOKEN"
+    cli_follow "$ino0"
+}
+# the installer is running: its pipe is there and kestrel-desktopd is a process (the test of every request)
+cli_running() {
+    [ -p "$FIFO" ] || return 1
+    ! command -v pgrep >/dev/null 2>&1 || pgrep -f '(^|/)sh [^ ]*kestrel-desktopd( |$)' >/dev/null 2>&1
+}
+# the request goes through the pipe, which only root (or the Linux user's group) may write: the same program again under sudo
+cli_sudo() { # ARGS...
+    if [ ! -w "$FIFO" ] && [ -z "$TEST" ]; then
+        exec sudo env -u KESTREL_APP_TEST -u KESTREL_APP_ROOT -u KESTREL_DESKTOPD_TEST "$here/kestrel-app" "$@"
+    fi
+}
+# plan-remove ID: what the removal would remove, as "ok N" or "refused PKG..." (exit status 1)
+cli_planremove() { # ID
+    need_id "${1:-}"
+    CLI_ID=$1 CLI_TARGET=app:$1
+    CLI_NAME=$(get "$CLI_ID" name)
+    case $(state "$CLI_ID") in missing|unavailable) echo "$CLI_NAME is not installed." >&2; exit 1 ;; esac
+    cli_running || { echo "Start Linux from Kestrel first." >&2; exit 1; }
+    cli_sudo plan-remove "$CLI_ID"
+    CLI_TOKEN=k$$$(date +%s)
+    cli_plan
+    case $PLAN_ANS in
+        "$CLI_TARGET#$CLI_TOKEN ok "*) echo "${PLAN_ANS#"$CLI_TARGET#$CLI_TOKEN "}" ;;
+        "$CLI_TARGET#$CLI_TOKEN refused "*) echo "${PLAN_ANS#"$CLI_TARGET#$CLI_TOKEN "}"; exit 1 ;;
+        *) cli_noplan ;;
+    esac
+}
+# size ID...: what installing the apps would download, measured by the installer (one measure at a time: a newer request of
+# another client replaces ours, which is then asked once more). Only the inode of desktop-size that is not the one noted before
+# the request is ever read, so an older answer is never taken for ours. Prints "DOWNLOAD+APPROX INSTALLED exact|about".
+size_fail() { echo "The size could not be worked out." >&2; exit 1; }
+cli_size() { # ID...
+    [ $# -ge 1 ] || usage
+    [ $# -le 15 ] || { echo "At most 15 apps at a time." >&2; exit 1; }
+    for sid in "$@"; do
+        valid_id "$sid" || { echo "$sid is not in Kestrel's list." >&2; exit 1; }
+        ! retired_id "$sid" || { echo "kestrel-app: $sid is no longer offered" >&2; exit 1; }
+    done
+    ids=
+    for sid in "$@"; do
+        [ "$(state "$sid")" != unavailable ] || { echo "$(get "$sid" name) is not available on $(distro_label)." >&2; exit 1; }
+        case ",$ids," in *",$sid,"*) echo "$(get "$sid" name) is listed twice." >&2; exit 1 ;; esac
+        ids=${ids:+$ids,}$sid
+    done
+    cli_running || { echo "Start Linux from Kestrel first." >&2; exit 1; }
+    multi=0
+    ! grep -qxF 'v2 multi' "$RUN/desktop-caps" 2>/dev/null || multi=1
+    if [ "$multi" = 0 ] && [ $# -ge 2 ]; then echo "Restart Linux from Kestrel to install several apps at once." >&2; exit 1; fi
+    cli_sudo size $(echo "$ids" | tr ',' ' ')
+    szf=$RUN/desktop-size
+    if [ "$multi" = 1 ]; then sz_tg=multi:$ids; else sz_tg=app:$ids; fi
+    sz_tok=k$$$(date +%s)
+    sz_own=$sz_tg#$sz_tok
+    sz_wait=${KESTREL_APP_SIZE_WAIT:-200}
+    case $sz_wait in ''|*[!0-9]*) sz_wait=200 ;; esac
+    sz_ino0=$(stat -c %i "$szf" 2>/dev/null || true)
+    cli_send "v2 size $sz_tg $sz_tok"
+    sz_resent=0 sz_t0=$(date +%s) sz_old=
+    # (the program that started this one: when it is gone nobody reads the answer, so this ends too)
+    sz_pp=$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ') || sz_pp=
+    while :; do
+        sz_cp=$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ') || sz_cp=
+        [ -z "$sz_pp" ] || [ "$sz_cp" = "$sz_pp" ] || exit 1
+        sz_ino=$(stat -c %i "$szf" 2>/dev/null || true)
+        if [ -n "$sz_ino" ] && [ "$sz_ino" != "$sz_ino0" ]; then
+            sz_line=
+            read -r sz_line < "$szf" 2>/dev/null || true
+            set -f; set -- $sz_line; set +f
+            if [ "${1:-}" = "$sz_own" ]; then
+                [ "${2:-}" != failed ] || size_fail
+                case ${2:-}:${3:-}:${4:-0} in *[!0-9:]*|:*|*::*) size_fail ;; esac
+                if [ "$multi" = 1 ]; then
+                    sz_ap=${4:-0}
+                    echo "$(($2 + sz_ap)) $3 $([ "$sz_ap" = 0 ] && echo exact || echo about)"
+                else
+                    echo "$2 $3 exact"
+                fi
+                exit 0
+            fi
+            case ${1:-} in
+                multi:*#*)
+                    # another client's several-apps measure replaced ours: ask once more under a fresh token (the stopped
+                    # measure then writes nothing, its token no longer being the installer's), then give up. A late line that
+                    # still names one of our own earlier tokens is no displacement.
+                    if [ "$multi" = 1 ]; then
+                        case " $sz_old " in *" ${1#*#} "*) continue_wait=1 ;; *) continue_wait= ;; esac
+                        if [ -z "$continue_wait" ]; then
+                            [ "$sz_resent" = 0 ] || size_fail
+                            sz_resent=1
+                            sz_ino0=$sz_ino
+                            sz_old="$sz_old $sz_tok"
+                            sz_tok=${sz_tok}r
+                            sz_own=$sz_tg#$sz_tok
+                            cli_send "v2 size $sz_tg $sz_tok"
+                        fi
+                    fi ;;
+            esac
+        fi
+        [ $(($(date +%s) - sz_t0)) -lt "$sz_wait" ] || size_fail
+        sleep 1
+    done
+}
+# cancel: the running download of an app or a selection, whoever started it (a cancel without a token is the installer's rule)
+cli_cancel() {
+    cc_line=
+    [ ! -r "$STATUS" ] || read -r cc_line < "$STATUS" 2>/dev/null || true
+    set -f; set -- $cc_line; set +f
+    case ${1:-}:${2:-}:${3:-}:${4:-} in
+        v2:running:app:*:download|v2:running:multi:*:download) ;;
+        *) echo "Nothing is being downloaded." >&2; exit 1 ;;
+    esac
+    cc_tg=${3%%#*}
+    cli_running || { echo "Start Linux from Kestrel first." >&2; exit 1; }
+    cli_sudo cancel
+    cli_send "v2 cancel $cc_tg"
+}
+# watch: the installer's state as lines for a window, one round a second (KESTREL_APP_WATCH_TICK); a line is printed when it
+# differs from the last round's (the first round prints all). Tab separated:
+#   distro KEY LABEL                          first round only, before anything else
+#   gone                                      the installer is not running (nothing else that round)
+#   caps multi|single                         whether the installer takes several apps at once
+#   catalog SERIAL HASH                       the catalog folder is resolved again every round
+#   running TARGET KIND PHASE PCT DONE TOTAL TEXT ACTIVITY | done TARGET | failed TARGET SENTENCE | idle
+#   multi STATE MODE | app ID STATUS SENTENCE | all SENTENCE | multi none     from the several-apps record
+# TARGET has no token. A TEXT that only counts seconds ("(12 s)") is no change. After 15 quiet rounds an empty line is printed, so
+# that a reader that has gone ends this command (it ends on any failed write). It never writes a file.
+W_NL='
+'
+w_add() { w_cur=$w_cur$1$W_NL; }
+cli_watch() {
+    w_tab=$(printf '\t')
+    w_us=$(printf '\037')
+    w_tick=${KESTREL_APP_WATCH_TICK:-1}
+    # (a tick that is not a positive number, such as 0, "." or 1.2.3, is 1)
+    case $w_tick in ''|*[!0-9.]*|.*|*.|*.*.*) w_tick=1 ;; esac
+    [ -n "$(printf '%s' "$w_tick" | tr -d '0.')" ] || w_tick=1
+    w_first=1 w_prev= w_quiet=0 w_had=0
+    while :; do
+        w_cur= w_runkey= w_runfull=
+        w_build
+        w_out=0
+        if [ "$w_first" = 1 ]; then
+            printf 'distro\t%s\t%s\n' "$DISTRO" "$(distro_label)" || exit 0
+            w_out=1
+        fi
+        while IFS= read -r w_l; do
+            [ -n "$w_l" ] || continue
+            case "$W_NL$w_prev" in *"$W_NL$w_l$W_NL"*) continue ;; esac
+            # (a status line's key carries the request's token after a separator, so two operations that end in the same
+            # line each print; the line is printed without it)
+            if [ "$w_l" = "$w_runkey" ]; then printf '%s\n' "$w_runfull" || exit 0; else printf '%s\n' "${w_l%%"$w_us"*}" || exit 0; fi
+            w_out=1
+        done <<WEOF
+$w_cur
+WEOF
+        w_prev=$w_cur
+        if [ "$w_out" = 1 ]; then w_quiet=0
+        else
+            w_quiet=$((w_quiet + 1))
+            if [ "$w_quiet" -ge 15 ]; then printf '\n' || exit 0; w_quiet=0; fi
+        fi
+        [ "${KESTREL_APP_WATCH_ONCE:-}" != 1 ] || exit 0
+        w_first=0
+        sleep "$w_tick"
+    done
+}
+w_build() {
+    if ! cli_running; then w_add gone; return; fi
+    if grep -qxF 'v2 multi' "$RUN/desktop-caps" 2>/dev/null; then w_add "caps${w_tab}multi"; else w_add "caps${w_tab}single"; fi
+    w_cd=$CAT
+    if [ -z "$CATFIXED" ]; then
+        for w_d in "$here/../share/apps" "$here/../share/apps-builtin" /opt/kestrel/tools/share/apps-builtin; do
+            [ -f "$w_d/ORDER" ] && { w_cd=$w_d; break; }
+        done
+    fi
+    w_ser=$(sed -n 1p "$w_cd/SERIAL" 2>/dev/null) || w_ser=
+    case $w_ser in ''|*[!0-9]*) w_ser=0 ;; esac
+    w_hash=$(sed -n 2p "$w_cd/SERIAL" 2>/dev/null) || w_hash=
+    w_add "catalog${w_tab}${w_ser}${w_tab}${w_hash}"
+    w_line=
+    [ ! -r "$STATUS" ] || read -r w_line < "$STATUS" 2>/dev/null || true
+    set -f; set -- $w_line; set +f
+    case ${1:-}:${2:-} in
+        v2:running)
+            w_tg=${3%%#*} w_ph=${4:-} w_text=$w_line
+            for _ in 1 2 3 4 5 6 7; do w_text=${w_text#* }; done
+            [ $# -ge 8 ] || w_text=
+            w_act=
+            case $w_text in *"$w_tab"*) w_act=${w_text#*"$w_tab"}; w_text=${w_text%%"$w_tab"*} ;; esac
+            case $w_ph in remove|patch) w_kind=$w_ph ;; *) w_kind=install ;; esac
+            w_base="running${w_tab}${w_tg}${w_tab}${w_kind}${w_tab}${w_ph}${w_tab}${5:-}${w_tab}${6:-}${w_tab}${7:-}${w_tab}"
+            w_runfull=$w_base$w_text$w_tab$w_act
+            case ${3:-} in *'#'*) w_tok=${3#*#} ;; *) w_tok= ;; esac
+            w_runkey=$w_base$(printf '%s' "$w_text" | sed 's/ ([0-9]* s)$//')$w_tab$w_act$w_us$w_tok
+            w_add "$w_runkey" ;;
+        v2:done|v2:failed)
+            # a line without a token is told apart by the file it is in: a new file is a new operation
+            case ${3:-} in *'#'*) w_tok=${3#*#} ;; *) w_tok=i$(stat -c %i "$STATUS" 2>/dev/null || true) ;; esac
+            if [ "$2" = done ]; then w_add "done${w_tab}${3%%#*}${w_us}${w_tok}"
+            else
+                w_text=$w_line
+                for _ in 1 2 3 4; do w_text=${w_text#* }; done
+                [ $# -ge 5 ] || w_text=
+                w_add "failed${w_tab}${3%%#*}${w_tab}$(printf '%s' "$w_text" | tr '\t' ' ')${w_us}${w_tok}"
+            fi ;;
+        *) w_add idle ;;
+    esac
+    if [ -r "$RUN/multi-record" ]; then
+        w_had=1
+        while IFS= read -r w_r || [ -n "$w_r" ]; do
+            case $w_r in
+                "v2 multi "*)
+                    w_rest=${w_r#v2 multi }
+                    case $w_rest in *" "*) w_rest=${w_rest#* } ;; *) w_rest= ;; esac
+                    case $w_rest in *" "*) w_st=${w_rest%% *} w_md=${w_rest#* } ;; *) w_st=$w_rest w_md= ;; esac
+                    w_add "multi${w_tab}${w_st}${w_tab}${w_md}" ;;
+                "app "*)
+                    w_rest=${w_r#app }
+                    case $w_rest in *" "*) w_id=${w_rest%% *} w_rest=${w_rest#* } ;; *) w_id=$w_rest w_rest= ;; esac
+                    case $w_rest in *" "*) w_st=${w_rest%% *} w_sen=${w_rest#* } ;; *) w_st=$w_rest w_sen= ;; esac
+                    w_add "app${w_tab}${w_id}${w_tab}${w_st}${w_tab}$(printf '%s' "$w_sen" | tr '\t' ' ')" ;;
+                "all "*) w_add "all${w_tab}$(printf '%s' "${w_r#all }" | tr '\t' ' ')" ;;
+            esac
+        done < "$RUN/multi-record"
+    elif [ "$w_had" = 1 ]; then
+        w_had=0
+        w_add "multi${w_tab}none"
+    fi
+}
+# --- end terminal front end
+
+WT=
+cleanup() { [ -z "$WT" ] || rm -rf "$WT"; }
+trap cleanup EXIT
+
+cmd=${1:-}
+case $cmd in
+    list)
+        case ${2:-} in ''|--full) ;; *) usage ;; esac
+        [ $# -le 2 ] || usage
+        arch_sfx=
+        [ "$DISTRO" != arch ] || arch_sfx=" · Also updates the system"
+        while read -r id; do
+            [ -n "$id" ] || continue
+            valid_id "$id" || continue
+            offered "$id" || continue
+            if [ "${2:-}" = --full ]; then
+                ic=$(get "$id" icon)
+                [ -n "$ic" ] && [ -f "$CAT/$ic" ] && ic=$CAT/$ic || ic=
+                printf '%s\t%s\t%s\t%s\t%s\t%s%s\n' "$id" "$(state "$id")" "$(get "$id" name)" "$(get "$id" category)" "$ic" "$(get "$id" line)" "$arch_sfx"
+            else
+                printf '%s\t%s\t%s\n' "$id" "$(state "$id")" "$(get "$id" name)"
+            fi
+        done < "$CAT/ORDER"
+        ;;
+    check)
+        need_id "${2:-}"
+        s=$(state "$2")
+        echo "$s"
+        [ "$s" = installed ]
+        ;;
+    __pkgs)
+        need_id "${2:-}"
+        need_offered "$2"
+        p=$(get "$2" pkgs)
+        [ -n "$p" ] || { echo "$2 is not available on $DISTRO" >&2; exit 1; }
+        echo "$p"
+        ;;
+    __distro) echo "$DISTRO" ;;
+    __repo-present) need_id "${2:-}"; repo_present "$2" ;;
+    __approx) need_id "${2:-}"; approx_bytes "$2" ;;
+    __sizeinfo)
+        shift
+        for id in "$@"; do need_id "$id"; done
+        for id in "$@"; do
+            if repo_present "$id"; then pr=1; else pr=0; fi
+            pk=$(get "$id" pkgs)
+            echo "$id $(state "$id") $pr $(approx_bytes "$id")${pk:+ $pk}"
+        done
+        ;;
+    __repo-setup) need_root "$cmd"; need_id "${2:-}"; repo_setup "$2" ;;
+    __repo-remove) need_root "$cmd"; need_id "${2:-}"; repo_remove "$2" ;;
+    __patch) need_root "$cmd"; need_id "${2:-}"; patch "$2" ;;
+    __unpatch) need_root "$cmd"; need_id "${2:-}"; unpatch "$2" ;;
+    __refresh) need_root "$cmd"; klog "catalog $CATSERIAL ($CAT)"; refresh ;;
+    catalog)
+        if [ "${2:-}" = --hash ]; then sed -n 2p "$CAT/SERIAL" 2>/dev/null || true; else echo "$CATKIND $CATSERIAL"; fi
+        ;;
+    __setup)
+        need_root "$cmd"
+        klog "catalog $CATSERIAL ($CAT)"
+        mesa_dpkg_setup
+        load_hook firefox
+        mozilla_setup_files
+        ;;
+    __mesa-dpkg) need_root "$cmd"; mesa_dpkg_setup ;;
+    __plan-remove)
+        need_id "${2:-}"
+        WT=$(mktemp -d)
+        plan_remove "$2"
+        ;;
+    install|remove|patch) cli_main "$@" ;;
+    size) shift; cli_size "$@" ;;
+    plan-remove) cli_planremove "${2:-}" ;;
+    cancel) cli_cancel ;;
+    watch) cli_watch ;;
+    *) usage ;;
+esac

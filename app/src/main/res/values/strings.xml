@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kestrel</string>
+    <string name="session_channel">Linux session</string>
+    <string name="session_running">Linux is running</string>
+    <string name="session_starting">Starting Linux…</string>
+    <string name="session_recovering">Linux did not stop cleanly last time: finishing interrupted package changes…</string>
+    <string name="session_stopping">Stopping Linux…</string>
+    <string name="session_failed">Linux stopped unexpectedly (exit %1$d). Logs: %2$s</string>
+    <string name="session_maintenance">A backup or restore is running: open Kestrel again when it has finished.</string>
+    <string name="no_system">No Linux system is installed yet.</string>
+    <string name="stop">Stop Linux</string>
+    <string name="key_capture_label">Kestrel keyboard shortcuts</string>
+    <string name="key_capture_description">While a Kestrel window is in front, the keyboard shortcuts Android keeps for itself (Alt+Tab, Alt+Esc and the Windows key\'s combinations) go to Linux instead. Kestrel reads no screen content, takes no other keys and nothing typed in other apps.</string>
+</resources>

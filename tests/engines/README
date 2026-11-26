@@ -1,0 +1,13 @@
+Snapshots of kestrel-app for the engine levels below the current one (guest/tools/CATALOG_ENGINE).
+
+tools/test-catalog.sh runs tools/test-kestrel-app.sh against the catalog once per engine level, from 1 to the highest "needs" in
+the catalog (at most the current level). The current level runs the project's own guest/tools/bin/kestrel-app; every lower level
+runs tests/engines/<level>/kestrel-app, and a missing snapshot fails the test.
+
+Before raising CATALOG_ENGINE from N to N+1: copy guest/tools/bin/kestrel-app, as it is at level N, to
+tests/engines/N/kestrel-app. A catalog that is published after the raise must still work with the program of every older
+app.
+
+The same tools/test-kestrel-app.sh runs against every snapshot, so a case that tests behaviour newer than a level must be
+level-guarded: it checks $KESTREL_CATALOG_LEVEL (empty = the current program) and is skipped, or expects the older behaviour, below
+the level that introduced it.

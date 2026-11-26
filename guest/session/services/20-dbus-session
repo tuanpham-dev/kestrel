@@ -1,0 +1,2 @@
+exec=exec dbus-daemon --session --nofork --nopidfile --address=unix:path=$XDG_RUNTIME_DIR/bus
+wait=$XDG_RUNTIME_DIR/bus

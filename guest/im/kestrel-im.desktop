@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Kestrel keyboard
+Comment=Opens Android's on-screen keyboard for text fields of a nested desktop
+Exec=/usr/libexec/kestrel/kestrel-im
+NoDisplay=true
+X-KDE-Wayland-VirtualKeyboard=true

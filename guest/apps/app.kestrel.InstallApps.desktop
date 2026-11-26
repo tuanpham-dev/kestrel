@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Install apps
+Comment=Popular apps, set up to run in Kestrel
+Exec=/opt/kestrel/tools/libexec/kestrel-install-apps
+Icon=app.kestrel.InstallApps
+Categories=System;
+StartupNotify=true
+StartupWMClass=app.kestrel.InstallApps
+Terminal=false

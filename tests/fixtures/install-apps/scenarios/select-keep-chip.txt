@@ -1,0 +1,23 @@
+# A chip change keeps the ticks; Escape clears them and leaves Select mode.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size *
+  out 640000000 900000000 exact
+@wait-idle
+@click-select
+@tick gimp
+@tick vlc
+@click-chip Media
+@expect-rows vlc,kdenlive,obs-studio,audacity
+@expect-selected gimp,vlc
+@expect-bar Install 2 apps · 640 MB
+@click-chip All
+@expect-selected gimp,vlc
+@key Escape
+@expect-select-mode false
+@expect-selected
+@expect-bar
+@expect-button gimp Install

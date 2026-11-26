@@ -1,0 +1,71 @@
+#!/bin/sh
+# The service manager of root mode (service 15-kestrel-units): systemd itself cannot
+# run (no PID namespace, no CONFIG_FHANDLE), so docker-systemctl-replacement starts the
+# packages' enabled units (multi-user.target) at session start and stops every running one at
+# session stop; `systemctl` talks to it. It does not restart units that die, and timers, sockets
+# and user units are not run. /run/systemd/system tells package scripts (deb-systemd-invoke,
+# invoke-rc.d) to use systemctl; it exists only while this runs. Outside root mode: nothing (the
+# trap backend runs services through kestrel-init only).
+LIB=/usr/lib/aarch64-linux-gnu/kestrel/libkestrel-root.so
+SC="python3 -W ignore::SyntaxWarning /usr/libexec/kestrel/systemctl.py"
+if [ "$(head -c 8 /.kestrel-backend 2>/dev/null)" != root ]; then
+    # (the trap runtime does all this itself)
+    [ -f /etc/ld.so.preload ] && sed -i "\|^$LIB\$|d" /etc/ld.so.preload && [ ! -s /etc/ld.so.preload ] && rm -f /etc/ld.so.preload
+    exit 0
+fi
+# root mode's preload for every program, whatever its environment (pg_ctlcluster and sudo clear
+# LD_PRELOAD): the KGSL node's DRM version, SysV shared memory
+grep -qx "$LIB" /etc/ld.so.preload 2>/dev/null || echo "$LIB" >> /etc/ld.so.preload
+# /run is a fresh tmpfs every session: the packages' runtime directories and files (tmpfiles.d)
+systemd-tmpfiles --create --prefix=/run --prefix=/var/run >/dev/null 2>&1
+# (systemd's tmpfiles.d makes /run/systemd/seats and sessions too: with them GNOME Shell expects a
+# running logind and dies at start asking org.freedesktop.login1; there is none)
+rmdir /run/systemd/seats /run/systemd/sessions 2>/dev/null
+rm -rf /run/systemd/system
+mkdir -p /run/systemd/system /var/log/journal
+G=/run/systemd/system
+# the packages' generators (PostgreSQL's clusters...), not systemd's own (each directory once:
+# /lib is /usr/lib on a merged system)
+seen=
+for d in /usr/lib/systemd/system-generators /lib/systemd/system-generators; do
+    r=$(readlink -f "$d" 2>/dev/null) || continue
+    case " $seen " in *" $r "*) continue ;; esac
+    seen="$seen $r"
+    for g in "$r"/*; do
+        case "${g##*/}" in systemd-*|'*') continue ;; esac
+        [ -x "$g" ] && timeout 30 "$g" "$G" "$G" "$G" 2>&1 | sed "s|^|${g##*/}: |"
+    done
+done
+# what an enabled service wants (postgresql.service -> postgresql@17-main.service): started
+# with the default target too (the service manager follows .wants of targets, not of services)
+mkdir -p "$G/multi-user.target.wants"
+for svc in /etc/systemd/system/multi-user.target.wants/*.service; do
+    w="$G/${svc##*/}.wants"
+    [ -d "$w" ] || continue
+    for u in "$w"/*; do [ -e "$u" ] && ln -sfn "$(readlink -f "$u")" "$G/multi-user.target.wants/${u##*/}"; done
+done
+# the init loop checks for dead processes every SYSTEMCTL_INITLOOP seconds (it reads all of /proc)
+SYSTEMCTL_INITLOOP=30 $SC init &
+pid=$!
+stop() {
+    # every unit started at boot (the wants lists, generated instances included) or by hand
+    # (a state file), in turn, then the init loop
+    units=
+    for f in /run/*.service.status "$G"/multi-user.target.wants/*.service /etc/systemd/system/multi-user.target.wants/*.service; do
+        [ -e "$f" ] || continue
+        u=${f##*/}; u=${u%.status}
+        case " $units " in *" $u "*) ;; *) units="$u $units" ;; esac
+    done
+    # (is-active does not know units started through a generated .wants: each is stopped, which
+    # is harmless for one not running)
+    for u in $units; do
+        timeout 15 $SC stop "$u" >/dev/null 2>&1
+    done
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid"
+    rm -rf /run/systemd/system
+    exit 0
+}
+trap stop TERM INT HUP
+wait "$pid"
+rm -rf /run/systemd/system

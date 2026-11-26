@@ -1,0 +1,58 @@
+# Kestrel's Mesa for Arch Linux ARM: the same release, patches and options as the
+# Debian package (mesa/build-deb.sh): Turnip on KGSL, Zink and GBM, installed under
+# /opt/kestrel/mesa beside Arch's own Mesa, which stays the software fallback.
+# Built by mesa/arch/build.sh, which puts the patches and the tarball next to this file.
+pkgname=kestrel-mesa
+_mesaver=@MESA_VERSION@
+pkgver=${_mesaver}.k@KESTREL_REVISION@
+pkgrel=1
+pkgdesc="Mesa for Kestrel: Turnip on KGSL, Zink and GBM (under /opt/kestrel/mesa)"
+arch=(aarch64)
+url="https://mesa3d.org"
+license=(MIT)
+depends=(libdrm expat zlib zstd libelf libglvnd libx11 libxcb libxshmfence libxrandr libxxf86vm wayland vulkan-icd-loader)
+makedepends=(meson ninja python-mako python-packaging python-yaml python-ply glslang wayland-protocols libxrandr byacc flex bison)
+options=(!lto !debug)
+source=("mesa-${_mesaver}.tar.xz" @PATCHES@)
+sha256sums=('@MESA_SHA256@' @PATCH_SUMS@)
+
+prepare() {
+    cd "mesa-${_mesaver}"
+    for p in "$srcdir"/*.patch; do
+        echo "applying ${p##*/}"
+        patch -p1 --fuzz=0 --no-backup-if-mismatch < "$p"
+    done
+}
+
+build() {
+    # as mesa/build-deb.sh, with Arch's library directory (plain meson: arch-meson turns every
+    # optional feature on, which these driver choices do not allow)
+    meson setup "mesa-${_mesaver}" build \
+        --prefix=/opt/kestrel/mesa --libdir=lib \
+        --buildtype=release -Db_ndebug=true --wrap-mode=nofallback \
+        -Dplatforms=x11,wayland \
+        -Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm,kgsl \
+        -Dgallium-drivers=zink \
+        -Dopengl=true -Dglx=dri -Degl=enabled -Dgles1=disabled -Dgles2=enabled \
+        -Dglvnd=enabled -Dglvnd-vendor-name=kestrel \
+        -Dgbm=enabled -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
+        -Dvideo-codecs= -Dtools= -Dvulkan-layers= -Dbuild-tests=false
+    ninja -C build
+}
+
+package() {
+    local P=/opt/kestrel/mesa
+    DESTDIR="$pkgdir" meson install -C build --no-rebuild --quiet
+    rm -rf "$pkgdir$P/include" "$pkgdir$P/lib/pkgconfig"
+    echo "${pkgver}" > "$pkgdir$P/kestrel-mesa.version"
+    # the loaders find this build without touching Arch's files (same names as on Debian, so
+    # /etc/kestrel/environment works unchanged apart from the library directory)
+    install -d "$pkgdir/usr/share/vulkan/icd.d" "$pkgdir/usr/share/glvnd/egl_vendor.d"
+    sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"$P/lib/libvulkan_freedreno.so\"#" \
+        "$pkgdir$P"/share/vulkan/icd.d/freedreno_icd.*.json > "$pkgdir/usr/share/vulkan/icd.d/kestrel_icd.aarch64.json"
+    for f in "$pkgdir$P"/share/glvnd/egl_vendor.d/*.json; do
+        [ -e "$f" ] || continue
+        sed "s#\"library_path\" *: *\"[^\"]*\"#\"library_path\" : \"$P/lib/libEGL_kestrel.so.0\"#" \
+            "$f" > "$pkgdir/usr/share/glvnd/egl_vendor.d/10_kestrel.json"
+    done
+}

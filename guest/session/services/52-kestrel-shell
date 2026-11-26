@@ -1,0 +1,5 @@
+# The touch shell: home screen of app icons, status and navigation bars. Whatever the desktop, it
+# runs when the shell switch is on; then it replaces XFCE's panel and desktop and is the launcher of
+# KDE apps and GNOME apps (Plasma and GNOME themselves do not start).
+shell=on
+exec=t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-shell ] || t=/usr/libexec/kestrel; exec $t/kestrel-shell

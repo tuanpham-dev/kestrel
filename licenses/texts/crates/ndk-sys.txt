@@ -1,0 +1,6 @@
+ndk-sys (https://github.com/rust-mobile/ndk): its package holds no licence file; the repository's LICENSE-MIT and
+LICENSE-APACHE carry no copyright line. Authors, from Cargo.toml:
+
+The Rust Windowing contributors
+
+Licensed under the MIT license or the Apache License, Version 2.0, at your option (Cargo.toml: MIT OR Apache-2.0).

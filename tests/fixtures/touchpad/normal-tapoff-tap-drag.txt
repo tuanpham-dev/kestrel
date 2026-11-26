@@ -1,0 +1,2 @@
+# normal state, tap to click OFF: tap then drag
+# no events were delivered to the app for this gesture

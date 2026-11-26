@@ -1,0 +1,10 @@
+# `kestrel-app list --full` exits 1 (the catalog is missing): the window says so.
+list-fail
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@expect-top Kestrel's app list is missing. Restart Linux from Kestrel.
+@expect-rows
+@expect-select disabled

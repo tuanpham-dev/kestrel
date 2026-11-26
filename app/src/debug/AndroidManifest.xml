@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <!-- debug builds only: draws SVG files with the app's renderer into PNGs (see IconDump) -->
+        <activity android:name=".dev.IconDumpActivity" android:exported="true" android:excludeFromRecents="true" />
+        <!-- debug builds only: the app catalog's test channel (address override, check now); see tools/catalog.sh check-now -->
+        <receiver android:name=".dev.CatalogDebugReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="app.kestrel.linux.dev.CATALOG" />
+            </intent-filter>
+        </receiver>
+        <!-- debug builds only: keyboard layout command; see KeyboardDebugReceiver -->
+        <receiver android:name=".dev.KeyboardDebugReceiver" android:exported="true" />
+        <!-- debug builds only: the desktop is exported so adb's shell can open it with the boolean extra
+             dev_localnet_sheet (the local-network sheet's visual check; see DesktopActivity), without root -->
+        <activity android:name=".desktop.DesktopActivity" android:exported="true" tools:replace="android:exported" />
+    </application>
+</manifest>

@@ -1,0 +1,100 @@
+#!/bin/sh
+# Stands in for gtk-update-icon-cache / gtk4-update-icon-cache (diverted by kestrel-desktopd's speed_setup, reached
+# through /usr/local/libexec/kestrel-icon-cache-stub; the real programs are /usr/bin/<name>.real).
+# Only a call from a package script (dpkg sets DPKG_MAINTSCRIPT_PACKAGE or DPKG_RUNNING_VERSION) for a theme directory
+# directly under /usr/share/icons that has no icon-theme.cache yet is filtered: a cache is built only for hicolor,
+# Adwaita, the themes named in /etc/kestrel/icon-cache-themes and every theme they inherit from; for any other such
+# theme the call succeeds without output (one line in /var/log/kestrel/icon-cache.log). Every other call runs the
+# real program as is: --validate, a user's own call, another directory, a theme that already has a cache (a cache is
+# never deleted), without the list, with KESTREL_ICON_CACHE_ALL=1 or without a directory argument.
+# KESTREL_ROOT prefixes the paths (tests only).
+R=${KESTREL_ROOT:-}
+LIST=$R/etc/kestrel/icon-cache-themes
+ICONS=$R/usr/share/icons
+BIN=$R/usr/bin
+LOG=$R/var/log/kestrel/icon-cache-times.log
+SKIPLOG=$R/var/log/kestrel/icon-cache.log
+name=${KESTREL_ICON_CACHE_NAME:-$(basename "$0")}
+
+real="$BIN/$name.real"
+# Debian 13: gtk-update-icon-cache is a link to gtk4-update-icon-cache, so its .real leads back to the other
+# diverted name; go to that program's .real so one call is one decision
+if [ -L "$real" ]; then
+    t=$(readlink "$real")
+    case $t in gtk-update-icon-cache|gtk4-update-icon-cache) real="$BIN/$t.real" ;; esac
+fi
+
+logt() { # begin|end ...
+    [ -f "$R/etc/kestrel/measure" ] && grep -qw times "$R/etc/kestrel/measure" 2>/dev/null || return 0
+    mkdir -p "$(dirname "$LOG")" 2>/dev/null
+    echo "$(date +%s.%N) $*" >> "$LOG" 2>/dev/null
+    return 0
+}
+
+run_real() {
+    if [ ! -x "$real" ]; then
+        logt begin $$ "$@"
+        logt end $$ 0 "(the real program $real is missing)"
+        exit 0
+    fi
+    logt begin $$ "$@"
+    "$real" "$@"
+    rc=$?
+    logt end $$ $rc
+    exit $rc
+}
+
+# the theme directory: the last argument that is not an option
+dir=
+validate=0
+for a in "$@"; do
+    case $a in -v|--validate) validate=1 ;; -*) ;; *) dir=$a ;; esac
+done
+
+if [ -z "$dir" ] || [ "${KESTREL_ICON_CACHE_ALL:-}" = 1 ] || [ ! -r "$LIST" ]; then
+    run_real "$@"
+fi
+[ "$validate" = 1 ] && run_real "$@"
+# only a package script's call is filtered
+[ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}${DPKG_RUNNING_VERSION:-}" ] || run_real "$@"
+# only a folder directly under the icon folder
+rd=$(cd "$dir" 2>/dev/null && pwd -P) || run_real "$@"
+ri=$(cd "$ICONS" 2>/dev/null && pwd -P) || run_real "$@"
+[ "$(dirname "$rd")" = "$ri" ] || run_real "$@"
+# a cache that is there is kept up to date, never deleted
+[ -e "$dir/icon-theme.cache" ] && run_real "$@"
+
+# allowed set: hicolor, Adwaita, the listed names, and what they inherit
+allowed=" hicolor Adwaita "
+queue=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$LIST" | grep -v '^$')
+level=0
+while [ -n "$queue" ] && [ $level -le 8 ]; do
+    next=
+    old_ifs=$IFS
+    IFS='
+'
+    for t in $queue; do
+        IFS=$old_ifs
+        case $allowed in *" $t "*) [ $level -gt 0 ] && continue ;; esac
+        allowed="$allowed$t "
+        idx=$ICONS/$t/index.theme
+        [ -r "$idx" ] || continue
+        inh=$(sed -n 's/^Inherits[[:space:]]*=[[:space:]]*//p' "$idx" | head -n 1 | tr ',' '\n' |
+            sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$')
+        next="$next$inh
+"
+    done
+    IFS=$old_ifs
+    queue=$(printf '%s' "$next" | grep -v '^$')
+    level=$((level + 1))
+done
+
+theme=$(basename "$dir")
+case $allowed in
+    *" $theme "*) run_real "$@" ;;
+esac
+logt begin $$ "$@"
+mkdir -p "$(dirname "$SKIPLOG")" 2>/dev/null
+echo "$(date '+%Y-%m-%d %H:%M:%S') skipped $name for $theme (package ${DPKG_MAINTSCRIPT_PACKAGE:-?})" >> "$SKIPLOG" 2>/dev/null
+logt end $$ 0
+exit 0

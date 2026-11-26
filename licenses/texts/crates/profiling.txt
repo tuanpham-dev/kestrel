@@ -1,0 +1,6 @@
+profiling (https://github.com/aclysma/profiling): its package holds no licence file. Copyright line, from the
+repository's LICENSE-MIT:
+
+Copyright (c) 2020 Philip Degarmo and other contributors
+
+Licensed under the MIT license or the Apache License, Version 2.0, at your option (Cargo.toml: MIT OR Apache-2.0).

@@ -1,0 +1,6 @@
+# An empty /etc/machine-id (images are made without one, as systemd's first boot would fill it) is filled
+# before D-Bus starts: from D-Bus's own copy when that is valid, else a new id (dbus-uuidgen, else the
+# kernel's random UUID). Written once, only when empty or invalid, so it stays the same afterwards.
+exec=f=/etc/machine-id; id=$(head -c 64 $f 2>/dev/null | tr -d '\n'); case $id in *[!0-9a-f]*|'') id= ;; esac; if [ ${#id} -ne 32 ]; then id=$(tr -d '\n' 2>/dev/null < /var/lib/dbus/machine-id); case $id in *[!0-9a-f]*|'') id= ;; esac; [ ${#id} -eq 32 ] || id=$(dbus-uuidgen 2>/dev/null); [ ${#id} -eq 32 ] || id=$(tr -d '\n-' < /proc/sys/kernel/random/uuid); [ ${#id} -eq 32 ] && printf '%s\n' "$id" > $f.kestrel-new && chmod 444 $f.kestrel-new && mv -f $f.kestrel-new $f; fi; mkdir -p /run/dbus && rm -f /run/dbus/pid && exec dbus-daemon --system --nofork --nopidfile
+user=root
+wait=/run/dbus/system_bus_socket

@@ -1,0 +1,3 @@
+Rule parity of the guest's kestrel-app and the app's AppCatalog. catalog/ is one catalog; expected.<distro> is
+what both list for a system of that distribution with nothing installed, at engine level 1: id and name (retired and too-new entries
+absent). tools/test-kestrel-app.sh checks `kestrel-app list`, AppCatalogTest checks AppCatalog against the same files.

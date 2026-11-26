@@ -1,0 +1,117 @@
+#!/bin/sh
+# Runs the postponed jobs of a system (root, from the 70-kestrel-postponed service, 30 s after the start): work the
+# installer put off so the install ends sooner. A job is a file /var/lib/kestrel/postponed/<name>.todo whose single
+# line is a known job name; it is run at the lowest priority and the file is renamed to <name>.done only when the job
+# exits 0. Jobs only write cache files; none of them calls dpkg, apt, dnf or pacman.
+# It starts only when no package operation runs and none is about to: kestrel-desktopd is idle (no phase file in its
+# work directory), no package manager or dpkg lock is held, and that held for QUIET checks in a row (an install is
+# often followed at once by the next one). It checks again before it restores the manual-index flag, and backs off
+# while an install starts, so the last man-db trigger of an install never meets a finished index.
+# KESTREL_ROOT prefixes the paths; KESTREL_POSTPONED_POLL (seconds between checks) and KESTREL_POSTPONED_QUIET (idle
+# checks in a row) are for tests.
+R=${KESTREL_ROOT:-}
+DIR=$R/var/lib/kestrel/postponed
+LOGF=$R/var/log/kestrel/postponed.log
+LOCK=$R/run/kestrel-postponed.lock
+PHASE=$R/run/kestrel-desktopd/.desktop-phase
+POLL=${KESTREL_POSTPONED_POLL:-10}
+QUIET=${KESTREL_POSTPONED_QUIET:-3}
+
+# set to 1 when a later install's man-db trigger is cheap enough (measured per device)
+RESTORE_MAN_AUTO_UPDATE=1
+
+log() { mkdir -p "$(dirname "$LOGF")" 2>/dev/null; echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOGF" 2>/dev/null; }
+
+[ -d "$DIR" ] || exit 0
+
+# one instance at a time: a lock on an open file (the kernel drops it when the process dies, so a leftover file
+# never blocks); without flock, a pid file checked against /proc
+mkdir -p "$(dirname "$LOCK")" 2>/dev/null
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK" || exit 0
+    flock -n 9 || exit 0
+else
+    if [ -f "$LOCK.pid" ]; then
+        p=$(cat "$LOCK.pid" 2>/dev/null)
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null && grep -q kestrel-postponed "$R/proc/$p/cmdline" 2>/dev/null; then
+            exit 0
+        fi
+    fi
+    echo $$ > "$LOCK.pid"
+    trap 'rm -f "$LOCK.pid"' EXIT
+fi
+
+# a package operation is running: kestrel-desktopd's phase file (an install or download), a held dpkg lock, or a
+# package manager process
+pkg_busy() {
+    [ -e "$PHASE" ] && return 0
+    if command -v flock >/dev/null 2>&1; then
+        for l in "$R/var/lib/dpkg/lock-frontend" "$R/var/lib/dpkg/lock" "$R/var/lib/apt/lists/lock" "$R/var/lib/pacman/db.lck"; do # names only
+            [ -e "$l" ] || continue
+            ( flock -n 8 ) 8<"$l" 2>/dev/null || return 0
+        done
+    fi
+    for c in "$R"/proc/[0-9]*/comm; do
+        [ -r "$c" ] || continue
+        case $(cat "$c" 2>/dev/null) in apt|apt-get|dpkg|dnf|pacman|unattended-upgr) return 0 ;; esac # names only
+    done
+    return 1
+}
+
+# returns when pkg_busy has been false for QUIET checks in a row
+wait_idle() {
+    n=0
+    while [ "$n" -lt "$QUIET" ]; do
+        if pkg_busy; then
+            if [ "$n" -gt 0 ] || [ -z "$waited" ]; then log "waiting: a package operation is running"; waited=1; fi
+            n=0
+        else
+            n=$((n + 1))
+        fi
+        [ "$n" -lt "$QUIET" ] && sleep "$POLL"
+    done
+    waited=
+}
+
+# the lowest priority; ionice only where the system accepts it (Android's filter or the runtime may refuse it)
+LOWPRI="nice -n 19"
+if command -v ionice >/dev/null 2>&1 && ionice -c 3 true >/dev/null 2>&1; then
+    LOWPRI="nice -n 19 ionice -c 3"
+fi
+
+job_mandb() {
+    $LOWPRI mandb -q || return $?
+    if [ "$RESTORE_MAN_AUTO_UPDATE" = 1 ]; then
+        # an install may have started while the index was built: the flag comes back only when it is over
+        pkg_busy && { log "waiting to restore the index flag: a package operation started"; wait_idle; }
+        # later installs update the index again (what the installer removed before the install)
+        if [ -d "$R/var/lib/man-db" ]; then
+            # (man-db's own debconf switch is set back by kestrel-desktopd right after the install)
+            : > "$R/var/lib/man-db/auto-update" 2>/dev/null &&
+                { chown man "$R/var/lib/man-db/auto-update" 2>/dev/null || true; }
+        fi
+    fi
+    return 0
+}
+
+for todo in "$DIR"/*.todo; do
+    [ -f "$todo" ] || continue
+    base=${todo##*/}
+    name=${base%.todo}
+    job=$(head -n 1 "$todo" 2>/dev/null)
+    case $job in
+        mandb) ;;
+        *) log "$name: unknown job '$job' skipped"; continue ;;
+    esac
+    wait_idle
+    start=$(date +%s)
+    log "$name: start ($job)"
+    "job_$job"
+    rc=$?
+    end=$(date +%s)
+    log "$name: end status $rc after $((end - start)) s"
+    if [ $rc -eq 0 ]; then
+        mv -f "$todo" "$DIR/$name.done" 2>/dev/null
+    fi
+done
+exit 0

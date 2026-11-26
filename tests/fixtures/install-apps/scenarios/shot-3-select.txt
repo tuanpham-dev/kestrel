@@ -1,0 +1,33 @@
+# Screen 3: Select mode with three ticks and the size.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size google-chrome libreoffice gimp
+  out 640000000 900000000 about
+@wait-idle
+@click-select
+@tick google-chrome
+@tick libreoffice
+@tick gimp
+@expect-bar Install 3 apps · about 640 MB
+@snapshot s3-select-720
+@resize 360 640
+@wait-idle 200
+@snapshot s3-select-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s3-select-1600
+@resize 720 640
+@wait-idle 200
+@click-bar
+@expect-dialog Install 3 apps?
+@snapshot s3-confirm-720
+@resize 360 640
+@wait-idle 200
+@snapshot s3-confirm-360
+@resize 720 640
+@wait-idle 200
+@click-dialog Cancel

@@ -1,0 +1,119 @@
+#!/bin/sh
+# A stand-in for kestrel-app for the Install apps window's tests (tools/test-install-apps-window.sh): it answers
+# list --full, size, plan-remove, install, remove, patch, cancel and watch from a scenario file, and logs every request.
+#   KESTREL_STUB_SCENARIO=FILE   the scenario (tests/fixtures/install-apps/scenarios/NAME.txt)
+#   KESTREL_STUB_STATE=DIR       a folder of this run: the watch feed lives there
+#   KESTREL_STUB_LOG=FILE        every request is appended, its arguments on one line
+# Scenario file (lines starting with @ are the window's steps, with # comments and blank lines they are ignored here;
+# \t in a text is a tab):
+#   list FILE                    what `list --full` prints: a file of this folder (@CATALOG@ is the project's catalog folder)
+#   watch DELTA TEXT             a line of the watch stream, DELTA seconds after the previous one (0 at once); every
+#                                watch command starts with the stream of these lines, in order
+#   list-fail                    `list --full` prints nothing and exits 1
+#   watch-dies                   `watch` exits 1 at once (the window restarts it, slower each time)
+#   on PATTERN                   an answer for the requests whose arguments match PATTERN (a shell pattern such as
+#                                `install *`), the first that matches wins; its indented lines:
+#     rc N                       the exit status (default 0)
+#     out TEXT / err TEXT        a line on the output / the error output (any number)
+#     delay N                    seconds before it answers
+#     emit DELTA TEXT            a watch line DELTA seconds after the previous emit, counted from the request: what the
+#                                installer would write because of the request
+# A watch or emit text `!list FILE` is not a line of the stream: from then on `list --full` prints FILE (the catalog
+# changed, an app was installed).
+# A request with no answer exits 0 and says nothing.
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+SCEN=${KESTREL_STUB_SCENARIO:-/dev/null}
+STATE=${KESTREL_STUB_STATE:-${TMPDIR:-/tmp}/kestrel-app-stub.$$}
+mkdir -p "$STATE"
+LOG=${KESTREL_STUB_LOG:-/dev/null}
+cat_dir=$repo/guest/tools/share/apps
+args="$*"
+printf '%s\n' "$args" >> "$LOG"
+
+# one line of the stream, or the switch of the list
+put() { # TEXT FEEDFILE
+    case $1 in
+        '!list '*) printf '%s\n' "${1#!list }" > "$STATE/list.cur" ;;
+        *) printf '%b\n' "$1" >> "$2" ;;
+    esac
+}
+
+case ${1:-} in
+    list)
+        if grep -q '^list-fail$' "$SCEN" 2>/dev/null; then exit 1; fi
+        file=$(cat "$STATE/list.cur" 2>/dev/null || sed -n 's/^list //p' "$SCEN" | head -n 1)
+        [ -z "$file" ] || sed "s|@CATALOG@|$cat_dir|" "$here/$file"
+        exit 0 ;;
+    watch)
+        if grep -q '^watch-dies$' "$SCEN" 2>/dev/null; then exit 1; fi
+        feed=$STATE/feed
+        ppid0=$PPID
+        if [ ! -e "$feed" ]; then
+            : > "$feed"
+            sed -n 's/^watch //p' "$SCEN" > "$STATE/watch.script"
+            (
+                while IFS= read -r l || [ -n "$l" ]; do
+                    d=${l%% *}
+                    t=${l#* }
+                    [ "$d" = 0 ] || sleep "$d"
+                    put "$t" "$feed"
+                done < "$STATE/watch.script"
+            ) > /dev/null 2>&1 < /dev/null &
+        fi
+        off=0
+        tick=0
+        while kill -0 "$ppid0" 2>/dev/null; do
+            size=$(wc -c < "$feed")
+            if [ "$size" -gt "$off" ]; then
+                tail -c +$((off + 1)) "$feed" | head -c $((size - off))
+                off=$size
+            fi
+            sleep 0.1
+            tick=$((tick + 1))
+            [ "$tick" -lt 600 ] || exit 0
+        done
+        exit 0 ;;
+esac
+
+# a request: find its answer
+rc=0
+delay=0
+matched=
+: > "$STATE/emit.$$"
+out=$STATE/out.$$
+err=$STATE/err.$$
+: > "$out"
+: > "$err"
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+        'on '*)
+            [ -z "$matched" ] || break
+            pat=${line#on }
+            case $args in $pat) matched=1 ;; esac ;;
+        '  rc '*) [ -z "$matched" ] || rc=${line#  rc } ;;
+        '  out '*) [ -z "$matched" ] || printf '%b\n' "${line#  out }" >> "$out" ;;
+        '  err '*) [ -z "$matched" ] || printf '%b\n' "${line#  err }" >> "$err" ;;
+        '  delay '*) [ -z "$matched" ] || delay=${line#  delay } ;;
+        '  emit '*) [ -z "$matched" ] || printf '%s\n' "${line#  emit }" >> "$STATE/emit.$$" ;;
+    esac
+done < "$SCEN"
+if [ -s "$STATE/emit.$$" ]; then
+    # the installer's lines come after the request, in order, from a process of their own (it holds no pipe of this one)
+    (
+        while IFS= read -r l || [ -n "$l" ]; do
+            d=${l%% *}
+            t=${l#* }
+            [ "$d" = 0 ] || sleep "$d"
+            put "$t" "$STATE/feed"
+        done < "$STATE/emit.$$"
+        rm -f "$STATE/emit.$$"
+    ) > /dev/null 2>&1 < /dev/null &
+else
+    rm -f "$STATE/emit.$$"
+fi
+[ "$delay" = 0 ] || sleep "$delay"
+cat "$out"
+cat "$err" >&2
+rm -f "$out" "$err"
+exit "$rc"

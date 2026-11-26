@@ -1,0 +1,4 @@
+[submodule "runtime/upstream"]
+	path = runtime/upstream
+	url = https://github.com/tuanpham-dev/kestrel-burrow.git
+	branch = kestrel

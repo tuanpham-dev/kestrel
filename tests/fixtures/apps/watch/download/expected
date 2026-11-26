@@ -1,0 +1,4 @@
+distro	debian	Debian
+caps	multi
+catalog	@CATALOG@
+running	app:gimp	install	download	10	1048576	10485760	Downloading 1 of 10 MB (3 s)	

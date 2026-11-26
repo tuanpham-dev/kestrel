@@ -1,0 +1,14 @@
+# A download started elsewhere, seen by a window that opens in the middle of it; the stub then ends it.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 running\tapp:gimp\tinstall\tdownload\t43\t48000000\t112000000\tDownloading 48 of 112 MB (9 s)\tGet:7 gimp
+watch 1.5 done\tapp:gimp
+@wait-idle 200
+@expect-top GIMP is being installed. Wait until it is done.
+@expect-row gimp working
+@expect-row firefox installed
+@snapshot download
+@expect-top
+@expect-row gimp install

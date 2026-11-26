@@ -1,0 +1,18 @@
+# Screen 8: an installer from before the update: Select is disabled with its line.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tsingle
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@expect-select disabled
+@snapshot s8-single-720
+@resize 360 640
+@wait-idle 200
+@snapshot s8-single-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s8-single-1600
+@resize 720 640
+@wait-idle 200

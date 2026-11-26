@@ -1,0 +1,13 @@
+# A window opened after a single install failed: the row shows Failed with the sentence.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 failed\tapp:krita\tNot enough space: this needs about 640 MB and 210 MB is free.
+@wait-idle
+@expect-row krita failed
+@expect-extra krita Not enough space: this needs about 640 MB and 210 MB is free.
+@expect-button krita Try again
+@expect-top
+@expect-no-dialog
+@snapshot failed-row

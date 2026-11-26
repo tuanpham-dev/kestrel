@@ -1,0 +1,4 @@
+# Work the installer put off (the manual index): runs once, 30 s after the services above it, at the lowest priority.
+user=root
+restart=no
+exec=sleep 30; t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-postponed ] || t=/usr/libexec/kestrel; exec $t/kestrel-postponed

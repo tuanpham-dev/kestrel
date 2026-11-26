@@ -1,0 +1,23 @@
+# The third-party components of Kestrel that no lock file lists: tools/gen-notices.py reads this list and the Rust
+# crates of compositor/ (cargo metadata) and writes THIRD-PARTY-NOTICES.md and licenses/generated/ (the APK's licences page).
+# Run tools/gen-notices.py after a change here, to a text, a crate or a Gradle dependency; --check says when it is due.
+# Columns, tab separated: id, name ({version} puts the version into the name; else the page shows "name version"),
+# version, licence (SPDX), source, apk (yes: the component is packed into the APK), texts (comma separated, relative
+# to this folder: the component's own licence files with its copyright lines). A Gradle dependency's id is group:name;
+# every artifact of app/gradle.lockfile (the APK's runtime classpath) needs one. The versions of the rows the build pins
+# (Burrow's submodule commit, Mesa, Smithay, libxkbcommon, zstd, Rust, the NDK, Wycheproof) must match those pins.
+burrow	Burrow {version}, modified for Kestrel	9bbaeef	GPL-3.0	https://github.com/tuanpham-dev/kestrel-burrow	yes	texts/burrow-LICENSE.txt
+mesa	Mesa {version}, with Kestrel's patches	26.2.7	MIT	https://gitlab.freedesktop.org/mesa/mesa	yes	texts/mesa-docs-license.rst.txt,texts/mesa-licenses-MIT.txt,texts/mesa-licenses-Apache-2.0.txt,texts/mesa-licenses-BSL-1.0.txt,texts/mesa-licenses-SGI-B-2.0.txt,texts/mesa-licenses-GPL-1.0-or-later.txt,texts/mesa-licenses-GPL-2.0-only.txt,texts/mesa-licenses-exceptions-Linux-Syscall-Note.txt
+smithay	Smithay {version}, with Kestrel's patches	9ff2c5a	MIT	https://github.com/Smithay/smithay	yes	texts/smithay-LICENSE.txt
+libxkbcommon	libxkbcommon	1.13.2	MIT	https://github.com/xkbcommon/libxkbcommon	yes	texts/libxkbcommon-LICENSE.txt
+zstd	Zstandard	1.5.7	BSD-3-Clause	https://github.com/facebook/zstd	yes	texts/zstd-LICENSE.txt
+com.caverock:androidsvg-aar	AndroidSVG	1.4	Apache-2.0	https://github.com/BigBadaboom/androidsvg	yes	texts/androidsvg-LICENSE.txt
+org.jetbrains.kotlin:kotlin-stdlib	Kotlin standard library	2.2.10	Apache-2.0 AND BSD-3-Clause AND BSL-1.0	https://github.com/JetBrains/kotlin	yes	texts/kotlin-license-NOTICE.txt,texts/kotlin-license-LICENSE.txt,texts/kotlin-third_party-threetenbp_license.txt,texts/kotlin-third_party-boost_LICENSE.txt
+org.jetbrains:annotations	JetBrains Java annotations	13.0	Apache-2.0	https://github.com/JetBrains/java-annotations	yes	texts/jetbrains-annotations-LICENSE.txt
+rust-std	Rust standard library	1.99.1	MIT OR Apache-2.0	https://github.com/rust-lang/rust	yes	texts/rust-COPYRIGHT.txt,texts/rust-LICENSE-MIT.txt,texts/rust-LICENSE-APACHE.txt
+bionic	Android C library (bionic) of NDK {version}, linked statically	r30	BSD-style	https://android.googlesource.com/platform/bionic	yes	texts/bionic-NOTICE.txt
+signing-keys	Package-signing keys of the app list		Public keys of their owners	https://github.com/tuanpham-dev/kestrel/tree/main/guest/tools/share/apps/keys	yes	texts/signing-keys.txt
+app-icons	App-list icons		Each icon its own (MPL-2.0, BSD-3-Clause, GPL, LGPL, CC-BY-SA-4.0, CC-BY-3.0; some not verified, see the list); logos are their owners' trademarks	https://github.com/tuanpham-dev/kestrel/tree/main/guest/tools/share/apps/icons	yes	../guest/tools/share/apps/icons/SOURCES
+logos	Distribution and desktop logos		Trademarks of their owners; Debian's logo LGPL-3.0-or-later OR CC-BY-SA-3.0; shapes from Simple Icons (CC0-1.0)	https://github.com/simple-icons/simple-icons	yes	texts/logos.txt
+wycheproof	Wycheproof test vectors	65ca494	Apache-2.0	https://github.com/C2SP/wycheproof	no	texts/wycheproof-LICENSE.txt
+test-fixtures	Third-party files in tests/fixtures		Public keys of their owners	https://github.com/tuanpham-dev/kestrel/tree/main/tests/fixtures	no	texts/test-fixtures.txt

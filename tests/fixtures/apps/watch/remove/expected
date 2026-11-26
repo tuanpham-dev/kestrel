@@ -1,0 +1,4 @@
+distro	debian	Debian
+caps	multi
+catalog	@CATALOG@
+running	app:blender	remove	remove	50	0	0	Removing (1 s)	

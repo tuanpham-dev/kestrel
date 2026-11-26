@@ -1,0 +1,21 @@
+# Screen 4: a whole-selection failure above the list and a failed row.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 failed\tapp:libreoffice\tNot enough space: this needs about 640 MB and 210 MB is free.
+watch 0 failed\tmulti:gimp,vlc\tNo internet connection: the download stopped at 212 MB.
+watch 0 all\tNo internet connection: the download stopped at 212 MB.
+@wait-idle
+@expect-message No internet connection: the download stopped at 212 MB.
+@expect-row libreoffice failed
+@snapshot s4-failure-720
+@resize 360 640
+@wait-idle 200
+@snapshot s4-failure-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s4-failure-1600
+@resize 720 640
+@wait-idle 200

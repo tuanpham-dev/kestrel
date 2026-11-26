@@ -1,0 +1,24 @@
+/build/
+/out/
+target/
+.gradle/
+local.properties
+*.apk
+*.aab
+*.deb
+*.tar.zst
+/app/src/main/assets/guest-tools.id
+/app/src/main/assets/guest-mesa.id
+*.img
+/rootfs/out/
+/repo/out/
+*.key
+runtime/out/
+/rootfs/out/
+__pycache__/
+/private/
+/app/.kotlin/
+# release signing (tools/release-key.sh keeps them in ~/.config/kestrel; never in the tree)
+*.jks
+*.keystore
+release-signing.properties

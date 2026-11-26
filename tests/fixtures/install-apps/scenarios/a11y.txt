@@ -1,0 +1,28 @@
+# Accessible names for one control of each kind, and the 44-pixel minimum in the list, in Select mode and in a dialog.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp
+  out 640000000 900000000 exact
+on plan-remove firefox
+  out ok 3
+@wait-idle
+@expect-a11y gimp Install GIMP
+@expect-a11y firefox Remove Firefox
+@expect-a11y chromium Patch Chromium
+@expect-min-height 44
+@click firefox Remove
+@expect-dialog Remove Firefox?
+@expect-min-height 44
+@click-dialog Cancel
+@click-select
+@tick gimp
+@expect-a11y-widget check-gimp GIMP
+@expect-a11y-widget bar-button Install 1 app · Checking the size
+@expect-min-height 44
+@expect-bar Install 1 app · 640 MB
+@click-bar
+@expect-min-height 44
+@click-dialog Cancel

@@ -1,0 +1,20 @@
+# The size cannot be worked out: the bar reads "Install N apps", the dialog says so, Install works.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp inkscape krita
+  rc 1
+  err The size could not be worked out.
+@wait-idle
+@click-select
+@tick gimp
+@tick inkscape
+@tick krita
+@expect-bar Install 3 apps
+@click-bar
+@expect-dialog GIMP, Inkscape and Krita. The size could not be worked out.
+@expect-dialog-button Install
+@click-dialog Install
+@expect-select-mode false

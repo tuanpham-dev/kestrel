@@ -1,0 +1,167 @@
+# Kestrel
+
+Kestrel is an Android app that runs a full Linux desktop on your phone or tablet, with no root and no
+separate computer. It brings its own runtime to run Linux programs, its own Wayland compositor that draws the
+desktop in an Android window, and a Mesa build that uses the device's Adreno GPU. You pick a distribution
+(Debian, Ubuntu, Fedora or Arch) and a desktop in the app, and it downloads, checks and installs the system for you.
+
+## Supported devices
+
+- Android 12 (API 31) or later, on a 64-bit ARM (arm64) device.
+- GPU acceleration needs a Qualcomm Adreno GPU; elsewhere the desktop draws in software.
+- Checked on a Samsung Galaxy Note10+ (Android 12, kernel 4.14) and a Samsung Galaxy Tab S9 Ultra (Android 14).
+- Image signatures are checked by the app's own Ed25519 verifier on every Android version (no dependence on the
+  platform's crypto provider).
+- Not tested yet: Samsung DeX, hardware touchpads on Android 12, and Android 12L and 13 (their instructions below
+  come from Android's documentation, not from a device).
+
+## Install
+
+1. Download the APK from the [Releases](https://github.com/tuanpham-dev/kestrel/releases) page of this repository
+   and open it on the device (Android asks you to allow installing apps from that source).
+2. Open Kestrel, choose a distribution and a desktop, and wait for the download and installation.
+
+**Android's process limit.** Android stops an app whose background processes exceed a limit, which a Linux desktop
+does. The app tells you what to do for the version it runs on, at the first start of a desktop and again in
+Settings → About → Android process limit:
+
+- **Android 14 and later:** turn on Settings → Developer options → "Disable child process restrictions".
+- **Android 12L and 13 (API 32, 33):** there is no switch. Connect the device to a computer with adb and run both:
+
+  ```sh
+  adb shell device_config put activity_manager max_phantom_processes 2147483647
+  adb shell settings put global settings_enable_monitor_phantom_procs false
+  ```
+
+- **Android 12 (API 31):** run only the `device_config` line above; the `settings` line has no effect there.
+  Android may forget the value some time after a restart; if Linux programs close on their own, run it again.
+
+**Local network (Android 17 and later).** The first time a Linux desktop opens, Kestrel explains that Linux
+programs need the local-network permission to reach devices on your network (a home server, a printer), then shows
+Android's permission dialog. The desktop starts whatever you answer, and Kestrel does not ask again; you can allow it
+later in Android's settings for Kestrel. Earlier Android versions do not ask.
+
+## Build from source
+
+The build runs on an x86-64 Linux computer (tested on Debian 13). It downloads its third-party sources and the
+prebuilt Mesa package at pinned versions and checks each against a pinned hash.
+
+### Tools
+
+- JDK 21
+- Gradle 9.9 (the Android Gradle Plugin 9.4.1 comes with the build)
+- Android SDK platform 37 (`platforms;android-37.0`), build-tools 37.0.0, platform-tools and cmdline-tools, with
+  NDK r30 (`ndk;30.0.16248370`) at `$ANDROID_NDK_HOME`
+- Rust 1.99.1 (pinned in `rust-toolchain.toml`; rustup fetches it with its `aarch64-linux-android` and
+  `aarch64-unknown-linux-gnu` targets) and cargo-ndk (tested with cargo-ndk 4.1)
+- meson, ninja, cmake, zstd, the aarch64 cross gcc, bison 3.6 or newer, wayland-scanner, dpkg-deb, curl, git, make
+
+On Debian 13 the last line is
+`apt install crossbuild-essential-arm64 meson ninja-build cmake zstd bison libwayland-bin dpkg-dev curl git make`;
+Rust comes from rustup (`rustup target add aarch64-linux-android aarch64-unknown-linux-gnu`,
+`cargo install cargo-ndk`), the SDK parts from `sdkmanager`.
+
+### Commands
+
+```sh
+export JAVA_HOME=/path/to/jdk-21
+export ANDROID_HOME=/path/to/android-sdk
+export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370
+export PATH=/path/to/gradle-9.9/bin:$ANDROID_HOME/platform-tools:$PATH
+
+git clone --recurse-submodules https://github.com/tuanpham-dev/kestrel.git
+cd kestrel
+tools/doctor.sh
+app/build-native.sh
+cd app && gradle assembleDebug
+adb install build/outputs/apk/debug/kestrel-debug.apk
+```
+
+- `ANDROID_HOME` is needed because the SDK's location is not stored in the repository (`local.properties` is not
+  tracked).
+- `tools/doctor.sh` checks the tools for the app build (JDK, the SDK at `$ANDROID_HOME`, NDK 30 at
+  `$ANDROID_NDK_HOME`, Gradle, Rust, the native build tools) and prints each version; `tools/doctor.sh --device` also
+  checks what the device tests and image builds need (a connected device, mmdebstrap, qemu-user).
+- `app/build-native.sh` builds the runtime, the compositor, libxkbcommon and zstd into `app/src/main/jniLibs`.
+- Gradle builds the guest tools bundle (including the two input-method helpers, compiled against the Debian packages
+  pinned in `guest/sysroot.lock`) and packs the Mesa package named in `mesa/package.lock`, downloaded from the
+  `kestrel-images` releases and refused unless its sha256 matches.
+- Use `gradle assembleDebug`, not `gradle build`: `build` includes the release build, which stops without a release
+  key.
+
+**Release builds.** `tools/release-key.sh` creates a signing key and the file
+`~/.config/kestrel/release-signing.properties` that the build reads it from (outside the repository; keep a copy of
+both, since an update must be signed with the same key). Then `gradle assembleRelease` in `app/`. Without the key
+the release build stops and names what is missing.
+
+### Mesa from source
+
+The build uses the published Mesa package by default. To build it yourself (needs mmdebstrap, qemu-user-static with
+binfmt registered, and unprivileged user namespaces):
+
+```sh
+tools/make-builder.sh        # build/mesa-builder-arm64.tar.zst: an arm64 Debian 13 build root with Mesa's dependencies
+mesa/build-in-root.sh        # runs mesa/build-deb.sh inside that root through qemu-user; the package lands in build/out/
+cd app && KESTREL_MESA_LOCAL=1 gradle assembleDebug
+```
+
+`KESTREL_MESA_LOCAL=1` lets the build take your own package from `build/out/` even though its hash differs from
+`mesa/package.lock`. The Mesa version and its source checksum are in `mesa/version.sh`, Kestrel's patches in
+`mesa/patches/`; `mesa/rebase.sh` moves the patches to a newer Mesa release. A new published package is uploaded
+with `tools/publish-mesa.sh`, and `mesa/package.lock` is then updated to its name and sha256.
+
+### Tests
+
+```sh
+(cd app && gradle testDebugUnitTest)   # the app's unit tests
+(cd compositor && cargo test)          # the compositor's tests (headless; after app/build-native.sh)
+tools/test-catalog.sh                  # the app catalog: format, repositories and install steps in a fake root
+```
+
+Scripts that drive a device (`tools/test-*.sh`, `tools/touch-inject.sh` and others) need `ANDROID_SERIAL` set to the
+device's adb serial. Never run Gradle's `connected*` tasks against a device you care about: they uninstall the app,
+and with it the installed Linux systems.
+
+## Layout of the tree
+
+- `app/` — the Android app `app.kestrel.linux`: session service, installer, desktop, input, settings. The app has
+  an optional extension point (`app/src/main/java/app/kestrel/linux/ext/`) with a do-nothing default.
+- `compositor/` — the Wayland compositor (Rust, Smithay with Kestrel's patches in `compositor/patches/`; Android
+  backend, GPU buffer allocator, Xwayland), with its tests in `compositor/tests/`.
+- `runtime/` — the runtime: the Burrow submodule (`runtime/upstream`), the launcher, `kestrel-init`,
+  `kestrel-untar` and a small trap benchmark.
+- `guest/` — what runs inside the Linux systems: the session package, the guest tools bundle the app mounts in every
+  system, the input-method helpers, the app catalog (`guest/tools/share/apps`) and per-desktop integration.
+- `mesa/` — the Mesa version pin, patch series, package lock and build scripts.
+- `rootfs/`, `repo/` — the image builds and the Kestrel apt repository build.
+- `protocols/` — notes on Kestrel's own sockets between the app and the guest.
+- `tests/` — test fixtures, catalog test records and small device test programs.
+- `tools/` — build, check, test and publishing scripts.
+
+## Where images come from
+
+The Linux systems the app installs are downloaded from the releases of
+[tuanpham-dev/kestrel-images](https://github.com/tuanpham-dev/kestrel-images): the image index, the images, the app
+catalog, the Kestrel apt repository and the Mesa package. Images and the catalog are signed (Ed25519); the app holds
+the public keys (`rootfs/keys/`) and refuses anything that does not verify. Each image is built by `rootfs/build.sh`
+(Debian and Ubuntu), `rootfs/build-fedora.sh` or `rootfs/build-arch.sh` from the distribution's own package
+archives, plus Kestrel's packages built by `repo/build.sh`. The VA-API driver (`tools/build-va.sh`) is compiled on a
+device inside a running system and is used only by the image builds.
+
+## Licence
+
+Copyright (C) 2026 Tuan Pham.
+
+Kestrel is free software under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later). The
+full text is in [`LICENSE`](LICENSE). Third-party components and their licences are listed in
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) and in the app under Settings → About → Open-source licences.
+The runtime is a fork of Burrow (GPL-3.0) at
+[github.com/tuanpham-dev/kestrel-burrow](https://github.com/tuanpham-dev/kestrel-burrow); Kestrel's Mesa patches are
+under Mesa's MIT licence.
+
+## Problems and changes
+
+Report problems and ask questions in the [issues](https://github.com/tuanpham-dev/kestrel/issues) of this
+repository; say which device and Android version you use, and attach the logs from Settings → About → Export logs
+when you can. Changes are welcome as pull requests; by sending one you agree that it is distributed under the GNU
+General Public License, version 3 or later.

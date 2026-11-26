@@ -1,0 +1,4 @@
+drm-fourcc (https://github.com/danielzfranklin/drm-fourcc-rs): its package holds no licence file; the repository's
+LICENSE is the MIT text without a copyright line. Author, from Cargo.toml:
+
+Daniel Franklin <daniel@danielzfranklin.org>

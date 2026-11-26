@@ -1,0 +1,44 @@
+# held state: two fingers slide together, with dropouts (id 1 lifts and lands again)
+# expected: scroll, no click; id 1 lifts and lands again after 27 ms and 26 ms (more than 20 ms, 5.5 mm and 9.8 mm from where it lifted), so the recogniser sees a one-finger gap between two-finger strokes; no tap click may come from the short id 1 contacts (91, 40 and 81 ms, all travelling 3.5 mm or more)
+# format: C (capturedPointer) <action> src tool buttons actionButton n actionId(pointer id of a POINTER_DOWN/UP, else -1) xy=<pointer id>:x,y;.. (raw pad units) t=eventTime ms
+# pad: 110 x 70 mm (user's ruler); event x spans the 70 mm axis (0..15999, 228.6 units/mm), event y the 110 mm axis (0..25599, 232.7 units/mm)
+# contacts (id: landing t, duration ms, max travel from landing mm, net travel mm): 1: 417182165, 91, 4.6, 4.6; 1: 417182283, 40, 3.5, 3.5; 0: 417182165, 265, 51.2, 51.2; 1: 417182349, 81, 20.1, 20.1
+# dropout: id 1 lifted and landed again after 27 ms, 5.5 mm from where it lifted
+# dropout: id 1 lifted and landed again after 26 ms, 9.8 mm from where it lifted
+C ACTION_DOWN src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:1253.00,13046.00 t=417182165
+C ACTION_POINTER_DOWN(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:1253.00,13046.00;1:1477.00,8054.00 t=417182165
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:1373.00,13061.00;1:1611.00,8054.00 t=417182183
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:1477.00,13090.00;1:1701.00,8068.00 t=417182190
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:1626.00,13133.00;1:1791.00,8083.00 t=417182198
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:1761.00,13177.00;1:1880.00,8097.00 t=417182206
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:1895.00,13235.00;1:1970.00,8112.00 t=417182215
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:2014.00,13278.00;1:2089.00,8141.00 t=417182223
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:2194.00,13336.00;1:2253.00,8170.00 t=417182231
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:2402.00,13409.00;1:2343.00,8199.00 t=417182240
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:2656.00,13496.00;1:2522.00,8228.00 t=417182249
+C ACTION_POINTER_UP(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:2910.00,13554.00;1:2522.00,8228.00 t=417182256
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:2910.00,13554.00 t=417182256
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:2985.00,13569.00 t=417182265
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:3104.00,13598.00 t=417182273
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:3253.00,13612.00 t=417182283
+C ACTION_POINTER_DOWN(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:3253.00,13612.00;1:3761.00,8373.00 t=417182283
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:3477.00,13656.00;1:3880.00,8373.00 t=417182290
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:3791.00,13743.00;1:4014.00,8373.00 t=417182298
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:4194.00,13801.00;1:4298.00,8402.00 t=417182306
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:4686.00,13859.00;1:4567.00,8417.00 t=417182316
+C ACTION_POINTER_UP(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:5253.00,13931.00;1:4567.00,8417.00 t=417182323
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:5253.00,13931.00 t=417182323
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:5701.00,14004.00 t=417182332
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6761.00,14178.00 t=417182349
+C ACTION_POINTER_DOWN(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:6761.00,14178.00;1:6805.00,8562.00 t=417182349
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:7432.00,14280.00;1:7074.00,8605.00 t=417182357
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:8134.00,14381.00;1:7432.00,8649.00 t=417182365
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:8865.00,14483.00;1:7895.00,8692.00 t=417182374
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:9582.00,14570.00;1:8447.00,8765.00 t=417182383
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:10328.00,14643.00;1:9044.00,8823.00 t=417182390
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:11059.00,14672.00;1:9671.00,8881.00 t=417182398
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:11776.00,14672.00;1:10268.00,8881.00 t=417182407
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:12343.00,14628.00;1:10850.00,8852.00 t=417182415
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:12850.00,14585.00;1:11388.00,8780.00 t=417182423
+C ACTION_POINTER_UP(0) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=0 xy=0:12850.00,14585.00;1:11388.00,8780.00 t=417182430
+C ACTION_UP src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=1:11388.00,8780.00 t=417182430

@@ -1,0 +1,5 @@
+# Installed as /etc/gdb/gdbinit.d/kestrel.gdb. Burrow's runtime delivers SIGSYS to every traced
+# guest program on each trapped call; gdb must pass it through silently. gdb's run must not go
+# through a shell (an execve of a traced program stops before the program is loaded).
+handle SIGSYS nostop noprint pass
+set startup-with-shell off

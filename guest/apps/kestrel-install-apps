@@ -1,0 +1,1921 @@
+#!/usr/bin/python3
+# Kestrel's Install apps window: the phone's
+# Install apps page as a window inside the Linux desktop, so apps can be installed from the desktop itself.
+#
+# It acts only through `kestrel-app` (list --full, watch, size, plan-remove, install, remove, patch, cancel), started as
+# child processes with an argument list: it never opens the catalog, /run/kestrel or the installer's pipe, never runs a
+# package manager, sudo or a shell. What it shows comes from `kestrel-app watch`, whoever started the operation.
+#
+# Two halves, like guest/shell/kestrel-shell:
+#   - Model: pure Python (no GTK import). Lines of `list --full` and of `watch` in; rows, the top line, the whole-selection
+#     message and the bar out. `--selftest` runs it anywhere and exits before `import gi`.
+#   - the GTK 4 view.
+#
+# Test mode (KESTREL_INSTALL_APPS_TEST=1; both are refused without it):
+#   KESTREL_APP_CMD=FILE   the command to spawn instead of kestrel-app (tests/fixtures/install-apps/kestrel-app-stub)
+#   --script FILE          steps run on the main loop (lines starting with @; see tools/test-install-apps-window.sh); the runner is
+#                          tests/fixtures/install-apps/runner.py, loaded only with this option
+#   (the runner reads KESTREL_INSTALL_APPS_SHOTS, KESTREL_INSTALL_APPS_SHOT_SUFFIX and KESTREL_INSTALL_APPS_SYNC)
+#   KESTREL_INSTALL_APPS_SIZE_WAIT=SECONDS  replaces the 15 s and 180 s waits for a size
+
+import os
+import sys
+
+# ---- the model: no GTK in it, so --selftest runs anywhere ----
+CHIPS = ["All", "Internet", "Office", "Graphics", "Media", "Development"]
+MAX_TICKS = 15  # at most 15 apps ticked at once
+CUT = 300  # every sentence and activity text is cut to this length
+DESKTOPS = {"xfce": "XFCE", "plasma": "KDE Plasma", "gnome": "GNOME", "touch": "Touch shell", "apps": "The desktop's apps"}
+WAIT = "Wait until it is done."
+NO_MULTI = "Restart Linux to install several apps at once."
+GONE = "Linux's installer is not running. Restart Linux from Kestrel."
+NO_LIST = "Kestrel's app list is missing. Restart Linux from Kestrel."
+TOO_MANY = "At most 15 apps at a time"
+NO_CANCEL = "Cannot be cancelled while installing"
+LIST_STATES = {"missing": "install", "unpatched": "patch", "installed": "installed", "unavailable": "unavailable"}
+
+
+def clean(s, n=CUT):
+    """Plain text of at most n characters: control characters out, tabs and line ends as spaces."""
+    s = "".join(" " if c in "\t\r\n" else c for c in str(s) if c in "\t\r\n" or c.isprintable())
+    return s[:n]
+
+
+def to_int(s, default=0):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return default
+
+
+def fmt_mb(b):
+    """Whole decimal megabytes with a thousands separator, as the phone's page words them."""
+    return "{:,}".format(max(0, b) // 1000000)
+
+
+def size_label(download, approx=0):
+    """'640 MB', 'about 640 MB', '1,480 MB' (about: some app's source is not on the system yet)."""
+    return "%s%s MB" % ("about " if approx > 0 else "", fmt_mb(download + approx))
+
+
+def join_names(names):
+    """'A', 'A and B', 'A, B and C'."""
+    names = list(names)
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def parse_target(t):
+    """A watch target: ('app', [id]) | ('multi', [ids]) | ('desktop', [name]) | ('other', [])."""
+    t = t.split("#", 1)[0]
+    head, _, rest = t.partition(":")
+    if head == "app" and rest:
+        return "app", [rest]
+    if head == "multi" and rest:
+        return "multi", [i for i in rest.split(",") if i]
+    if head in DESKTOPS:
+        return "desktop", [head]
+    return "other", []
+
+
+def progress_text(r):
+    """The status text of a running operation: 'Downloading 48 of 112 MB · 43%', 'Installing (12 s) · 60%'."""
+    if r["kind"] == "patch" or r["phase"] == "patch":
+        return "Applying Kestrel's options"
+    if r["phase"] == "download" and r["total"] > 0:
+        base = "Downloading %s of %s MB" % (fmt_mb(r["done"]), fmt_mb(r["total"]))
+    else:
+        base = r["text"] or {"download": "Downloading", "install": "Installing", "remove": "Removing"}.get(r["phase"], "")
+    return "%s · %d%%" % (base, r["pct"]) if base else "%d%%" % r["pct"]
+
+
+class Row:
+    """One app as the view draws it. state: install | working | failed | patch | installed | unavailable."""
+
+    def __init__(self, **kw):
+        self.id = ""
+        self.name = ""
+        self.line = ""
+        self.icon = ""
+        self.state = "install"
+        self.label = ""  # the button's text, "" when there is none
+        self.enabled = False  # the button
+        self.status = ""  # Waiting / Downloading / Installing while a selection runs
+        self.progress = None  # (fraction or None, text, activity) of a single operation
+        self.note = ""  # "Cannot be cancelled while installing"
+        self.sentence = ""  # the failure's, or the reason of an unavailable row
+        self.checkbox = None  # None: no checkbox; else ticked or not
+        self.check_enabled = False
+        self.tickable = False
+        self.dimmed = False
+        self.__dict__.update(kw)
+
+    def __repr__(self):
+        return "Row(%s)" % ", ".join("%s=%r" % kv for kv in sorted(self.__dict__.items()))
+
+
+class Model:
+    def __init__(self):
+        self.apps = []  # dicts in the list's order: id state name cat icon line
+        self.by_id = {}
+        self.loaded = False  # a list has been read
+        self.distro_key = None
+        self.distro_label = ""
+        self.caps = None  # "multi" | "single" | None until the line arrives
+        self.gone = False
+        self.catalog = None
+        self.running = None  # the current `running` line as a dict
+        self.failures = {}  # id -> sentence, until that id's next running or done
+        self.rec_state = None  # the selection's record: running | done | failed | cancelled
+        self.rec_apps = {}  # id -> (status, sentence), in the record's order
+        self.last_multi = []  # ids of the latest selection seen
+        self.msg = ""  # the whole-selection sentence
+        self.msg_dismissed = False
+        self.chip = "All"
+        self.selecting = False
+        self.ticks = set()
+        self.notice = ""  # "At most 15 apps at a time" until the next change
+        self.size = ("checking", 0, 0)
+        self.sel_serial = 0  # raised on every change of the selection
+
+    # ---- input
+    def set_list(self, text):
+        """Lines of `list --full`. Returns True when the selection changed (the view re-measures and closes a confirmation)."""
+        apps = []
+        seen = set()
+        for line in text.splitlines():
+            f = line.split("\t")
+            if len(f) < 3 or not f[0].strip() or " " in f[0] or f[0] in seen:
+                continue
+            f += [""] * (6 - len(f))
+            seen.add(f[0])
+            apps.append({"id": f[0], "state": f[1] if f[1] in LIST_STATES else "unavailable", "name": clean(f[2]),
+                         "cat": f[3], "icon": f[4], "line": clean(f[5])})
+        self.apps = apps
+        self.by_id = {a["id"]: a for a in apps}
+        self.loaded = True
+        self.notice = ""
+        keep = {i for i in self.ticks if self._tickable(i)}
+        changed = keep != self.ticks
+        self.ticks = keep
+        if changed:
+            self._sel_changed()
+        return changed
+
+    def feed(self, line):
+        """One line of `watch`. Returns True when the list should be read again (an operation ended, or the catalog changed)."""
+        line = line.rstrip("\r\n")
+        if not line.strip():
+            return False  # the keep-alive line
+        f = line.split("\t")
+        k = f[0]
+
+        def g(i):
+            return f[i] if len(f) > i else ""
+
+        if k not in ("gone", "distro"):
+            self.gone = False
+        self.notice = ""
+        if k == "distro":
+            self.distro_key = g(1)
+            self.distro_label = clean(g(2))
+        elif k == "gone":
+            self.gone = True
+            self.running = None
+        elif k == "caps":
+            self.caps = g(1)
+        elif k == "catalog":
+            self.catalog = (g(1), g(2))
+            return True
+        elif k == "running":
+            r = {"target": g(1).split("#", 1)[0], "kind": g(2), "phase": g(3), "pct": min(100, max(0, to_int(g(4)))),
+                 "done": to_int(g(5)), "total": to_int(g(6)), "text": clean(g(7)), "activity": clean(g(8))}
+            r["tkind"], r["ids"] = parse_target(r["target"])
+            if self.running is None or self.running["target"] != r["target"]:
+                self.rec_apps = {}
+                self.rec_state = None
+            self.running = r
+            for i in r["ids"] if r["tkind"] in ("app", "multi") else []:
+                self.failures.pop(i, None)
+            if r["tkind"] == "multi":
+                self.last_multi = r["ids"]
+            self.msg = ""
+            self.msg_dismissed = False
+        elif k in ("done", "failed"):
+            self.running = None
+            tk, ids = parse_target(g(1))
+            sen = clean(g(2)) if k == "failed" else ""
+            if tk == "app":
+                if k == "done" or sen == "Cancelled":
+                    self.failures.pop(ids[0], None)  # a cancelled install is never a failure
+                else:
+                    self.failures[ids[0]] = sen or "It could not be installed."
+            elif tk == "multi":
+                self.last_multi = ids
+                if k == "failed" and sen != "Cancelled":
+                    self.msg = sen
+                    self.msg_dismissed = False
+            return True
+        elif k == "idle":
+            had = self.running is not None
+            self.running = None
+            return had
+        elif k == "multi":
+            if g(1) == "none":
+                self.rec_state = None
+                self.rec_apps = {}
+            else:
+                self.rec_state = g(1)
+                return g(1) in ("done", "failed", "cancelled")
+        elif k == "app":
+            i, st, sen = g(1), g(2), clean(g(3))
+            if i and " " not in i:
+                self.rec_apps[i] = (st, sen)
+                if st == "failed":
+                    self.failures[i] = sen or "It could not be installed."
+                else:
+                    self.failures.pop(i, None)
+        elif k == "all":
+            self.msg = clean(g(1))
+            self.msg_dismissed = False
+        return False
+
+    def tick_app(self, app_id):
+        """Tick or untick a row. False when nothing changed (refused: not tickable, disabled, or a 16th)."""
+        self.notice = ""
+        if not (self.selecting and self.controls_on() and self._tickable(app_id)):
+            return False
+        if app_id in self.ticks:
+            self.ticks.discard(app_id)
+        elif len(self.ticks) >= MAX_TICKS:
+            self.notice = TOO_MANY
+            return False
+        else:
+            self.ticks.add(app_id)
+        self._sel_changed()
+        return True
+
+    def set_chip(self, name):
+        if name in CHIPS:
+            self.chip = name
+            self.notice = ""
+
+    def select(self, on):
+        """Enter Select mode (only while it is enabled) or leave it (always; the ticks are cleared)."""
+        self.notice = ""
+        if on:
+            if self.selecting or not self.select_enabled()[0]:
+                return False
+            self.selecting = True
+            return True
+        was = self.selecting or bool(self.ticks)
+        self.selecting = False
+        if self.ticks:
+            self.ticks = set()
+            self._sel_changed()
+        return was
+
+    def dismiss(self):
+        self.msg_dismissed = True
+
+    def set_size(self, kind, download=0, approx=0):
+        """The size of the latest selection: "checking" | "ready" | "failed" (the view drops answers of an older selection)."""
+        self.size = (kind, download, approx)
+
+    def _sel_changed(self):
+        self.sel_serial += 1
+        self.size = ("checking", 0, 0)
+
+    # ---- helpers
+    def _tickable(self, app_id):
+        a = self.by_id.get(app_id)
+        return a is not None and a["state"] == "missing"
+
+    def _foreign(self):
+        """A running line that names something the list does not have: only 'another operation is running'."""
+        r = self.running
+        if r is None:
+            return False
+        if r["tkind"] == "other":
+            return True
+        if r["tkind"] in ("app", "multi"):
+            return not r["ids"] or any(i not in self.by_id for i in r["ids"])
+        return False
+
+    def is_arch(self):
+        return self.distro_key == "arch"
+
+    def busy(self):
+        return self.running is not None
+
+    def controls_on(self):
+        return self.running is None and not self.gone
+
+    def cancel_offered(self):
+        r = self.running
+        return r is not None and r["phase"] == "download" and r["tkind"] in ("app", "multi") and not self._foreign()
+
+    def selection(self):
+        """The ticked ids in the list's order."""
+        return [a["id"] for a in self.apps if a["id"] in self.ticks]
+
+    def names(self, ids):
+        return [self.by_id[i]["name"] for i in ids if i in self.by_id]
+
+    def retry_ids(self):
+        """Try again after a whole-selection failure: the record's apps that can still be installed, else the selection's."""
+        ids = list(self.rec_apps) or list(self.last_multi)
+        return [i for i in ids if self._tickable(i)]
+
+    # ---- output
+    def chips(self):
+        return list(CHIPS)
+
+    def select_enabled(self):
+        """(enabled, the line that says why not: only for an installer that cannot install several apps)."""
+        if self.caps == "single":
+            return False, NO_MULTI
+        return bool(self.apps) and self.controls_on(), ""
+
+    def message(self):
+        return "" if self.msg_dismissed else self.msg
+
+    def top_line(self):
+        r = self.running
+        if self.notice:
+            return self.notice
+        if r is not None:
+            if self._foreign():
+                return "Another app is being installed. " + WAIT
+            if r["tkind"] == "app":
+                name = self.by_id[r["ids"][0]]["name"]
+                if r["kind"] == "remove":
+                    return "%s is being removed. %s" % (name, WAIT)
+                if r["kind"] == "patch":
+                    return "Kestrel's options are being applied to %s. Wait until that is done." % name
+                return "%s is being installed. %s" % (name, WAIT)
+            if r["tkind"] == "multi":
+                return "%d apps are being installed. %s" % (len(r["ids"]), WAIT)
+            return "%s is being installed. %s" % (DESKTOPS[r["ids"][0]], WAIT)
+        if self.gone:
+            return GONE
+        if self.loaded and not self.apps:
+            return NO_LIST
+        return ""
+
+    def bar(self):
+        """{'kind': 'hidden'} | {'kind': 'button', 'text', 'enabled'} | {'kind': 'progress', 'text', 'fraction', 'activity', 'cancel', 'note'}"""
+        r = self.running
+        if r is not None and not self._foreign() and r["tkind"] == "multi":
+            return {"kind": "progress", "text": progress_text(r), "fraction": r["pct"] / 100.0, "activity": r["activity"],
+                    "cancel": "Cancel" if r["phase"] == "download" else "",
+                    "note": NO_CANCEL if r["phase"] == "install" else ""}
+        sel = self.selection()
+        if self.selecting and sel:
+            head = "Install 1 app" if len(sel) == 1 else "Install %d apps" % len(sel)
+            kind, dl, ap = self.size
+            if kind == "checking":
+                head += " · Checking the size"
+            elif kind == "ready":
+                head += " · " + size_label(dl, ap)
+            return {"kind": "button", "text": head, "enabled": self.controls_on()}
+        return {"kind": "hidden"}
+
+    def rows(self, all_chips=False):
+        out = []
+        r = self.running
+        single = r is not None and r["tkind"] == "app" and not self._foreign()
+        multi = r is not None and r["tkind"] == "multi" and not self._foreign()
+        for a in self.apps:
+            cat = a["cat"].lower()
+            if not all_chips and self.chip != "All" and cat != self.chip.lower():
+                continue
+            i = a["id"]
+            row = Row(id=i, name=a["name"], line=a["line"], icon=a["icon"])
+            st = LIST_STATES[a["state"]]
+            row.tickable = a["state"] == "missing"
+            fail = self.failures.get(i, "")
+            if st == "unavailable":
+                row.state = "unavailable"
+                row.dimmed = True
+                row.sentence = ("Not available on " + self.distro_label) if self.distro_label else ""
+            elif single and r["ids"][0] == i:
+                row.state = "working"
+                frac = None if (r["kind"] == "patch" or r["phase"] == "patch") else r["pct"] / 100.0
+                row.progress = (frac, progress_text(r), r["activity"])
+                if self.cancel_offered():
+                    row.label, row.enabled = "Cancel", True
+                elif r["phase"] == "install" and r["kind"] == "install":
+                    row.note = NO_CANCEL
+            elif multi and i in r["ids"] and self.rec_apps.get(i, ("waiting", ""))[0] not in ("installed", "none", "failed"):
+                row.state = "working"
+                row.status = {"downloading": "Downloading", "installing": "Installing"}.get(self.rec_apps.get(i, ("waiting",))[0], "Waiting")
+            elif multi and i in r["ids"] and self.rec_apps.get(i, ("",))[0] == "installed" and st == "install":
+                row.state = "installed"  # this app's result is known while the others go on
+                row.label, row.enabled = "Remove", self.controls_on()
+            elif fail and st == "install":
+                row.state = "failed"
+                row.sentence = fail
+                row.label, row.enabled = "Try again", self.controls_on()
+            else:
+                row.state = st
+                row.sentence = fail
+                row.label = {"install": "Install", "patch": "Patch", "installed": "Remove"}[st]
+                row.enabled = self.controls_on()
+            if self.selecting:
+                if row.tickable and row.state != "working":
+                    row.checkbox = i in self.ticks
+                    row.check_enabled = self.controls_on()
+                    row.label, row.enabled = "", False
+                elif row.state != "working":
+                    row.dimmed = True
+                    row.label, row.enabled = "", False
+            out.append(row)
+        return out
+
+
+# ---- --selftest: table-driven cases for every rule above ----
+LIST = "\n".join([
+    "firefox\tinstalled\tFirefox\tinternet\t/i/firefox.png\tWeb browser",
+    "chromium\tunpatched\tChromium\tinternet\t\tWeb browser",
+    "google-chrome\tunavailable\tGoogle Chrome\tinternet\t\tWeb browser · from Google's repository",
+    "thunderbird\tmissing\tThunderbird\tinternet\t\tEmail",
+    "libreoffice\tmissing\tLibreOffice\toffice\t\tDocuments",
+    "gimp\tmissing\tGIMP\tgraphics\t\tPhoto editor",
+    "krita\tmissing\tKrita\tgraphics\t\tPainting",
+    "vlc\tmissing\tVLC\tmedia\t\tVideo and music player",
+    "odd\tmissing\tOdd\tweird\t\tAn app of a category the chips do not have",
+]) + "\n"
+T = "\t"
+
+
+class TM(Model):
+    """The model under test: `|` in a line stands for a tab."""
+
+    def feed(self, line):
+        return Model.feed(self, line.replace("|", T))
+
+
+def selftest():
+    def fail(name, got, want):
+        print("selftest FAIL %s: got %r, want %r" % (name, got, want), file=sys.stderr)
+        sys.exit(1)
+
+    def eq(name, got, want):
+        if got != want:
+            fail(name, got, want)
+
+    def mk(lst=LIST, lines=(), distro="debian\tDebian"):
+        m = TM()
+        m.set_list(lst)
+        for ln in (["distro" + T + distro, "caps" + T + "multi"] if distro else []) + list(lines):
+            m.feed(ln)
+        return m
+
+    def row(m, i):
+        return [r for r in m.rows(True) if r.id == i][0]
+
+    def states(m):
+        return {r.id: r.state for r in m.rows(True)}
+
+    # list states, labels, the distribution
+    m = mk(distro=None)
+    eq("list-states", [(r.id, r.state, r.label, r.enabled) for r in m.rows()][:4],
+       [("firefox", "installed", "Remove", True), ("chromium", "patch", "Patch", True), ("google-chrome", "unavailable", "", False),
+        ("thunderbird", "install", "Install", True)])
+    eq("unavailable-no-reason-before-distro", row(m, "google-chrome").sentence, "")
+    eq("not-arch-before-distro", m.is_arch(), False)
+    m.feed("distro" + T + "fedora" + T + "Fedora")
+    eq("chrome-unavailable-fedora", (row(m, "google-chrome").state, row(m, "google-chrome").sentence, row(m, "google-chrome").dimmed),
+       ("unavailable", "Not available on Fedora", True))
+    eq("fedora-not-arch", m.is_arch(), False)
+    m2 = mk(LIST.replace("Web browser\n", "Web browser · Also updates the system\n"), distro="fedora\tFedora")
+    eq("suffix-never-a-test", m2.is_arch(), False)
+    m.feed("distro" + T + "arch" + T + "Arch Linux")
+    eq("arch", (m.is_arch(), row(m, "google-chrome").sentence), (True, "Not available on Arch Linux"))
+    eq("quiet-top-line", mk().top_line(), "")
+    eq("short-lines-padded", TM().set_list("a\tmissing\tA\n") or [r.id for r in mk("a\tmissing\tA\n").rows()], ["a"])
+    eq("junk-list-lines-skipped", [r.id for r in mk("\nx y\tmissing\tB\t\t\t\nonly-one\nok\tmissing\tOK\n").rows()], ["ok"])
+
+    # an empty keep-alive line changes nothing and is not an error
+    m = mk(lines=["running|app:gimp|install|download|10|1000000|10000000|Downloading (3 s)|"])
+    before = (repr(m.rows(True)), m.top_line(), m.bar())
+    eq("keepalive-returns", m.feed(""), False)
+    eq("keepalive-blank", m.feed("   "), False)
+    eq("keepalive-no-change", (repr(m.rows(True)), m.top_line(), m.bar()), before)
+    for junk in ["nonsense", "running", "running|", "app", "app|x", "done", "failed", "multi", "caps", "distro", "running|app:gimp|install|download|zz"]:
+        mk().feed(junk)
+
+    # a single download, started anywhere
+    m = mk(lines=["catalog|1|abc", "running|app:gimp|install|download|43|48000000|112000000|Downloading 48 of 112 MB (9 s)|Get:7 gimp"])
+    eq("download-top", m.top_line(), "GIMP is being installed. Wait until it is done.")
+    g = row(m, "gimp")
+    eq("download-row", (g.state, g.label, g.enabled, g.progress, g.note), ("working", "Cancel", True, (0.43, "Downloading 48 of 112 MB · 43%", "Get:7 gimp"), ""))
+    eq("download-cancel-offered", m.cancel_offered(), True)
+    eq("download-others-disabled", [(r.id, r.enabled) for r in m.rows() if r.id != "gimp" and r.label],
+       [("firefox", False), ("chromium", False), ("thunderbird", False), ("libreoffice", False), ("krita", False), ("vlc", False), ("odd", False)])
+    eq("download-select-disabled", m.select_enabled(), (False, ""))
+    eq("download-bar-hidden", m.bar(), {"kind": "hidden"})
+    eq("download-select-refused", m.select(True), False)
+    m.feed("running|app:gimp|install|install|60|9|9|Installing (12 s)|Unpacking gimp")
+    g = row(m, "gimp")
+    eq("install-phase", (m.cancel_offered(), g.label, g.note, g.progress[1]), (False, "", "Cannot be cancelled while installing", "Installing (12 s) · 60%"))
+    m.feed("done|app:gimp")
+    eq("done-clears", (m.top_line(), row(m, "gimp").enabled, row(m, "gimp").progress), ("", True, None))
+    m.feed("running|app:gimp|install|download|0|0|0|Downloading")
+    eq("download-without-bytes", row(m, "gimp").progress[1], "Downloading · 0%")
+
+    # a removal, a patch
+    m = mk(lines=["running|app:firefox|remove|remove|50|0|0|Removing (1 s)|"])
+    eq("remove-top", (m.top_line(), row(m, "firefox").progress[1], row(m, "firefox").label, m.cancel_offered()),
+       ("Firefox is being removed. Wait until it is done.", "Removing (1 s) · 50%", "", False))
+    m = mk(lines=["running|app:chromium|patch|patch|0|0|0|Applying|"])
+    eq("patch-top", (m.top_line(), row(m, "chromium").progress), ("Kestrel's options are being applied to Chromium. Wait until that is done.",
+                                                                  (None, "Applying Kestrel's options", "")))
+
+    # desktops
+    for tgt, want in [("xfce:full", "XFCE"), ("plasma:full", "KDE Plasma"), ("gnome", "GNOME"), ("touch", "Touch shell"), ("apps:full", "The desktop's apps")]:
+        m = mk(lines=["running|%s|install|download|30|1|10|Downloading|" % tgt])
+        eq("desktop-" + tgt, (m.top_line(), m.bar(), m.cancel_offered(), [r.state for r in m.rows() if r.state == "working"]),
+           (want + " is being installed. Wait until it is done.", {"kind": "hidden"}, False, []))
+
+    # something the list does not have is only "another operation"
+    m = mk(lines=["running|app:nope|install|download|30|1|10|Downloading|", "app|nope|downloading|"])
+    eq("unknown-app-running", (m.top_line(), m.bar(), m.cancel_offered(), {r.state for r in m.rows()}),
+       ("Another app is being installed. Wait until it is done.", {"kind": "hidden"}, False, {"installed", "patch", "install", "unavailable"}))
+    eq("unknown-app-buttons-disabled", [r.enabled for r in m.rows() if r.label], [False] * 8)
+    m = mk(lines=["running|multi:gimp,nope|install|download|30|1|10|Downloading|"])
+    eq("unknown-in-selection", (m.top_line(), m.bar()["kind"], states(m)["gimp"]), ("Another app is being installed. Wait until it is done.", "hidden", "install"))
+    m = mk(lines=["running|weird:thing|install|download|1|1|1|x|"])
+    eq("unknown-target-kind", m.top_line(), "Another app is being installed. Wait until it is done.")
+    m = mk(lines=["failed|app:nope|The download did not finish.", "app|nope|failed|X"])
+    eq("unknown-failure-ignored", [r.state for r in m.rows()], ["installed", "patch", "unavailable", "install", "install", "install", "install", "install", "install"])
+    m = TM()  # the watch is faster than the list: the line is read against the list as it is when asked
+    m.feed("running|app:gimp|install|download|1|1|1|x|")
+    eq("before-list", m.top_line(), "Another app is being installed. Wait until it is done.")
+    m.set_list(LIST)
+    eq("after-list", m.top_line(), "GIMP is being installed. Wait until it is done.")
+
+    # text from the installer is plain, cut to 300
+    evil = "<b>bold</b> & " + "x" * 400
+    m = mk(lines=["failed|app:krita|" + evil, "running|app:vlc|install|download|1|1|1|<i>t</i> & " + "y" * 400 + "|<u>a</u> " + "z" * 400])
+    eq("sentence-cut", (len(row(m, "krita").sentence), row(m, "krita").sentence[:14]), (300, "<b>bold</b> & "))
+    p = row(m, "vlc").progress
+    eq("text-cut", (len(p[2]), p[2][:8], p[1].startswith("Downloading 0 of 0 MB")), (300, "<u>a</u>", True))
+    eq("control-chars-out", clean("a\x1b[31mb\tc\nd"), "a[31mb c d")
+    m = mk("a\tmissing\t" + "N" * 400 + "\t\t\t" + "L" * 400 + "\n")
+    eq("name-and-line-cut", (len(m.rows()[0].name), len(m.rows()[0].line)), (300, 300))
+
+    # failures stay on their row and a failed single install seen first at start-up
+    m = TM()
+    m.set_list(LIST)
+    for ln in ["distro|debian|Debian", "caps|multi", "catalog|1|abc", "failed|app:krita|The download did not finish."]:
+        m.feed(ln)
+    k = row(m, "krita")
+    eq("failed-at-startup", (k.state, k.label, k.enabled, k.sentence, m.top_line(), m.message()), ("failed", "Try again", True, "The download did not finish.", "", ""))
+    m.feed("running|app:vlc|install|download|1|1|1|x|")
+    eq("failure-stays-while-other-runs", (row(m, "krita").state, row(m, "krita").enabled), ("failed", False))
+    m.feed("done|app:vlc")
+    eq("failure-stays-after-other-done", row(m, "krita").state, "failed")
+    m.feed("running|app:krita|install|download|1|1|1|x|")
+    eq("running-clears-own-failure", row(m, "krita").state, "working")
+    m.feed("failed|app:krita|No internet connection.")
+    m.feed("done|app:krita")
+    eq("done-clears-failure", row(m, "krita").state, "install")
+    m.feed("failed|app:krita|No internet connection.")
+    m.set_list(LIST.replace("krita\tmissing", "krita\tinstalled"))
+    eq("failure-gone-when-installed-elsewhere", (row(m, "krita").state, row(m, "krita").label), ("installed", "Remove"))
+
+    # Cancelled is never a failure
+    m = mk(lines=["running|app:gimp|install|download|10|1|10|Downloading|", "failed|app:gimp|Cancelled"])
+    eq("cancelled-single", (row(m, "gimp").state, row(m, "gimp").label, row(m, "gimp").enabled, m.message(), m.top_line()), ("install", "Install", True, "", ""))
+    m = mk(lines=["running|multi:gimp,vlc,krita|install|download|20|5|25|Downloading|", "multi|running|combined", "app|gimp|downloading|", "app|vlc|waiting|", "app|krita|waiting|"])
+    eq("selection-running-rows", [(r.id, r.state, r.status, r.label) for r in m.rows() if r.id in ("gimp", "vlc", "krita")],
+       [("gimp", "working", "Downloading", ""), ("krita", "working", "Waiting", ""), ("vlc", "working", "Waiting", "")])
+    eq("selection-running-top", m.top_line(), "3 apps are being installed. Wait until it is done.")
+    b = m.bar()
+    eq("selection-bar", (b["kind"], b["fraction"], b["cancel"], b["note"], b["text"].startswith("Downloading 0 of 0 MB")), ("progress", 0.2, "Cancel", "", True))
+    eq("selection-cancel-offered", m.cancel_offered(), True)
+    m.feed("running|multi:gimp,vlc,krita|install|install|60|25|25|Installing (4 s)|Unpacking")
+    b = m.bar()
+    eq("selection-install-phase", (b["cancel"], b["note"], b["text"], b["activity"], m.cancel_offered()), ("", NO_CANCEL, "Installing (4 s) · 60%", "Unpacking", False))
+    m.feed("running|multi:gimp,vlc,krita|install|download|20|5|25|Downloading|")
+    for ln in ["failed|multi:gimp,vlc,krita|Cancelled", "multi|cancelled|combined", "app|gimp|none|", "app|vlc|none|", "app|krita|none|"]:
+        m.feed(ln)
+    eq("cancelled-selection", (states(m)["gimp"], states(m)["vlc"], states(m)["krita"], m.message(), m.top_line(), m.bar()),
+       ("install", "install", "install", "", "", {"kind": "hidden"}))
+
+    # the selection fails as a whole: one message, no row failure
+    m = mk(lines=["running|multi:gimp,vlc|install|download|20|5|25|Downloading|", "multi|running|combined", "app|gimp|downloading|", "app|vlc|waiting|"])
+    for ln in ["failed|multi:gimp,vlc|No internet connection: the download stopped at 212 MB.", "multi|failed|combined", "app|gimp|none|", "app|vlc|none|",
+               "all|No internet connection: the download stopped at 212 MB."]:
+        m.feed(ln)
+    eq("whole-failure-message", (m.message(), states(m)["gimp"], states(m)["vlc"], row(m, "gimp").sentence, m.top_line()),
+       ("No internet connection: the download stopped at 212 MB.", "install", "install", "", ""))
+    eq("retry-ids", m.retry_ids(), ["gimp", "vlc"])
+    m.dismiss()
+    eq("dismissed", m.message(), "")
+    m.feed("running|app:krita|install|download|1|1|1|x|")
+    m.feed("done|app:krita")
+    eq("next-operation-forgets-message", m.message(), "")
+    m = mk(lines=["failed|multi:gimp,vlc|Not enough space: this needs about 640 MB and 210 MB is free."])  # seen first, no record
+    eq("whole-failure-without-record", (m.message(), m.retry_ids()), ("Not enough space: this needs about 640 MB and 210 MB is free.", ["gimp", "vlc"]))
+
+    # a finished selection with one failed app and an `all` sentence
+    # what the installer really writes for one failed app: `done multi:` (record state done), no `all`
+    m = mk(lines=["done|multi:gimp,krita", "multi|done|single", "app|gimp|installed|", "app|krita|failed|A package could not be found."])
+    eq("selection-one-failed", (row(m, "krita").state, row(m, "krita").sentence, row(m, "krita").label, row(m, "gimp").state, m.message(), m.top_line()),
+       ("failed", "A package could not be found.", "Try again", "install", "", ""))
+    m = mk(lines=["running|multi:gimp,krita|install|install|70|0|0|Installing|", "multi|running|single", "app|gimp|installed|", "app|krita|installing|"])
+    eq("installed-app-in-running-selection", (row(m, "gimp").state, row(m, "gimp").label, row(m, "gimp").enabled, row(m, "krita").state),
+       ("installed", "Remove", False, "working"))
+    eq("selection-end-rereads-list", mk().feed("done|multi:gimp,krita"), True)
+    eq("multi-end-rereads-list", mk().feed("multi|done|combined"), True)
+    eq("catalog-rereads-list", mk().feed("catalog|2|h"), True)
+    eq("progress-line-no-reread", mk().feed("running|app:gimp|install|download|1|1|1|x|"), False)
+
+    # caps, gone, empty list
+    m = mk(lines=["caps|single"])
+    eq("caps-single", (m.select_enabled(), row(m, "gimp").enabled), ((False, NO_MULTI), True))
+    eq("caps-single-select-refused", m.select(True), False)
+    m = mk(lines=["running|app:gimp|install|download|1|1|1|x|", "gone"])
+    eq("gone", (m.top_line(), [r.enabled for r in m.rows() if r.label], m.select_enabled(), m.cancel_offered()), (GONE, [False] * 7 + [False], (False, ""), False))
+    m.feed("caps|multi")
+    eq("gone-ends", (m.top_line(), row(m, "gimp").enabled), ("", True))
+    m = mk("")
+    eq("empty-list", (m.top_line(), m.rows(), m.select_enabled()), (NO_LIST, [], (False, "")))
+    eq("list-not-yet-read", TM().top_line(), "")
+
+    # Select mode
+    m = mk()
+    eq("select-on", (m.select(True), m.selecting), (True, True))
+    r = {x.id: x for x in m.rows()}
+    eq("select-rows", (r["firefox"].checkbox, r["firefox"].dimmed, r["firefox"].label, r["google-chrome"].dimmed, r["gimp"].checkbox, r["gimp"].label, r["gimp"].check_enabled),
+       (None, True, "", True, False, "", True))
+    eq("tick-untickable", (m.tick_app("firefox"), m.tick_app("google-chrome"), m.tick_app("chromium"), m.tick_app("nope")), (False,) * 4)
+    eq("bar-no-ticks", m.bar(), {"kind": "hidden"})
+    eq("tick", (m.tick_app("gimp"), m.tick_app("vlc"), m.selection()), (True, True, ["gimp", "vlc"]))
+    eq("bar-checking", m.bar(), {"kind": "button", "text": "Install 2 apps · Checking the size", "enabled": True})
+    m.set_size("ready", 640000000, 0)
+    eq("bar-size", m.bar()["text"], "Install 2 apps · 640 MB")
+    m.set_size("ready", 400000000, 240000000)
+    eq("bar-size-about", m.bar()["text"], "Install 2 apps · about 640 MB")
+    m.set_size("failed")
+    eq("bar-size-failed", m.bar()["text"], "Install 2 apps")
+    m.tick_app("vlc")
+    eq("bar-one-app", (m.bar()["text"], m.size[0]), ("Install 1 app · Checking the size", "checking"))
+    serial = m.sel_serial
+    m.set_chip("Media")
+    eq("chip-keeps-ticks", (m.selection(), [r.id for r in m.rows()], m.sel_serial), (["gimp"], ["vlc"], serial))
+    eq("select-off-clears", (m.select(False), m.selection(), m.selecting, m.bar()), (True, [], False, {"kind": "hidden"}))
+    m.feed("running|app:gimp|install|download|1|1|1|x|")
+    eq("select-disabled-while-running", m.select(True), False)
+    m = mk()
+    m.select(True)
+    m.tick_app("gimp")
+    m.feed("running|app:vlc|install|download|1|1|1|x|")
+    eq("ticks-stay-controls-off", (m.selection(), m.tick_app("krita"), row(m, "krita").check_enabled, row(m, "gimp").checkbox, m.bar()["enabled"]), (["gimp"], False, False, True, False))
+
+    # the 16th tick and a 16-entry list
+    big = "".join("app%02d\tmissing\tApp %02d\tmedia\t\tL\n" % (n, n) for n in range(16))
+    m = mk(big)
+    m.select(True)
+    got = [m.tick_app("app%02d" % n) for n in range(16)]
+    eq("sixteenth-refused", (got.count(True), got[15], m.top_line(), len(m.selection())), (15, False, TOO_MANY, 15))
+    m.tick_app("app00")
+    eq("notice-until-next-change", (m.top_line(), len(m.selection())), ("", 14))
+    m = mk(big)
+    m.select(True)
+    for n in range(15):
+        m.tick_app("app%02d" % n)
+    m.tick_app("app15")
+    eq("notice-set", m.top_line(), TOO_MANY)
+    m.set_chip("Media")
+    eq("notice-cleared-by-chip", m.top_line(), "")
+
+    # a catalog change that retires or installs a ticked app
+    m = mk()
+    m.select(True)
+    for i in ("gimp", "vlc", "krita"):
+        m.tick_app(i)
+    s0 = m.sel_serial
+    eq("catalog-same", (m.set_list(LIST), m.selection()), (False, ["gimp", "krita", "vlc"]))
+    eq("catalog-retires-ticked", (m.set_list(LIST.replace("vlc\tmissing\tVLC\tmedia\t\tVideo and music player\n", "")), m.selection(), m.sel_serial > s0, m.size[0]),
+       (True, ["gimp", "krita"], True, "checking"))
+    eq("catalog-installs-ticked", (m.set_list(LIST.replace("gimp\tmissing", "gimp\tinstalled")), m.selection(), row(m, "gimp").checkbox), (True, ["krita"], None))
+    eq("catalog-new-app-ok", (m.set_list(LIST + "new\tmissing\tNew\tmedia\t\tx\n"), m.selection()), (False, ["krita"]))
+
+    # chips
+    m = mk()
+    eq("chip-all", len(m.rows()), 9)
+    m.set_chip("Internet")
+    eq("chip-internet", [r.id for r in m.rows()], ["firefox", "chromium", "google-chrome", "thunderbird"])
+    m.set_chip("Graphics")
+    eq("chip-graphics", [r.id for r in m.rows()], ["gimp", "krita"])
+    m.set_chip("Development")
+    eq("chip-empty", m.rows(), [])
+    m.set_chip("Bogus")
+    eq("chip-bogus-ignored", m.chip, "Development")
+    m.set_chip("All")
+    eq("odd-category-only-under-all", ("odd" in [r.id for r in m.rows()], m.chips()), (True, ["All", "Internet", "Office", "Graphics", "Media", "Development"]))
+    for c in CHIPS[1:]:
+        m.set_chip(c)
+        eq("odd-not-under-" + c, "odd" in [r.id for r in m.rows()], False)
+
+    # megabytes (the phone's wording)
+    eq("mb-exact", size_label(640000000), "640 MB")
+    eq("mb-about", size_label(400000000, 240000000), "about 640 MB")
+    eq("mb-thousands", size_label(1480000000), "1,480 MB")
+    eq("mb-small", size_label(999999), "0 MB")
+    eq("names", [join_names([]), join_names(["A"]), join_names(["A", "B"]), join_names(["A", "B", "C"])], ["", "A", "A and B", "A, B and C"])
+    eq("progress-text-download", progress_text({"kind": "install", "phase": "download", "done": 48000000, "total": 112000000, "pct": 43, "text": "x"}),
+       "Downloading 48 of 112 MB · 43%")
+    eq("progress-text-install", progress_text({"kind": "install", "phase": "install", "done": 0, "total": 0, "pct": 60, "text": "Installing (12 s)"}), "Installing (12 s) · 60%")
+    print("selftest ok")
+
+
+# ---- the view ----
+def usage():
+    print("usage: kestrel-install-apps [--selftest]", file=sys.stderr)
+    return 2
+
+
+def app_command(test):
+    """The absolute path of kestrel-app: KESTREL_APP_CMD (test mode), else the bundle's, else /opt/kestrel/tools/bin."""
+    if test and os.environ.get("KESTREL_APP_CMD"):
+        return os.path.abspath(os.environ["KESTREL_APP_CMD"])
+    here = os.path.dirname(os.path.realpath(__file__))
+    own = os.path.realpath(os.path.join(here, "..", "bin", "kestrel-app"))
+    return own if os.path.isfile(own) else "/opt/kestrel/tools/bin/kestrel-app"
+
+
+def load_runner():
+    """Test mode only: the step runner lives in tests/fixtures/install-apps/runner.py (KESTREL_INSTALL_APPS_RUNNER names another)."""
+    import importlib.util
+    path = os.environ.get("KESTREL_INSTALL_APPS_RUNNER") or os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), "..", "..", "tests", "fixtures", "install-apps", "runner.py")
+    spec = importlib.util.spec_from_file_location("kestrel_install_apps_runner", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# The window's own CSS: sizes only. No colors and no fonts, so the desktop's theme decides the look.
+CSS = b"""
+.kestrel-touch { min-height: 0; padding-top: 0; padding-bottom: 0; }
+.kestrel-row { padding: 4px 0; }
+"""
+# GTK's own tick mark is the theme's "object-select-symbolic". On Ubuntu with the Touch shell, under GTK's Vulkan renderer,
+# drawing it makes GSK ask for a zero-size image and the process aborts on the first tick ("Gsk:ERROR: gskvulkanimage.c:395:
+# gsk_vulkan_image_new: assertion failed: (width > 0 && height > 0)"). Under Vulkan the tick mark therefore comes from
+# another icon of the same theme (View.on_realize); with any other renderer the theme's own mark is left alone.
+VULKAN_CSS = b"""check:checked { -gtk-icon-source: -gtk-icontheme("checkbox-checked-symbolic"); }
+"""
+NARROW = 520  # under this width a row's button sits under its text
+CAP = 900  # the list's content is at most this wide and centred in a wider window
+TOUCH = 44  # every control's total height, theme padding and border included
+BUTTON_COL = 120  # the width of the column of row buttons, whatever state a row is in
+
+
+def main(argv):
+    if "--selftest" in argv:
+        selftest()
+        return 0
+    test = os.environ.get("KESTREL_INSTALL_APPS_TEST") == "1"
+    script = None
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--script" and args:
+            script = args.pop(0)
+        else:
+            return usage()
+    if (script is not None or os.environ.get("KESTREL_APP_CMD")) and not test:
+        print("kestrel-install-apps: --script and KESTREL_APP_CMD are only for tests (KESTREL_INSTALL_APPS_TEST=1)", file=sys.stderr)
+        return 2
+    runner_mod = load_runner() if script else None
+    steps = runner_mod.read_script(script) if script else None
+    size_wait_test = None
+    if test and os.environ.get("KESTREL_INSTALL_APPS_SIZE_WAIT"):
+        try:
+            size_wait_test = float(os.environ["KESTREL_INSTALL_APPS_SIZE_WAIT"])
+        except ValueError:
+            pass
+
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Graphene", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
+
+    if Gtk.init_check() is False or Gdk.Display.get_default() is None:
+        print("kestrel-install-apps: there is no display to open the window on", file=sys.stderr)
+        return 1
+
+    def set_a11y(widget, text):
+        """The accessible label of a widget; the text is plain."""
+        widget.update_property([Gtk.AccessibleProperty.LABEL], [text])
+        widget._a11y_label = text
+
+    def label(text="", **kw):
+        """A plain-text label: never markup."""
+        return Gtk.Label(label=text, use_markup=False, **kw)
+
+    def touch(widget):
+        """A control that is TOUCH px high in total: the size request is the whole widget, so the theme's padding and border
+        are inside it, and the CSS class takes the vertical padding away so the text fits at any theme."""
+        widget.add_css_class("kestrel-touch")
+        widget.set_size_request(-1, TOUCH)
+        return widget
+
+    def failure_card(text_label):
+        """A frame with a warning mark in front of the text: a failure is never shown by colour alone."""
+        frame = Gtk.Frame()
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(box, "set_margin_" + side)(8)
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        if theme.has_icon("dialog-warning-symbolic"):
+            mark = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
+        else:
+            mark = label("!")
+            mark.add_css_class("heading")
+        mark.set_valign(Gtk.Align.START)
+        box.append(mark)
+        box.append(text_label)
+        frame.set_child(box)
+        return frame, box
+
+    def walk(w):
+        yield w
+        c = w.get_first_child()
+        while c is not None:
+            yield from walk(c)
+            c = c.get_next_sibling()
+
+    class Dialog(Gtk.Window):
+        """Every confirmation and message: a modal window over the main window, with a heading, a body that can change
+        while it is open, and buttons that can be made insensitive. buttons: (label, style class or None, callback or None,
+        is_cancel). A click closes the dialog and then calls the callback. Escape clicks the cancel button (or the only one)."""
+
+        def __init__(self, app, heading, body, buttons, on_closed=None):
+            super().__init__(transient_for=app.win, modal=True, destroy_with_parent=True, resizable=False,
+                             title=heading or "Install apps")
+            self.app = app
+            self.on_closed = on_closed
+            self.closed = False
+            self.set_name("dialog")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            box.add_css_class("kestrel-content")
+            for side in ("start", "end", "top", "bottom"):
+                getattr(box, "set_margin_" + side)(18)
+            self.set_child(box)
+            self.heading = label(heading, xalign=0, wrap=True, max_width_chars=44)
+            bold = Pango.AttrList()
+            bold.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+            bold.insert(Pango.attr_scale_new(1.15))
+            self.heading.set_attributes(bold)
+            self.heading.set_visible(bool(heading))
+            box.append(self.heading)
+            self.body = label(body, xalign=0, wrap=True, width_chars=30, max_width_chars=48)
+            self.body.set_name("dialog-body")
+            self.body.set_visible(bool(body))
+            box.append(self.body)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+            row.set_margin_top(6)
+            box.append(row)
+            self.buttons = {}
+            self.cancel = None
+            for lab, cls, cb, is_cancel in buttons:
+                b = touch(Gtk.Button(label=lab))
+                b.set_name("dlg-" + lab)
+                if cls:
+                    b.add_css_class(cls)
+                b.connect("clicked", self.on_click, cb)
+                self.buttons[lab] = b
+                row.append(b)
+                if is_cancel or (self.cancel is None and len(buttons) == 1):
+                    self.cancel = b
+            ctl = Gtk.ShortcutController()
+            ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"), Gtk.CallbackAction.new(self.escape)))
+            self.add_controller(ctl)
+            self.connect("close-request", self.on_close_request)
+            app.dialogs.append(self)
+            self.present()
+            if buttons:
+                self.buttons[buttons[0][0]].grab_focus()
+
+        def escape(self, *a):
+            if self.cancel is not None:
+                self.cancel.emit("clicked")
+            else:
+                self.close()
+            return True
+
+        def on_click(self, b, cb):
+            self.close()
+            if cb is not None:
+                cb()
+
+        def on_close_request(self, *a):
+            if not self.closed:
+                self.closed = True
+                if self in self.app.dialogs:
+                    self.app.dialogs.remove(self)
+                if self.on_closed:
+                    self.on_closed()
+            return False
+
+        def set_body(self, text):
+            self.body.set_text(text)
+            self.body.set_visible(bool(text))
+
+        def set_enabled(self, lab, on):
+            self.buttons[lab].set_sensitive(on)
+
+        def text(self):
+            return (self.heading.get_text() + "\n" + self.body.get_text()).strip()
+
+    class Clamp(Gtk.Widget):
+        """A child that is at most `cap` wide and centred in a wider space. Its minimum is the child's own, so margins
+        for the centring never count toward the window's minimum width (a wide window shrinks to 720 or 360 in one step)."""
+        __gtype_name__ = "KestrelClamp"
+
+        def __init__(self, child, cap):
+            super().__init__()
+            self.cap = cap
+            self.child = child
+            self.set_hexpand(True)
+            child.set_parent(self)
+
+        def do_measure(self, orientation, for_size):
+            if orientation == Gtk.Orientation.VERTICAL and for_size > 0:
+                for_size = min(for_size, self.cap)
+            mn, nat, _, _ = self.child.measure(orientation, for_size)
+            if orientation == Gtk.Orientation.HORIZONTAL:
+                nat = max(mn, min(nat, self.cap))
+            return mn, nat, -1, -1
+
+        def do_size_allocate(self, width, height, baseline):
+            w = min(width, self.cap)
+            r = Gdk.Rectangle()
+            r.x, r.y, r.width, r.height = (width - w) // 2, 0, w, height
+            self.child.size_allocate(r, baseline)
+
+        def do_dispose(self):
+            if self.child is not None:
+                self.child.unparent()
+                self.child = None
+            Gtk.Widget.do_dispose(self)
+
+    class RowW:
+        """One app's widgets, kept between refreshes so focus and scrolling stay."""
+
+        def __init__(self, view, rid):
+            self.view = view
+            self.id = rid
+            app = view.app
+            # a plain box, not a ListBox row: a ListBox keeps Tab inside itself, and here Tab must reach every button and tick box
+            self.row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.row.set_name("row-" + rid)
+            self.row.add_css_class("kestrel-row")
+            self.tick_ok = False
+            self.outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            for side in ("start", "end"):
+                getattr(self.outer, "set_margin_" + side)(12)
+            for side in ("top", "bottom"):
+                getattr(self.outer, "set_margin_" + side)(4)
+            self.row.append(self.outer)
+            self.row.append(Gtk.Separator())
+            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, hexpand=True)
+            self.outer.append(head)
+            self.check = touch(Gtk.CheckButton(valign=Gtk.Align.CENTER, visible=False))
+            self.check.set_name("check-" + rid)
+            # Tab reaches each tick box in turn; Space ticks it (the toolkit's own key) and so does Enter
+            ctl = Gtk.ShortcutController()
+            ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Return|KP_Enter"), Gtk.CallbackAction.new(self.enter)))
+            self.check.add_controller(ctl)
+            self.check.connect("toggled", self.on_toggled)
+            head.append(self.check)
+            self.icon_box = Gtk.Box(valign=Gtk.Align.START)
+            self.icon_box.set_size_request(36, 36)
+            head.append(self.icon_box)
+            self.icon_path = None
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True, valign=Gtk.Align.CENTER)
+            head.append(text)
+            self.name = label(xalign=0, wrap=True)
+            bold = Pango.AttrList()
+            bold.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+            self.name.set_attributes(bold)  # bold without markup
+            text.append(self.name)
+            self.line = label(xalign=0, wrap=True)  # no dim-label: the theme's dimmed text is under 4.5:1 in some themes
+            text.append(self.line)
+            self.extra = label(xalign=0, wrap=True, visible=False)
+            self.extra.set_name("extra-" + rid)
+            text.append(self.extra)
+            self.failtext = label(xalign=0, wrap=True, hexpand=True, selectable=False, focusable=False)
+            self.failtext.set_name("fail-" + rid)
+            self.fail, _ = failure_card(self.failtext)
+            self.fail.set_visible(False)
+            text.append(self.fail)
+            self.prog = Gtk.ProgressBar(visible=False)
+            self.prog.set_name("prog-" + rid)
+            text.append(self.prog)
+            self.act = label(xalign=0, visible=False, ellipsize=Pango.EllipsizeMode.END)
+            self.act.add_css_class("monospace")  # the package manager's own line; no dim-label (under 4.5:1 in some themes)
+            text.append(self.act)
+            self.note = label(xalign=0, wrap=True, visible=False)
+            text.append(self.note)
+            # the button column has one width in every state: the button, or the status word where the button was
+            self.col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+            self.button = touch(Gtk.Button(visible=False))
+            self.button.set_name("btn-" + rid)
+            self.button.connect("clicked", self.on_click)
+            self.col.append(self.button)
+            self.status = label(xalign=1, visible=False, valign=Gtk.Align.CENTER, selectable=False)
+            self.status.set_name("status-" + rid)
+            self.status.set_size_request(-1, TOUCH)
+            self.col.append(self.status)
+            self.outer.append(self.col)
+            view.buttons.add_widget(self.col)
+            lp = Gtk.GestureLongPress()
+            lp.connect("pressed", lambda g, x, y: self.on_row_long_press(g, x, y, rid))
+            self.row.add_controller(lp)
+            click = Gtk.GestureClick()
+            click.connect("released", self.on_row_click)
+            self.row.add_controller(click)
+            self.set_narrow(view.narrow)
+
+        def on_row_long_press(self, g, x, y, rid):
+            """Only a long press on the row's own area starts Select mode: a press that lands on the row's button (an
+            Install held a moment) is the button's click and nothing else."""
+            w = self.row.pick(x, y, Gtk.PickFlags.DEFAULT)
+            while w is not None and w is not self.row:
+                if isinstance(w, (Gtk.Button, Gtk.CheckButton)):
+                    g.set_state(Gtk.EventSequenceState.DENIED)
+                    return
+                w = w.get_parent()
+            g.set_state(Gtk.EventSequenceState.CLAIMED)
+            app.on_long_press(rid)
+
+        def set_narrow(self, narrow):
+            self.outer.set_orientation(Gtk.Orientation.VERTICAL if narrow else Gtk.Orientation.HORIZONTAL)
+            self.outer.set_spacing(8 if narrow else 12)
+            self.col.set_halign(Gtk.Align.FILL if narrow else Gtk.Align.END)
+            self.col.set_size_request(-1 if narrow else BUTTON_COL, -1)
+            self.status.set_xalign(0 if narrow else 1)
+            self.view.buttons.set_mode(Gtk.SizeGroupMode.NONE if narrow else Gtk.SizeGroupMode.HORIZONTAL)
+            self.show_col()
+
+        def show_col(self):
+            """Wide: the column is always there, so the text never moves. Narrow: it is there only when it has something."""
+            self.col.set_visible(not self.view.narrow or self.button.get_visible() or self.status.get_visible())
+
+        def on_row_click(self, g, n, x, y):
+            """A click anywhere on a tickable row ticks it; the check box and the buttons take their own clicks."""
+            if self.tick_ok:
+                self.check.set_active(not self.check.get_active())
+
+        def enter(self, *a):
+            self.check.set_active(not self.check.get_active())
+            return True
+
+        def on_toggled(self, check):
+            if not self.view.updating:
+                self.view.app.on_tick(self.id, check.get_active())
+
+        def on_click(self, button):
+            self.view.app.on_row_action(self.id, button.get_label())
+
+        def set_icon(self, path, name):
+            key = (path, name)
+            if self.icon_path == key:
+                return
+            self.icon_path = key
+            child = self.icon_box.get_first_child()
+            if child is not None:
+                self.icon_box.remove(child)
+            pic = None
+            if path and os.path.isfile(path):
+                try:
+                    pic = Gtk.Image.new_from_paintable(Gdk.Texture.new_from_filename(path))
+                    pic.set_pixel_size(36)
+                    pic.set_halign(Gtk.Align.START)
+                    pic.set_valign(Gtk.Align.START)
+                except GLib.Error:
+                    pic = None
+            if pic is None:
+                pic = label(name[:1].upper(), halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, hexpand=True)
+                pic.add_css_class("title-3")
+            self.icon_box.append(pic)
+
+        def update(self, r, checking):
+            self.set_icon(r.icon, r.name)
+            self.name.set_text(r.name)
+            self.line.set_text(r.line)
+            failed = bool(r.sentence) and r.state != "unavailable" and not r.status and not r.progress
+            extra = "" if failed else ((r.progress[1] if r.progress else "") or (r.sentence if not r.status else ""))
+            self.extra.set_text(extra)
+            self.extra.set_visible(bool(extra))
+            self.failtext.set_text(r.sentence if failed else "")
+            self.fail.set_visible(failed)
+            self.status.set_text(r.status)
+            self.status.set_visible(bool(r.status))
+            show_bar = r.progress is not None and r.progress[0] is not None
+            self.prog.set_visible(show_bar)
+            if show_bar:
+                self.prog.set_fraction(r.progress[0])
+                set_a11y(self.prog, r.progress[1])
+            act = r.progress[2] if r.progress else ""
+            self.act.set_text(act)
+            self.act.set_visible(bool(act))
+            self.note.set_text(r.note)
+            self.note.set_visible(bool(r.note))
+            # a row that cannot be used looks disabled by its icon and name; its description stays at full strength (4.5:1)
+            self.icon_box.set_opacity(0.45 if r.dimmed else 1.0)
+            self.name.set_opacity(0.75 if r.dimmed else 1.0)
+            lab, enabled = r.label, r.enabled
+            if checking:
+                enabled = False
+            if checking == r.id and lab == "Remove":
+                lab = "Checking"
+            self.button.set_visible(bool(lab))
+            if lab:
+                self.button.set_label(lab)
+                self.button.set_sensitive(enabled)
+                set_a11y(self.button, "%s %s" % (lab, r.name))
+            tick = r.checkbox is not None
+            # in Select mode a row that cannot be ticked keeps the box's room (hidden, insensitive): icons and names do not jog
+            hold = not tick and self.view.app.model.selecting
+            self.check.set_visible(tick or hold)
+            self.check.set_opacity(0.0 if hold else 1.0)
+            self.check.set_can_target(not hold)
+            self.check.set_focusable(not hold)
+            if hold:
+                self.check.set_sensitive(False)
+                self.check.set_active(False)
+                self.check.update_state([Gtk.AccessibleState.HIDDEN], [True])
+            else:
+                self.check.update_state([Gtk.AccessibleState.HIDDEN], [False])
+            if tick:
+                self.check.set_active(bool(r.checkbox))
+                self.check.set_sensitive(r.check_enabled)
+                set_a11y(self.check, r.name)
+            self.tick_ok = tick and r.check_enabled
+            self.show_col()
+
+    class View(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Install apps")
+            self.set_default_size(720, 640)
+            self.app = app
+            self.ready = False
+            self.narrow = False
+            self.side = -1
+            self.updating = False
+            self.rw = {}
+            self.order = []
+            self.buttons = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)  # the row buttons are one width
+            display = Gdk.Display.get_default()
+            css = Gtk.CssProvider()
+            css.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            root.add_css_class("kestrel-content")
+            self.set_child(root)
+            self.centred = []  # the clamps of everything outside the scroller: they keep the scrollbar's room on their right
+
+            def centred(widget):
+                for side in ("start", "end"):
+                    getattr(widget, "set_margin_" + side)(12)
+                c = Clamp(widget, CAP)
+                self.centred.append(c)
+                return c
+
+            # chips and Select
+            self.chiprow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.chiprow.set_margin_top(8)
+            self.chiprow.set_margin_bottom(8)
+            self.chip_scroll = Gtk.ScrolledWindow(hexpand=True, hscrollbar_policy=Gtk.PolicyType.EXTERNAL,
+                                                  vscrollbar_policy=Gtk.PolicyType.NEVER)
+            self.chip_scroll.set_min_content_width(0)
+            self.chip_scroll.set_propagate_natural_height(True)
+            self.chip_scroll.set_min_content_height(TOUCH)
+            self.chip_scroll.set_focusable(False)
+            chips = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.chip_scroll.set_child(chips)
+            self.chips = {}
+            first = None
+            for name in CHIPS:
+                b = touch(Gtk.ToggleButton(label=name))
+                b.set_name("chip-" + name)
+                if first is None:
+                    first = b
+                else:
+                    b.set_group(first)
+                b.connect("toggled", self.on_chip, name)
+                self.chips[name] = b
+                chips.append(b)
+            self.chips["All"].set_active(True)
+            self.chiprow.append(self.chip_scroll)
+            self.select_btn = touch(Gtk.ToggleButton(label="Select", valign=Gtk.Align.START))
+            self.select_btn.set_name("select")
+            self.select_btn.connect("toggled", self.on_select)
+            self.chiprow.append(self.select_btn)
+            root.append(centred(self.chiprow))
+
+            self.select_note = label(xalign=0, wrap=True, visible=False)
+            root.append(centred(self.select_note))
+            self.top = label(xalign=0, wrap=True, visible=False)
+            self.top.set_name("top")
+            self.top.set_margin_top(6)
+            self.top.set_margin_bottom(6)
+            root.append(centred(self.top))
+
+            # the whole-selection message
+            self.msg = label(xalign=0, wrap=True, hexpand=True, selectable=False, focusable=False)
+            self.msgbox, head = failure_card(self.msg)
+            head.get_first_child().set_valign(Gtk.Align.CENTER)
+            self.msg.set_valign(Gtk.Align.CENTER)
+            self.msgcard = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            self.msgbox.set_child(self.msgcard)
+            self.msgcard.append(head)
+            head.set_hexpand(True)
+            self.msgbox.set_visible(False)
+            self.msgbox.set_name("message")
+            self.msgbox.set_margin_top(6)
+            self.msgbox.set_margin_bottom(8)
+            mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(mrow, "set_margin_" + side)(8)
+            self.msg_retry = touch(Gtk.Button(label="Try again"))
+            self.msg_retry.set_name("msg-Try again")
+            self.msg_retry.connect("clicked", lambda b: app.on_message_retry())
+            self.msg_dismiss = touch(Gtk.Button(label="Dismiss"))
+            self.msg_dismiss.set_name("msg-Dismiss")
+            self.msg_dismiss.connect("clicked", lambda b: app.on_message_dismiss())
+            mrow.append(self.msg_retry)
+            mrow.append(self.msg_dismiss)
+            self.mrow = mrow
+            self.msgcard.append(mrow)  # on the right of the text; under it in a narrow window
+            root.append(centred(self.msgbox))
+
+            # the list
+            self.listbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+            self.scroll.set_overlay_scrolling(False)  # the scrollbar takes its own room and never covers the buttons
+            self.scroll.set_min_content_height(80)
+            self.scroll.set_focusable(False)
+            self.scroll.set_child(Clamp(self.listbox, CAP))
+            # a thin line under the header, there only while the list is scrolled (it keeps its 1 px either way)
+            self.header_line = Gtk.Separator()
+            self.header_line.set_opacity(0.0)
+            root.append(self.header_line)
+            root.append(self.scroll)
+            adj = self.scroll.get_vadjustment()
+            adj.connect("value-changed", lambda a: self.header_line.set_opacity(1.0 if a.get_value() > 0.5 else 0.0))
+            adj.connect("changed", lambda a: GLib.idle_add(self.check_width))
+
+            # the bottom bar
+            self.bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
+            self.bar.set_name("bar")
+            self.bar.append(Gtk.Separator())  # the divider above the bar
+            self.bar_in = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.bar_in.set_margin_top(10)
+            self.bar_in.set_margin_bottom(10)
+            for side in ("start", "end"):
+                getattr(self.bar_in, "set_margin_" + side)(12)
+            self.bar_clamp = Clamp(self.bar_in, CAP)
+            self.centred.append(self.bar_clamp)
+            self.bar.append(self.bar_clamp)
+            self.bar_button = touch(Gtk.Button(label="Install"))
+            self.bar_button.set_name("bar-button")
+            self.bar_button.add_css_class("suggested-action")
+            self.bar_button.connect("clicked", lambda b: app.open_select_confirm())
+            self.bar_in.append(self.bar_button)
+            self.bar_prog = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
+            prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.bar_text = label(xalign=0, wrap=True, hexpand=True, valign=Gtk.Align.CENTER)
+            prow.append(self.bar_text)
+            self.bar_cancel = touch(Gtk.Button(label="Cancel", valign=Gtk.Align.CENTER))
+            self.bar_cancel.set_name("bar-cancel")
+            self.bar_cancel.connect("clicked", lambda b: app.on_cancel())
+            set_a11y(self.bar_cancel, "Cancel the installation")
+            prow.append(self.bar_cancel)
+            self.bar_prog.append(prow)
+            self.bar_bar = Gtk.ProgressBar()
+            self.bar_prog.append(self.bar_bar)
+            self.bar_act = label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+            self.bar_act.add_css_class("monospace")  # no dim-label (under 4.5:1 in some themes)
+            self.bar_prog.append(self.bar_act)
+            self.bar_note = label(xalign=0, wrap=True)
+            self.bar_prog.append(self.bar_note)
+            self.bar_in.append(self.bar_prog)
+            root.append(self.bar)
+
+            ctl = Gtk.ShortcutController()
+            ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"), Gtk.CallbackAction.new(self.escape)))
+            self.add_controller(ctl)
+            self.connect("notify::default-width", lambda *a: GLib.idle_add(self.check_width))
+            self.connect("notify::is-active", lambda *a: app.on_active() if self.is_active() else None)
+            self.connect("realize", self.on_realize)
+            self.ready = True
+
+        # -- width: under NARROW a row's button sits under its text and Select under the chips
+        def on_realize(self, *a):
+            surface = self.get_surface()
+            if surface is not None:
+                surface.connect("layout", lambda s, w, h: GLib.idle_add(self.check_width))
+            # Select and Done share one width
+            width = 0
+            for text in ("Select", "Done"):
+                self.select_btn.set_label(text)
+                width = max(width, self.select_btn.measure(Gtk.Orientation.HORIZONTAL, -1)[1])
+            self.select_btn.set_label("Done" if self.app.model.selecting else "Select")
+            self.select_btn.set_size_request(width, TOUCH)
+            renderer = self.get_native().get_renderer() if self.get_native() is not None else None
+            if renderer is not None and "Vulkan" in type(renderer).__name__:
+                css = Gtk.CssProvider()
+                css.load_from_data(VULKAN_CSS)
+                Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        def check_width(self):
+            w = self.get_width()
+            if w > 0:
+                # the scrollbar takes its own room in the list; the header and the bar leave the same room on their right,
+                # so every right edge (Select, the cards, the row buttons, the bar) lines up
+                vp = self.scroll.get_child()
+                gutter = max(0, self.scroll.get_width() - vp.get_width()) if vp is not None else 0
+                if gutter != self.side:
+                    self.side = gutter
+                    for c in self.centred:
+                        c.set_margin_end(gutter)
+            if w > 0 and (w < NARROW) != self.narrow:
+                self.narrow = w < NARROW
+                for r in self.rw.values():
+                    r.set_narrow(self.narrow)
+                self.chiprow.set_orientation(Gtk.Orientation.VERTICAL if self.narrow else Gtk.Orientation.HORIZONTAL)
+                self.select_btn.set_halign(Gtk.Align.START if self.narrow else Gtk.Align.FILL)
+                self.msgcard.set_orientation(Gtk.Orientation.VERTICAL if self.narrow else Gtk.Orientation.HORIZONTAL)
+                self.mrow.set_halign(Gtk.Align.END)
+            return False
+
+        # -- user input
+        def on_chip(self, b, name):
+            if b.get_active() and not self.updating and self.ready:
+                self.app.model.set_chip(name)
+                self.refresh()
+
+        def on_select(self, b):
+            if not self.updating:
+                self.app.on_select(b.get_active())
+
+        def escape(self, *a):
+            self.app.on_select(False)
+            return True
+
+        # -- drawing
+        def refresh(self):
+            app = self.app
+            m = app.model
+            self.updating = True
+            try:
+                top = m.top_line()
+                self.top.set_text(top)
+                self.top.set_visible(bool(top))
+                enabled, why = m.select_enabled()
+                self.select_note.set_text(why)
+                self.select_note.set_visible(bool(why))
+                self.chiprow.set_visible(not (m.loaded and not m.apps))  # no list: no chips and no Select
+                self.top.set_margin_top(6 if self.chiprow.get_visible() else 8)  # alone, it starts where the chips would
+                self.select_btn.set_label("Done" if m.selecting else "Select")
+                self.select_btn.set_active(m.selecting)
+                self.select_btn.set_sensitive(m.selecting or enabled)
+                if not self.chips[m.chip].get_active():
+                    self.chips[m.chip].set_active(True)
+                msg = m.message()
+                self.msg.set_text(msg)
+                self.msgbox.set_visible(bool(msg))
+                self.msg_retry.set_sensitive(m.controls_on())
+                rows = m.rows()
+                ids = [r.id for r in rows]
+                if ids != self.order:
+                    pos = self.scroll.get_vadjustment().get_value()
+                    while (child := self.listbox.get_first_child()) is not None:
+                        self.listbox.remove(child)
+                    for r in rows:
+                        w = self.rw.get(r.id)
+                        if w is None:
+                            w = self.rw[r.id] = RowW(self, r.id)
+                        self.listbox.append(w.row)
+                    self.order = ids
+                    GLib.idle_add(lambda: self.scroll.get_vadjustment().set_value(pos) and False)
+                for r in rows:
+                    self.rw[r.id].update(r, app.checking)
+                b = m.bar()
+                self.bar.set_visible(b["kind"] != "hidden")
+                self.bar_button.set_visible(b["kind"] == "button")
+                self.bar_prog.set_visible(b["kind"] == "progress")
+                if b["kind"] == "button":
+                    self.bar_button.set_label(b["text"])
+                    self.bar_button.set_sensitive(b["enabled"])
+                    set_a11y(self.bar_button, b["text"])
+                elif b["kind"] == "progress":
+                    self.bar_text.set_text(b["text"])
+                    self.bar_bar.set_fraction(b["fraction"])
+                    set_a11y(self.bar_bar, b["text"])
+                    self.bar_act.set_text(b["activity"])
+                    self.bar_act.set_visible(bool(b["activity"]))
+                    self.bar_note.set_text(b["note"])
+                    self.bar_note.set_visible(bool(b["note"]))
+                    self.bar_cancel.set_visible(bool(b["cancel"]))
+            finally:
+                self.updating = False
+            self.check_width()
+
+        def bar_label(self):
+            if not self.bar.get_visible():
+                return ""
+            return self.bar_button.get_label() if self.bar_button.get_visible() else self.bar_text.get_text()
+
+    class App(Gtk.Application):
+        def __init__(self):
+            flags = Gio.ApplicationFlags.NON_UNIQUE if test else Gio.ApplicationFlags.DEFAULT_FLAGS
+            super().__init__(application_id="app.kestrel.InstallApps", flags=flags)
+            self.model = Model()
+            self.cmd = app_command(test)
+            self.win = None
+            self.exit_code = 0
+            self.watch = None
+            self.stream = None
+            self.list_running = False
+            self.list_again = False
+            self.last_activity = GLib.get_monotonic_time()
+            self.watch_seen = False
+            self.quitting = False
+            self.dialogs = []
+            self.checking = None  # the app whose removal is being checked
+            self.seen = []  # (time, ids) of the running, done, failed and app lines seen
+            self.watch_delay = 2
+            self.waiters = set()  # size and plan-remove children, ended with the window
+            self.confirm = None  # the open install confirmation: dict
+            self.size_child = None
+            self.size_timer = 0
+            self.size_debounce = 0
+            self.size_seen = False
+
+        def do_activate(self):
+            if self.win is None:
+                self.win = View(self)
+                self.win.connect("close-request", self.on_close)
+                self.start_watch()
+                self.read_list()
+                self.win.refresh()
+                if steps is not None:
+                    Runner(self, steps).start()
+            self.win.present()
+
+        # -- children of kestrel-app
+        def spawn(self, args, flags):
+            try:
+                return Gio.Subprocess.new([self.cmd] + args, flags)
+            except GLib.Error as e:
+                print("kestrel-install-apps: cannot start %s: %s" % (self.cmd, e.message), file=sys.stderr)
+                return None
+
+        def start_watch(self):
+            if self.quitting:
+                return
+            if self.watch is not None:
+                self.watch.force_exit()  # never two of them
+            self.watch = self.spawn(["watch"], Gio.SubprocessFlags.STDOUT_PIPE)
+            if self.watch is None:
+                self.schedule_watch()
+                return
+            self.stream = self.watch.get_stdout_pipe()
+            self.buf = b""
+            self.stream.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, None, self.on_bytes, self.watch)
+
+        def schedule_watch(self):
+            """Start `watch` again after 2, 4, 8 ... up to 30 seconds (a command that dies at once is not run in a tight loop)."""
+            if self.quitting:
+                return
+            GLib.timeout_add_seconds(self.watch_delay, self.restart_watch)
+            self.watch_delay = min(30, self.watch_delay * 2)
+
+        def restart_watch(self):
+            self.start_watch()
+            return False
+
+        def on_bytes(self, stream, res, proc):
+            """The watch stream as bytes, cut into lines here: a byte that is not UTF-8 never ends the stream."""
+            if proc is not self.watch:
+                return  # an old child
+            try:
+                chunk = stream.read_bytes_finish(res).get_data()
+            except GLib.Error:
+                chunk = b""
+            if not chunk:  # the command ended: start it again (the first lines describe the state)
+                self.schedule_watch()
+                return
+            self.buf += bytes(chunk)
+            while b"\n" in self.buf:
+                data, self.buf = self.buf.split(b"\n", 1)
+                self.on_line(data)
+            if len(self.buf) > 65536:
+                self.buf = b""
+            if proc is self.watch and not self.quitting:
+                stream.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, None, self.on_bytes, proc)
+
+        def on_line(self, data):
+            line = bytes(data).decode("utf-8", errors="replace")
+            self.watch_seen = True
+            self.watch_delay = 2
+            self.last_activity = GLib.get_monotonic_time()
+            f = line.split("\t")
+            if f[0] in ("running", "done", "failed", "app") and len(f) > 1:
+                # a line of this operation: a request for these ids has been taken up (the sentence is the installer's)
+                ids = [f[1]] if f[0] == "app" else parse_target(f[1])[1]
+                self.seen.append((GLib.get_monotonic_time(), ids))
+                del self.seen[:-40]
+            if self.model.feed(line):
+                self.read_list()
+            self.update_confirm()
+            self.win.refresh()
+
+        def read_list(self):
+            if self.list_running:
+                self.list_again = True
+                return
+            proc = self.spawn(["list", "--full"], Gio.SubprocessFlags.STDOUT_PIPE)
+            if proc is None:
+                self.model.set_list("")
+                self.win.refresh()
+                return
+            self.list_running = True
+            proc.communicate_utf8_async(None, None, self.on_list)
+
+        def on_list(self, proc, res):
+            self.list_running = False
+            try:
+                ok, out, _ = proc.communicate_utf8_finish(res)
+            except GLib.Error:
+                ok, out = False, ""
+            self.last_activity = GLib.get_monotonic_time()
+            if not (ok and proc.get_exit_status() == 0):
+                out = ""  # no list: the line that says so, never a stale one
+            if self.model.set_list(out or ""):
+                self.selection_changed(from_list=True)
+            self.close_stale_confirm()
+            self.win.refresh()
+            if self.list_again:
+                self.list_again = False
+                self.read_list()
+
+        def on_active(self):
+            self.read_list()  # something may have been installed in a terminal meanwhile
+
+        # -- requests that change something: install, remove, patch, cancel
+        def request(self, args, ids):
+            """Send one request through a child. Progress, result and failure come from `watch`; the child's own sentence is
+            shown only when it never reached the status file (busy, installer not running). A request is reported once."""
+            t0 = GLib.get_monotonic_time()
+            proc = self.spawn(args, Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE)
+            if proc is None:
+                self.message("Kestrel's installer command could not be started.")
+                return
+            proc.communicate_utf8_async(None, None, self.on_request_done, (t0, ids, args))
+
+        def on_request_done(self, proc, res, data):
+            t0, ids, args = data
+            try:
+                ok, _, err = proc.communicate_utf8_finish(res)
+            except GLib.Error:
+                return
+            if self.quitting or (proc.get_if_exited() and proc.get_exit_status() == 0):
+                return
+
+            def reported():
+                return any(t >= t0 and (set(i) & set(ids)) for t, i in self.seen)
+
+            if reported():
+                return  # the installer has it: a failed app shows on its row, a partly failed selection on its rows
+            err = (err or "").strip()
+            sentence = clean(err.splitlines()[-1]) if err else self.fallback(args, ids)
+
+            def later():
+                if not reported() and not self.quitting:
+                    self.message(sentence)
+                return False
+            # `watch` looks once a second: give a line that is on its way a moment before saying anything
+            GLib.timeout_add(1500, later)
+
+        def fallback(self, args, ids):
+            a = self.model.by_id.get(ids[0]) if ids else None
+            name = a["name"] if a else "The app"
+            if args[:1] == ["remove"]:
+                return "%s could not be removed." % name
+            if args[:1] == ["patch"]:
+                return "Kestrel's options could not be applied to %s." % name
+            if args[:1] == ["install"]:
+                return "%s could not be installed." % name if len(ids) == 1 else "The apps could not be installed."
+            return "It could not be done."
+
+        def message(self, body, heading=""):
+            Dialog(self, heading, clean(body), [("Close", None, None, True)])
+
+        def on_row_action(self, rid, lab):
+            a = self.model.by_id.get(rid)
+            if a is None or self.checking:
+                return
+            if lab in ("Install", "Try again"):
+                self.install([rid])
+            elif lab == "Remove":
+                self.start_remove(rid)
+            elif lab == "Patch":
+                self.request(["patch", rid], [rid])
+            elif lab == "Cancel":
+                self.on_cancel()
+
+        def on_cancel(self):
+            self.request(["cancel"], [])  # nothing else changes until watch reports
+
+        def install(self, ids):
+            """Install one or several apps; on Arch Linux after a confirmation."""
+            ids = [i for i in ids if i in self.model.by_id]
+            if not ids:
+                return
+            if self.model.is_arch():
+                self.open_confirm(ids, "own")
+            else:
+                self.request(["install"] + ids, ids)
+
+        # -- remove
+        def start_remove(self, rid):
+            self.checking = rid
+            self.win.refresh()
+            proc = self.spawn(["plan-remove", rid], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+            if proc is None:
+                self.checking = None
+                self.win.refresh()
+                self.message("The removal could not be checked.")
+                return
+            self.waiters.add(proc)
+            proc.communicate_utf8_async(None, None, self.on_plan, rid)
+
+        def on_plan(self, proc, res, rid):
+            self.waiters.discard(proc)
+            if self.quitting:
+                return
+            self.checking = None
+            try:
+                ok, out, err = proc.communicate_utf8_finish(res)
+            except GLib.Error:
+                ok, out, err = False, "", ""
+            self.win.refresh()
+            name = self.model.by_id[rid]["name"] if rid in self.model.by_id else rid
+            words = clean(out or "").split()
+            if ok and proc.get_exit_status() == 0 and words[:1] == ["ok"]:
+                Dialog(self, "Remove %s?" % name, "The app and the packages only it needed are removed. Your files and its settings stay.",
+                       [("Cancel", None, None, True),
+                        ("Remove %s" % name, "destructive-action", lambda: self.request(["remove", "-y", rid], [rid]), False)])
+            elif words[:1] == ["refused"] and len(words) > 1:
+                self.message("%s would be removed with it. Remove it in a terminal if you want that." % ", ".join(words[1:]),
+                             "%s was not removed" % name)
+            else:
+                self.message(clean((err or "").strip().splitlines()[-1]) if (err or "").strip() else "The removal could not be checked.")
+
+        # -- the confirmation before an install: from the bar (source "bar": the model's size) or on its own (Arch)
+        def open_confirm(self, ids, source):
+            self.close_confirm()
+            names = self.model.names(ids)
+            single_style = source == "own" and len(ids) == 1
+            title = "Install %s?" % (names[0] if len(names) == 1 else "%d apps" % len(ids))
+            c = {"ids": ids, "source": source, "single": single_style, "state": ("checking", 0, 0), "child": None, "timer": 0,
+                 "names": names}
+            self.confirm = c
+            c["dlg"] = Dialog(self, title, "", [("Cancel", None, None, True),
+                                                ("Install", "suggested-action", lambda: self.confirm_go(c), False)],
+                              on_closed=lambda: self.confirm_closed(c))
+            if source == "own":
+                self.measure(c)
+            self.update_confirm()
+
+        def confirm_closed(self, c):
+            if c.get("child") is not None:
+                c["child"].force_exit()
+            if c.get("timer"):
+                GLib.source_remove(c["timer"])
+                c["timer"] = 0
+            if self.confirm is c:
+                self.confirm = None
+
+        def close_stale_confirm(self):
+            """A catalog or state change under an open confirmation: it closes unless every app is still installable."""
+            c = self.confirm
+            if c is not None and not all(self.model._tickable(i) for i in c["ids"]):
+                c["dlg"].close()
+
+        def close_confirm(self):
+            c = self.confirm
+            if c is not None:
+                c["dlg"].close()
+
+        def confirm_go(self, c):
+            ids = [i for i in c["ids"] if self.model._tickable(i)]  # the list as it is now
+            if not ids:
+                return
+            if c["source"] == "bar":
+                self.model.select(False)
+                self.selection_changed()
+            self.request(["install"] + ids, ids)
+            self.win.refresh()
+
+        def update_confirm(self):
+            c = self.confirm
+            if c is None:
+                return
+            kind, dl, ap = self.model.size if c["source"] == "bar" else c["state"]
+            arch = self.model.is_arch()
+            if c["single"]:
+                head = "Arch Linux also updates the system with every install"
+                body = {"checking": "Checking the size", "ready": "%s: %s to download." % (head, size_label(dl, ap)),
+                        "failed": head + ". The size could not be worked out."}[kind]
+            else:
+                names = join_names(c["names"])
+                body = {"checking": names + ". Checking the size", "ready": "%s: %s to download." % (names, size_label(dl, ap)),
+                        "failed": names + ". The size could not be worked out."}[kind]
+                if arch:
+                    body += "\nArch Linux also updates the system with every install."
+            c["dlg"].set_body(body)
+            c["dlg"].set_enabled("Install", kind != "checking")
+
+        def size_wait(self):
+            if size_wait_test is not None:
+                return size_wait_test
+            return 180 if (self.model.is_arch() and not self.size_seen) else 15
+
+        def measure(self, c):
+            """`size ID...` for a confirmation that measures on its own."""
+            proc = self.spawn(["size"] + c["ids"], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+            if proc is None:
+                c["state"] = ("failed", 0, 0)
+                return
+            c["child"] = proc
+            proc.communicate_utf8_async(None, None, self.on_confirm_size, c)
+            c["timer"] = GLib.timeout_add(int(self.size_wait() * 1000), self.confirm_timeout, c)
+
+        def on_confirm_size(self, proc, res, c):
+            try:
+                ok, out, _ = proc.communicate_utf8_finish(res)
+            except GLib.Error:
+                ok, out = False, ""
+            if self.quitting or c is not self.confirm:
+                return
+            c["child"] = None
+            c["state"] = self.parse_size(ok and proc.get_exit_status() == 0, out)
+            self.size_seen = self.size_seen or c["state"][0] == "ready"
+            self.update_confirm()
+
+        def confirm_timeout(self, c):
+            c["timer"] = 0
+            if c is self.confirm and c["state"][0] == "checking":
+                c["state"] = ("failed", 0, 0)
+                self.update_confirm()
+            return False
+
+        @staticmethod
+        def parse_size(ok, out):
+            f = (out or "").split()
+            if ok and len(f) >= 3 and f[0].isdigit():
+                b = int(f[0])
+                return ("ready", 0, b) if f[2] == "about" else ("ready", b, 0)
+            return ("failed", 0, 0)
+
+        # -- Select mode
+        def on_select(self, on):
+            m = self.model
+            if on:
+                m.select(True)
+            else:
+                if m.select(False):
+                    self.selection_changed()
+            self.win.refresh()
+
+        def on_long_press(self, rid):
+            m = self.model
+            if not m.selecting:
+                if not m.select(True):
+                    return
+            if m._tickable(rid) and rid not in m.ticks:
+                m.tick_app(rid)
+                self.selection_changed()
+            self.win.refresh()
+
+        def on_tick(self, rid, want):
+            m = self.model
+            if (rid in m.ticks) != want and m.tick_app(rid):
+                self.selection_changed()
+            self.win.refresh()
+
+        def selection_changed(self, from_list=False):
+            """The selection changed: end the running measure and measure the latest selection after 300 ms."""
+            if self.size_debounce:
+                GLib.source_remove(self.size_debounce)
+                self.size_debounce = 0
+            if self.size_timer:
+                GLib.source_remove(self.size_timer)
+                self.size_timer = 0
+            if self.size_child is not None:
+                self.size_child.force_exit()
+                self.size_child = None
+            c = self.confirm
+            if c is not None and c["source"] == "bar":
+                self.close_confirm()  # the selection under it changed
+            if self.model.selecting and self.model.selection():
+                self.size_debounce = GLib.timeout_add(300, self.start_size)
+
+        def start_size(self):
+            self.size_debounce = 0
+            ids = self.model.selection()
+            if not ids or not self.model.selecting:
+                return False
+            serial = self.model.sel_serial
+            proc = self.spawn(["size"] + ids, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+            if proc is None:
+                self.model.set_size("failed")
+                self.win.refresh()
+                return False
+            self.size_child = proc
+            proc.communicate_utf8_async(None, None, self.on_size, serial)
+            self.size_timer = GLib.timeout_add(int(self.size_wait() * 1000), self.size_timeout, serial)
+            return False
+
+        def on_size(self, proc, res, serial):
+            try:
+                ok, out, _ = proc.communicate_utf8_finish(res)
+            except GLib.Error:
+                return
+            if self.quitting or serial != self.model.sel_serial:
+                return  # an answer for an older selection is dropped
+            if self.size_child is proc:
+                self.size_child = None
+            if self.size_timer:
+                GLib.source_remove(self.size_timer)
+                self.size_timer = 0
+            kind, dl, ap = self.parse_size(ok and proc.get_exit_status() == 0, out)
+            self.model.set_size(kind, dl, ap)
+            self.size_seen = self.size_seen or kind == "ready"
+            self.update_confirm()
+            self.win.refresh()
+
+        def size_timeout(self, serial):
+            self.size_timer = 0
+            if serial == self.model.sel_serial and self.model.size[0] == "checking":
+                self.model.set_size("failed")  # a late answer still replaces this (on_size)
+                self.update_confirm()
+                self.win.refresh()
+            return False
+
+        def open_select_confirm(self):
+            ids = self.model.selection()
+            if ids and self.model.controls_on():
+                self.open_confirm(ids, "bar")
+
+        # -- the whole-selection message
+        def on_message_retry(self):
+            ids = self.model.retry_ids()
+            if not ids:
+                self.model.dismiss()
+                self.win.refresh()
+                return
+            self.install(ids)
+
+        def on_message_dismiss(self):
+            self.model.dismiss()
+            self.win.refresh()
+
+        def on_close(self, win):
+            self.quitting = True
+            self.close_confirm()
+            for d in list(self.dialogs):
+                d.close()
+            for p in list(self.waiters) + [self.watch, self.size_child]:
+                if p is not None:
+                    p.force_exit()  # a waiting watch, size or plan-remove ends; a running install goes on by itself
+            return False
+
+        def finish(self, code):
+            self.exit_code = code
+            self.on_close(None)
+            self.quit()
+
+    Runner = runner_mod.build(Gtk, GLib, Graphene, walk, to_int) if runner_mod else None
+    app = App()
+    app.run([sys.argv[0]])
+    return app.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

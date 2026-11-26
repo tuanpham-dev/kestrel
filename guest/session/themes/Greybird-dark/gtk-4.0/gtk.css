@@ -1,0 +1,4 @@
+/* Greybird-dark for GTK 4 (kestrel-session): Greybird ships its GTK 4 dark variant only inside
+ * Greybird, so a GTK 4 app given the theme name Greybird-dark (Android's dark mode, through
+ * GSettings) would fall back to GTK's light default. */
+@import url("file:///usr/share/themes/Greybird/gtk-4.0/gtk-dark.css");

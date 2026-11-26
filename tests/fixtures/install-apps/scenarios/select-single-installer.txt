@@ -1,0 +1,12 @@
+# An installer from before the update: Select is disabled with its line, a single install still works.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tsingle
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@expect-select disabled
+@expect-note Restart Linux to install several apps at once.
+@expect-button gimp Install
+@snapshot no-multi
+@click gimp Install

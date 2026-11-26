@@ -1,0 +1,453 @@
+#!/usr/bin/python3
+# kestrel-notifyd: org.freedesktop.Notifications for Kestrel. Linux notifications
+# become Android notifications: each Notify goes to the app as a line on the FIFO
+# $XDG_RUNTIME_DIR/to-host; taps and dismissals come back on $XDG_RUNTIME_DIR/notify-in and are
+# signalled as ActionInvoked / NotificationClosed.
+#
+# The image has no Python D-Bus bindings, so this speaks the D-Bus wire protocol itself (only
+# what a notification server needs). Started by D-Bus activation on the session bus.
+#
+# With --portal it is instead Kestrel's xdg-desktop-portal backend for Settings:
+# org.freedesktop.appearance color-scheme follows Android's dark mode ($XDG_RUNTIME_DIR/theme,
+# written by kestrel-launchd), with SettingChanged when it changes.
+import os, select, socket, struct, sys
+
+NAME = "org.freedesktop.Notifications"
+PATH = "/org/freedesktop/Notifications"
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel")
+TO_HOST = os.path.join(RUN, "to-host")
+NOTIFY_IN = os.path.join(RUN, "notify-in")
+
+# ---- marshalling (little endian) ------------------------------------------------------------
+
+def pad(buf, n):
+    while len(buf) % n:
+        buf.append(0)
+
+ALIGN = {"y": 1, "b": 4, "n": 2, "q": 2, "i": 4, "u": 4, "x": 8, "t": 8, "d": 8, "s": 4, "o": 4, "g": 1, "h": 4, "a": 4, "(": 8, "{": 8, "v": 1}
+
+def split_sig(sig):
+    """Complete types of a signature."""
+    out, i = [], 0
+    while i < len(sig):
+        j = end_of(sig, i)
+        out.append(sig[i:j])
+        i = j
+    return out
+
+def end_of(sig, i):
+    c = sig[i]
+    if c == "a":
+        return end_of(sig, i + 1)
+    if c in "({":
+        close = ")" if c == "(" else "}"
+        depth, j = 0, i
+        while True:
+            if sig[j] in "({":
+                depth += 1
+            elif sig[j] in ")}":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+    return i + 1
+
+def marshal(buf, t, v):
+    c = t[0]
+    pad(buf, ALIGN[c])
+    if c == "y":
+        buf.append(v)
+    elif c in "bu":
+        buf += struct.pack("<I", int(v))
+    elif c == "i":
+        buf += struct.pack("<i", v)
+    elif c in "so":
+        b = v.encode()
+        buf += struct.pack("<I", len(b)) + b + b"\0"
+    elif c == "g":
+        b = v.encode()
+        buf += bytes([len(b)]) + b + b"\0"
+    elif c == "v":
+        sig, val = v
+        marshal(buf, "g", sig)
+        marshal(buf, sig, val)
+    elif c == "a":
+        inner = t[1:]
+        pad(buf, 4)
+        at = len(buf)
+        buf += b"\0\0\0\0"
+        pad(buf, ALIGN[inner[0]])
+        start = len(buf)
+        for item in v:
+            marshal(buf, inner, item)
+        struct.pack_into("<I", buf, at, len(buf) - start)
+    elif c in "({":
+        for st, sv in zip(split_sig(t[1:-1]), v):
+            marshal(buf, st, sv)
+    else:
+        raise ValueError("cannot marshal " + t)
+
+class Reader:
+    def __init__(self, data, pos=0):
+        self.d, self.p = data, pos
+
+    def align(self, n):
+        self.p = (self.p + n - 1) // n * n
+
+    def read(self, t):
+        c = t[0]
+        self.align(ALIGN.get(c, 1))
+        d = self.d
+        if c == "y":
+            v = d[self.p]; self.p += 1; return v
+        if c in "bu" or c == "h":
+            v = struct.unpack_from("<I", d, self.p)[0]; self.p += 4; return v
+        if c == "i":
+            v = struct.unpack_from("<i", d, self.p)[0]; self.p += 4; return v
+        if c in "nq":
+            v = struct.unpack_from("<H" if c == "q" else "<h", d, self.p)[0]; self.p += 2; return v
+        if c in "xtd":
+            v = struct.unpack_from({"x": "<q", "t": "<Q", "d": "<d"}[c], d, self.p)[0]; self.p += 8; return v
+        if c in "so":
+            n = struct.unpack_from("<I", d, self.p)[0]; self.p += 4
+            v = d[self.p:self.p + n].decode("utf-8", "replace"); self.p += n + 1; return v
+        if c == "g":
+            n = d[self.p]; self.p += 1
+            v = d[self.p:self.p + n].decode(); self.p += n + 1; return v
+        if c == "v":
+            sig = self.read("g")
+            return (sig, self.read(sig))
+        if c == "a":
+            n = struct.unpack_from("<I", d, self.p)[0]; self.p += 4
+            inner = t[1:]
+            self.align(ALIGN[inner[0]])
+            end, out = self.p + n, []
+            while self.p < end:
+                out.append(self.read(inner))
+            return out
+        if c in "({":
+            return tuple(self.read(st) for st in split_sig(t[1:-1]))
+        raise ValueError("cannot read " + t)
+
+# ---- messages -------------------------------------------------------------------------------
+
+class Bus:
+    def __init__(self, address):
+        path = None
+        for part in address.split(";"):
+            if part.startswith("unix:"):
+                kv = dict(x.split("=", 1) for x in part[5:].split(","))
+                path = kv.get("path") or ("\0" + kv["abstract"] if "abstract" in kv else None)
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(path)
+        self.s.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
+        if not self.s.recv(4096).startswith(b"OK"):
+            raise SystemExit("D-Bus auth refused")
+        self.s.sendall(b"BEGIN\r\n")
+        self.serial = 0
+        self.buf = b""
+
+    def send(self, mtype, fields, sig="", body=(), flags=0):
+        self.serial += 1
+        b = bytearray()
+        for t, v in zip(split_sig(sig), body):
+            marshal(b, t, v)
+        if sig:
+            fields = fields + [(8, ("g", sig))]
+        h = bytearray(b"l" + bytes([mtype, flags, 1]) + struct.pack("<II", len(b), self.serial))
+        marshal(h, "a(yv)", fields)
+        pad(h, 8)
+        self.s.sendall(bytes(h) + bytes(b))
+        return self.serial
+
+    def call(self, dest, path, iface, member, sig="", body=()):
+        return self.send(1, [(1, ("o", path)), (2, ("s", iface)), (3, ("s", member)), (6, ("s", dest))], sig, body)
+
+    def reply(self, msg, sig="", body=()):
+        f = [(5, ("u", msg["serial"]))]
+        if "sender" in msg:
+            f.append((6, ("s", msg["sender"])))
+        self.send(2, f, sig, body)
+
+    def signal(self, member, sig, body, path=PATH, iface=NAME):
+        self.send(4, [(1, ("o", path)), (2, ("s", iface)), (3, ("s", member))], sig, body)
+
+    def messages(self):
+        """Parse whole messages from the socket (one recv)."""
+        data = self.s.recv(65536)
+        if not data:
+            raise SystemExit("bus closed")
+        self.buf += data
+        out = []
+        while len(self.buf) >= 16:
+            blen, _serial, flen = struct.unpack_from("<III", self.buf, 4)
+            hlen = 16 + flen
+            hlen = (hlen + 7) // 8 * 8
+            if len(self.buf) < hlen + blen:
+                break
+            r = Reader(self.buf)
+            r.p = 12
+            serial = struct.unpack_from("<I", self.buf, 8)[0]
+            fields = dict(Reader(self.buf, 12).read("a(yv)"))
+            msg = {"type": self.buf[1], "serial": serial}
+            names = {1: "path", 2: "interface", 3: "member", 5: "reply_serial", 7: "sender", 8: "signature"}
+            for k, (_, v) in fields.items():
+                if k in names:
+                    msg[names[k]] = v
+            sig = msg.get("signature", "")
+            body = Reader(self.buf[hlen:hlen + blen])
+            try:
+                msg["body"] = [body.read(t) for t in split_sig(sig)]
+            except Exception:
+                msg["body"] = None
+            out.append(msg)
+            self.buf = self.buf[hlen + blen:]
+        return out
+
+# ---- the server -----------------------------------------------------------------------------
+
+def to_host(line):
+    # one line under PIPE_BUF (atomic), cut at a character boundary, the newline kept
+    data = line.encode()[:4000].decode("utf-8", "ignore").encode() + b"\n"
+    try:
+        fd = os.open(TO_HOST, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass  # the app is not listening: the notification is not shown
+
+def clean(s, n):
+    return str(s).replace("\t", " ").replace("\n", " ").replace("\r", " ")[:n]
+
+def clean_action(s):
+    # keys and labels travel as key=label|key=label
+    return clean(s, 40).replace("=", "-").replace("|", "/")
+
+def error(bus, m, name, text=""):
+    if "sender" in m:
+        bus.send(3, [(4, ("s", name)), (5, ("u", m["serial"])), (6, ("s", m["sender"]))], "s" if text else "", (text,) if text else ())
+
+def main():
+    bus = Bus(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello")
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", (NAME, 4))
+    if not os.path.exists(NOTIFY_IN):
+        os.mkfifo(NOTIFY_IN, 0o600)
+    nin = os.open(NOTIFY_IN, os.O_RDWR | os.O_NONBLOCK)
+    next_id, pending = 1, b""
+    while True:
+        ready, _, _ = select.select([bus.s, nin], [], [])
+        if nin in ready:
+            pending += os.read(nin, 4096)
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                parts = line.decode("utf-8", "replace").split(" ")
+                try:
+                    if parts[0] == "action" and len(parts) >= 3:
+                        nid = int(parts[1])
+                        bus.signal("ActionInvoked", "us", (nid, parts[2]))
+                        bus.signal("NotificationClosed", "uu", (nid, 2))
+                    elif parts[0] == "closed" and len(parts) >= 2:
+                        bus.signal("NotificationClosed", "uu", (int(parts[1]), 2))
+                except ValueError:
+                    pass
+        if bus.s not in ready:
+            continue
+        for m in bus.messages():
+            if m["type"] != 1:
+                continue
+            try:
+                next_id = handle(bus, m, next_id)
+            except Exception as e:  # a malformed call must not take the daemon down
+                error(bus, m, "org.freedesktop.DBus.Error.InvalidArgs", str(e)[:200])
+
+def handle(bus, m, next_id):
+    iface, member, body, sig = m.get("interface"), m.get("member"), m.get("body"), m.get("signature", "")
+    if iface == "org.freedesktop.DBus.Peer" and member == "Ping":
+        bus.reply(m)
+    elif iface == "org.freedesktop.DBus.Introspectable":
+        bus.reply(m, "s", ("<node><interface name='%s'/></node>" % NAME,))
+    elif member == "GetCapabilities":
+        bus.reply(m, "as", (["body", "actions"],))
+    elif member == "GetServerInformation":
+        bus.reply(m, "ssss", ("Kestrel", "Kestrel", "1.0", "1.2"))
+    elif member == "Notify":
+        # hints (ignored) may come as any string-keyed dict (dbus-send can only send a{ss})
+        if not (sig.startswith("susssasa{s") and sig.endswith("}i") and body and len(body) == 8):
+            error(bus, m, "org.freedesktop.DBus.Error.InvalidArgs", "Notify takes susssasa{sv}i")
+            return next_id
+        app, replaces, _icon, summary, text, actions = body[:6]
+        if replaces >= 2 ** 31:
+            error(bus, m, "org.freedesktop.DBus.Error.InvalidArgs", "replaces_id out of range")
+            return next_id
+        nid = replaces or next_id
+        if not replaces:
+            next_id = next_id + 1 if next_id < 2 ** 31 - 1 else 1
+        # actions come in (key, label) pairs; the default one is a tap on the notification
+        acts = ["%s=%s" % (clean_action(actions[i]), clean_action(actions[i + 1])) for i in range(0, len(actions) - 1, 2)]
+        to_host("notify\t%d\t%s\t%s\t%s\t%s" % (nid, clean(app, 80), clean(summary, 200), clean(text, 1000), "|".join(acts[:4])))
+        bus.reply(m, "u", (nid,))
+    elif member == "CloseNotification":
+        if sig != "u" or not body:
+            error(bus, m, "org.freedesktop.DBus.Error.InvalidArgs", "CloseNotification takes u")
+            return next_id
+        to_host("close\t%d" % body[0])
+        bus.signal("NotificationClosed", "uu", (body[0], 3))
+        bus.reply(m)
+    else:
+        error(bus, m, "org.freedesktop.DBus.Error.UnknownMethod")
+    return next_id
+
+PORTAL_NAME = "org.freedesktop.impl.portal.desktop.kestrel"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+SETTINGS = "org.freedesktop.impl.portal.Settings"
+NOTIFICATION = "org.freedesktop.impl.portal.Notification"
+THEME = os.path.join(RUN, "theme")
+
+def color_scheme():
+    # 1: prefer dark, 2: prefer light (org.freedesktop.appearance)
+    try:
+        with open(THEME) as f:
+            return 1 if f.read().strip() == "dark" else 2
+    except OSError:
+        return 0
+
+def settings_values(scheme):
+    """The settings served: appearance, and GNOME's dark preference (libadwaita and GTK 4 apps
+    follow it live)."""
+    return [("org.freedesktop.appearance", [("color-scheme", ("u", scheme))]),
+            ("org.gnome.desktop.interface", [("color-scheme", ("s", "prefer-dark" if scheme == 1 else "default"))])]
+
+MAX_TRACKED = 256
+
+def portal():
+    bus = Bus(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello")
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", (PORTAL_NAME, 4))
+    scheme = color_scheme()
+    # Notification portal (sandboxed apps): shown through Kestrel's own notification service, so
+    # they reach Android the same way; its taps come back as ActionInvoked signals. Only signals
+    # from the service itself count (the bus resolves the name in the match rule), and the maps are
+    # dropped when the service restarts (its ids start again).
+    for member in ("ActionInvoked", "NotificationClosed"):
+        bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s",
+                 ("type='signal',sender='%s',interface='%s',member='%s'" % (NAME, NAME, member),))
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s",
+             ("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='%s'" % NAME,))
+    pending = {}      # Notify call serial -> (app_id, portal id, actions by key)
+    by_nid = {}       # notification id -> (app_id, portal id, actions by key)
+    by_pid = {}       # (app_id, portal id) -> notification id
+    removed = set()   # removed while their Notify reply was still on its way
+    while True:
+        ready, _, _ = select.select([bus.s], [], [], 2.0)
+        now = color_scheme()
+        if now != scheme:
+            scheme = now
+            bus.signal("SettingChanged", "ssv", ("org.freedesktop.appearance", "color-scheme", ("u", scheme)), PORTAL_PATH, SETTINGS)
+            bus.signal("SettingChanged", "ssv", ("org.gnome.desktop.interface", "color-scheme", ("s", "prefer-dark" if scheme == 1 else "default")), PORTAL_PATH, SETTINGS)
+        if not ready:
+            continue
+        for m in bus.messages():
+            try:
+                portal_message(bus, m, scheme, pending, by_nid, by_pid, removed)
+            except Exception as e:  # a malformed call must not take the portal down
+                if m["type"] == 1:
+                    error(bus, m, "org.freedesktop.DBus.Error.InvalidArgs", str(e)[:200])
+
+def variant_ok(v):
+    """A target the reply can carry back (basic types only)."""
+    return isinstance(v, tuple) and len(v) == 2 and v[0] in ("s", "u", "i", "b", "o", "g")
+
+def portal_message(bus, m, scheme, pending, by_nid, by_pid, removed):
+    member, body, sig = m.get("member"), m.get("body") or [], m.get("signature", "")
+    if m["type"] in (2, 3) and m.get("reply_serial") in pending:
+        info = pending.pop(m["reply_serial"])
+        if m["type"] == 2 and body and isinstance(body[0], int):
+            if info[:2] in removed:
+                removed.discard(info[:2])
+                bus.call(NAME, PATH, NAME, "CloseNotification", "u", (body[0],))
+                return
+            by_nid[body[0]] = info
+            by_pid[info[:2]] = body[0]
+            while len(by_nid) > MAX_TRACKED:
+                old = next(iter(by_nid))
+                by_pid.pop(by_nid.pop(old)[:2], None)
+        return
+    if m["type"] == 4:
+        if member == "NameOwnerChanged":
+            by_nid.clear(); by_pid.clear(); pending.clear(); removed.clear()
+            return
+        if m.get("interface") != NAME or not body:
+            return
+        nid = body[0]
+        info = by_nid.get(nid)
+        if info and member == "ActionInvoked" and len(body) >= 2 and body[1] in info[2]:
+            action, target = info[2][body[1]]
+            bus.signal("ActionInvoked", "sssav", (info[0], info[1], action, [target] if target else []), PORTAL_PATH, NOTIFICATION)
+        if info and member == "NotificationClosed":
+            by_nid.pop(nid, None)
+            by_pid.pop(info[:2], None)
+        return
+    if m["type"] != 1:
+        return
+    if m.get("interface") == NOTIFICATION and member == "AddNotification":
+        if sig != "ssa{sv}" or len(body) != 3:
+            raise ValueError("AddNotification takes ssa{sv}")
+        app, pid, n = str(body[0]), str(body[1]), dict(body[2] or [])
+        val = lambda k: n[k][1] if isinstance(n.get(k), tuple) else ""
+        actions, keys = [], {}
+        default = val("default-action")
+        if isinstance(default, str) and default:
+            target = n.get("default-action-target")
+            actions += ["default", "Open"]
+            keys["default"] = (default, target if variant_ok(target) else None)
+        buttons = val("buttons")
+        for i, b in enumerate((buttons if isinstance(buttons, list) else [])[:3]):
+            bd = dict(b) if isinstance(b, list) else {}
+            label, action = bd.get("label", ("s", ""))[1], bd.get("action", ("s", ""))[1]
+            if isinstance(label, str) and isinstance(action, str) and label and action:
+                actions += ["b%d" % i, label[:40]]
+                target = bd.get("target")
+                keys["b%d" % i] = (action, target if variant_ok(target) else None)
+        removed.discard((app, pid))
+        serial = bus.call(NAME, PATH, NAME, "Notify", "susssasa{sv}i",
+                          (app[:80], by_pid.get((app, pid), 0), "", str(val("title"))[:200], str(val("body"))[:1000], actions, [], -1))
+        pending[serial] = (app, pid, keys)
+        bus.reply(m)
+    elif m.get("interface") == NOTIFICATION and member == "RemoveNotification":
+        if sig != "ss" or len(body) != 2:
+            raise ValueError("RemoveNotification takes ss")
+        key = (str(body[0]), str(body[1]))
+        nid = by_pid.pop(key, None)
+        if nid:
+            by_nid.pop(nid, None)
+            bus.call(NAME, PATH, NAME, "CloseNotification", "u", (nid,))
+        elif key in [v[:2] for v in pending.values()]:
+            removed.add(key)
+        bus.reply(m)
+    elif m.get("interface") == "org.freedesktop.DBus.Properties" and member == "Get":
+        bus.reply(m, "v", (("u", 1),))
+    elif m.get("interface") == "org.freedesktop.DBus.Properties" and member == "GetAll":
+        bus.reply(m, "a{sv}", ([("version", ("u", 1))],))
+    elif member == "ReadAll":
+        if sig != "as":
+            raise ValueError("ReadAll takes as")
+        wanted = body[0] if body else []
+        def match(ns):
+            return not wanted or any(w in ("", ns) or (w.endswith("*") and ns.startswith(w[:-1])) for w in wanted)
+        bus.reply(m, "a{sa{sv}}", ([(ns, kv) for ns, kv in settings_values(scheme) if match(ns)],))
+    elif member == "Read":
+        if sig != "ss":
+            raise ValueError("Read takes ss")
+        found = [v for ns, kv in settings_values(scheme) if ns == body[0] for k, v in kv if k == body[1]]
+        if found:
+            bus.reply(m, "v", (found[0],))
+        else:
+            error(bus, m, "org.freedesktop.portal.Error.NotFound")
+    else:
+        error(bus, m, "org.freedesktop.DBus.Error.UnknownMethod")
+
+if __name__ == "__main__":
+    portal() if "--portal" in sys.argv else main()

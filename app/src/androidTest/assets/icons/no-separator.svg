@@ -1,0 +1,7 @@
+<svg width="48" height="48" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+ <defs>
+  <linearGradient id="base"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient>
+  <linearGradient xlink:href="#base" id="g" y1="1062.36" y2="1018.36" x2="0" gradientUnits="userSpaceOnUse" gradientTransform="translate(0-10)"/>
+ </defs>
+ <g transform="translate(0-1004.36)"><rect x="4" y="1008.36" width="40" height="40" fill="url(#g)"/></g>
+</svg>

@@ -1,0 +1,18 @@
+# Remove refused: the dialog names the packages that would go with it; one Close.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on plan-remove firefox
+  rc 1
+  out refused vlc-plugin-base vlc
+@wait-idle
+@click firefox Remove
+@expect-dialog Firefox was not removed
+@expect-dialog vlc-plugin-base, vlc would be removed with it. Remove it in a terminal if you want that.
+@expect-dialog-button Close
+@snapshot remove-refused
+@click-dialog Close
+@expect-no-dialog
+@expect-button firefox Remove

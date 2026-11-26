@@ -1,0 +1,208 @@
+#!/bin/sh
+# Starts KDE Plasma nested in Kestrel's desktop window (the 60-plasma service).
+# - No systemd: Plasma's classic startup. No screen locking (Android's lock screen does that).
+# - KWin's output (its window in Kestrel, "WL-0") gets Kestrel's display scale
+#   (/run/kestrel/scale, from the app's Settings), unless the user chose another scale in
+#   Plasma's own display settings since Kestrel last set it.
+kwriteconfig6 --file startkderc --group General --key systemdBoot false
+# KWin 6.4 and newer (Ubuntu 6.6, Fedora and Arch 6.8) draw their output in the default windowed
+# size, 1024x768, in the middle of Kestrel's window instead of following the window's size as
+# KWin 6.3 (Debian) does.
+# They get the size on their command line: kwin_wayland_wrapper starts "kwin_wayland" from PATH, so a
+# small program of that name goes first. It reads the window's size (/run/kestrel/output, in
+# Kestrel's units, as kestrel-gnome does) when KWin starts, so a restart of KWin follows
+# the window too (a resize while KWin runs does not; the next start does).
+real=$(command -v kwin_wayland)
+ver=$("$real" --version 2>/dev/null | awk '{ split($2, v, "."); print v[1] * 100 + v[2] }')
+if [ -n "$real" ] && [ "${ver:-0}" -ge 604 ] 2>/dev/null; then
+    shim="$XDG_RUNTIME_DIR/kestrel-kwin"
+    mkdir -p "$shim" && cat > "$shim/kwin_wayland.tmp" <<SH && chmod 755 "$shim/kwin_wayland.tmp" && mv -f "$shim/kwin_wayland.tmp" "$shim/kwin_wayland" && PATH="$shim:$PATH"
+#!/bin/sh
+sz=\$(head -c 32 /run/kestrel/output 2>/dev/null | tr -cd '0-9 ')
+w=\$(echo \$sz | cut -d' ' -f1); h=\$(echo \$sz | cut -d' ' -f2)
+[ "\$w" -ge 320 ] 2>/dev/null && [ "\$h" -ge 320 ] 2>/dev/null || { w=1600; h=1000; }
+exec $real --width \$w --height \$h "\$@"
+SH
+fi
+# Android locks the device; Plasma's own lock screen would ask for a password the desktop
+# user does not have
+kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false
+kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false
+kwriteconfig6 --file kscreenlockerrc --group Daemon --key Timeout 0
+# Nor does Plasma blank, dim or suspend the screen itself (PowerDevil's idle actions: dimming,
+# DPMS, suspend, and the lock they trigger): Android handles the screen. Written every start, so
+# a profile made before this (or by the distribution's defaults) is brought in line.
+for prof in AC Battery LowBattery; do
+    kwriteconfig6 --file powerdevilrc --group "$prof" --group Display --key DimDisplayWhenIdle false
+    kwriteconfig6 --file powerdevilrc --group "$prof" --group Display --key TurnOffDisplayWhenIdle false
+    kwriteconfig6 --file powerdevilrc --group "$prof" --group Display --key LockBeforeTurnOff false
+    kwriteconfig6 --file powerdevilrc --group "$prof" --group SuspendAndShutdown --key AutoSuspendAction 0
+done
+# Chrome and Chromium draw their own title bar by default, and here it has no minimise, maximise
+# or close buttons. With "Use system title bar and borders" on, KWin draws the frame (Breeze).
+# Set where the profile has no choice yet (a later choice in chrome://settings/appearance stays),
+# also before the browser first starts.
+[ -x /opt/kestrel/tools/bin/kestrel-chrome-prefs ] && /opt/kestrel/tools/bin/kestrel-chrome-prefs || true
+# Android's keyboard for text fields: KWin hands text-input to its input method, kestrel-im,
+# which tells Kestrel when a field has the focus (apps here do not reach Kestrel's text-input).
+# Set once: a user's own choice later (fcitx5, Maliit) stays.
+# The bundle's file (its Exec is /opt/kestrel/tools/libexec/kestrel-im) works on every distribution;
+# the kestrel-session package's copy is the fallback.
+im=/opt/kestrel/tools/share/kestrel-im.desktop
+[ -f "$im" ] || im=/usr/share/kestrel/kestrel-im.desktop
+mark="$HOME/.config/kestrel/plasma-keyboard"
+# a setting made before the bundle, pointing at a file this system does not have, is moved
+cur=$(kreadconfig6 --file kwinrc --group Wayland --key InputMethod 2>/dev/null)
+case "$cur" in /usr/share/kestrel/kestrel-im.desktop) [ -f "$cur" ] || rm -f "$mark" ;; esac
+if [ ! -e "$mark" ]; then
+    kwriteconfig6 --file kwinrc --group Wayland --key InputMethod "$im" &&
+        kwriteconfig6 --file kwinrc --group Wayland --key VirtualKeyboardEnabled true &&
+        mkdir -p "${mark%/*}" && : > "$mark"
+fi
+scale=$(head -c 8 /run/kestrel/scale 2>/dev/null | tr -cd '0-9.')
+[ -n "$scale" ] && python3 -I - "$scale" "$HOME/.config/kwinoutputconfig.json" "$HOME/.config/kestrel/plasma-scale" <<'PY' || true
+import json, os, sys
+# Kestrel shows KWin's picture across its whole window whatever buffer scale KWin labels it
+# with, so KWin can use Kestrel's own (fractional) scale and render at the display's pixels
+scale, cfg, mark = float(sys.argv[1]), sys.argv[2], sys.argv[3]
+if not 1 <= scale <= 4:
+    sys.exit()
+try:
+    last = float(open(mark).read())
+except Exception:
+    last = None
+try:
+    data = json.load(open(cfg))
+except Exception:
+    data = [{"name": "outputs", "data": []},
+            {"name": "setups", "data": [{"lidClosed": False, "outputs": [{"enabled": True, "outputIndex": 0, "position": {"x": 0, "y": 0}, "priority": 0}]}]}]
+outputs = next((s for s in data if s.get("name") == "outputs"), None)
+if outputs is None:
+    sys.exit()
+wl = next((o for o in outputs["data"] if o.get("connectorName") == "WL-0"), None)
+if wl is None:
+    wl = {"connectorName": "WL-0", "scale": scale}
+    outputs["data"].append(wl)
+elif wl.get("scale") == last or (last is None and wl.get("scale", 1) == 1):
+    wl["scale"] = scale
+else:
+    sys.exit()  # the user's own choice
+os.makedirs(os.path.dirname(cfg), exist_ok=True)
+os.makedirs(os.path.dirname(mark), exist_ok=True)
+json.dump(data, open(cfg + ".tmp", "w"), indent=4)
+os.replace(cfg + ".tmp", cfg)
+open(mark, "w").write(str(scale))
+PY
+# Plasma that lost KWin or plasmashell is black and starts no apps (kestrel-launchd waits for
+# plasmashell), and nothing in Plasma's own startup brings them back after a restart of KWin
+# by its wrapper. On the phone an unrooted Android kills GPU clients now and then (KWin, plasmashell,
+# apps), so a watcher ends the session when KWin was replaced or plasmashell is gone for 9 s, after
+# it came up once or 300 s into the session; kestrel-init then starts the service again.
+# Needs pgrep (procps is not in every desktop set: without it there is no watcher), allows a first
+# start 300 s, and ends at most 3 sessions this way (the count is kept in $XDG_RUNTIME_DIR), so a
+# Plasma that cannot come up does not loop forever.
+main=$$
+if command -v pgrep >/dev/null 2>&1; then
+    n=$(cat "$XDG_RUNTIME_DIR/kestrel-plasma-watch" 2>/dev/null | tr -cd '0-9')
+    if [ "${n:-0}" -ge 3 ]; then
+        echo "kestrel-plasma: no watcher: 3 restarts of the session already" >&2
+    else
+(
+    kw=; seen=; gone=0; t=0
+    restart() {
+        echo "kestrel-plasma: $1: restarting the session ($((${n:-0} + 1)) of 3)" >&2
+        echo $((${n:-0} + 1)) > "$XDG_RUNTIME_DIR/kestrel-plasma-watch"
+        kill -TERM "$main"; sleep 5; kill -KILL "$main" 2>/dev/null; exit
+    }
+    while kill -0 "$main" 2>/dev/null; do
+        sleep 3; t=$((t + 3))
+        k=$(pgrep -x kwin_wayland | head -1)
+        if [ -n "$k" ]; then
+            [ -z "$kw" ] && kw=$k
+            if [ "$k" != "$kw" ]; then restart "KWin was restarted"; fi
+        fi
+        if pgrep -x plasmashell >/dev/null; then seen=1; gone=0
+        elif [ -n "$seen" ] || [ "$t" -ge 300 ]; then
+            gone=$((gone + 3))
+            if [ "$gone" -ge 9 ]; then restart "plasmashell is gone"; fi
+        fi
+    done
+) &
+    fi
+else
+    echo "kestrel-plasma: no pgrep: Plasma is not watched" >&2
+fi
+# Touch gestures inside Plasma: a KWin script reports the windows and open menus, a
+# receiver (kestrel-nested-recv) writes them to $XDG_RUNTIME_DIR/nested for the app, and watches the
+# primary selection. Switched on per distribution (the measured ones; any other
+# keeps the reduced set, one touch choice for the whole desktop, and no file appears):
+NESTED_HELPER="debian:on ubuntu:off fedora:on arch:on"
+distro=$(. /etc/os-release 2>/dev/null; printf %s "$ID")
+[ "$distro" = archarm ] && distro=arch   # Arch Linux ARM's os-release ID
+helper=off
+for e in $NESTED_HELPER; do [ "${e%%:*}" = "$distro" ] && helper=${e#*:}; done
+tools=/opt/kestrel/tools
+script_src=$tools/share/kwin/scripts/kestrel-helper
+script_dst="${XDG_DATA_HOME:-$HOME/.local/share}/kwin/scripts/kestrel-helper"
+rm -f "$XDG_RUNTIME_DIR/nested" "$XDG_RUNTIME_DIR/nested-cmd"
+# the receiver needs the clipboard tool and the X11 property tool (wl-clipboard, x11-utils): a system
+# installed before they joined the desktop's set keeps the reduced set until the desktop is installed again
+if [ "$helper" = on ]; then
+    for need in wl-paste xprop pgrep python3 gdbus dbus-monitor; do
+        command -v "$need" >/dev/null 2>&1 || { echo "kestrel-plasma: no $need: touch helper off" >&2; helper=off; }
+    done
+    [ -x $tools/libexec/kestrel-nested-recv ] && [ -d "$script_src" ] || helper=off
+fi
+if [ "$helper" = on ]; then
+    # the script from the bundle (a changed copy is replaced), loaded by KWin at its start
+    if ! cmp -s "$script_src/contents/code/main.js" "$script_dst/contents/code/main.js" || ! cmp -s "$script_src/metadata.json" "$script_dst/metadata.json"; then
+        rm -rf "$script_dst"
+        mkdir -p "${script_dst%/*}" && cp -r "$script_src" "$script_dst"
+    fi
+    kwriteconfig6 --file kwinrc --group Plugins --key kestrel-helperEnabled true
+(
+    # the receiver starts once plasmashell is up (it takes plasmashell's X display, authority and
+    # Wayland socket: it scans Xwayland's windows for their kind and watches the selection of KWin's
+    # socket) and starts again when it ends while Plasma runs, after a pause that doubles (1 s up to
+    # 30 s) while it keeps ending within a minute. It runs in its own process group (it makes one
+    # itself), which ends with it, together with the programs it started (dbus-monitor, wl-paste).
+    delay=1
+    while kill -0 "$main" 2>/dev/null; do
+        pid=$(pgrep -x plasmashell | head -1)
+        if [ -z "$pid" ] || [ ! -r "/proc/$pid/environ" ]; then sleep 2; continue; fi
+        for v in DISPLAY XAUTHORITY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS; do
+            val=$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$v=//p" | head -1)
+            [ -n "$val" ] && export "$v=$val"
+        done
+        began=$(date +%s)
+        $tools/libexec/kestrel-nested-recv &
+        recv=$!
+        # the receiver's end is the thing waited for; Plasma's end takes it along
+        while kill -0 "$recv" 2>/dev/null && kill -0 "$main" 2>/dev/null; do sleep 2; done
+        kill -TERM -- "-$recv" 2>/dev/null
+        kill "$recv" 2>/dev/null
+        sleep 1
+        kill -KILL -- "-$recv" 2>/dev/null
+        # the file goes only when it is this receiver's (another one may have written it since)
+        own=$(sed -n 's/^pid //p' "$XDG_RUNTIME_DIR/nested" 2>/dev/null | head -1)
+        [ "$own" = "$recv" ] && rm -f "$XDG_RUNTIME_DIR/nested"
+        rm -f "$XDG_RUNTIME_DIR/nested-cmd"
+        if [ $(( $(date +%s) - began )) -ge 60 ]; then delay=1; else delay=$((delay * 2)); [ "$delay" -gt 30 ] && delay=30; fi
+        echo "kestrel-plasma: touch helper receiver ended: again in ${delay}s" >&2
+        sleep "$delay"
+    done
+) &
+else
+    kwriteconfig6 --file kwinrc --group Plugins --key kestrel-helperEnabled false
+fi
+# Plasma keeps its application menu in the ksycoca6 cache and rebuilds it only when a menu folder looks newer than the
+# cache. The bundle's folders (handlers/applications) are read-only with a fixed 1969 mtime, so a system that ran Plasma
+# before a bundle update never sees the bundle's new launchers (Install apps). The cache is rebuilt once per bundle
+# change: the bundle's file list checksum is recorded after a good rebuild, and a start with the same bundle skips it.
+tid=$(cksum < /opt/kestrel/tools/MANIFEST 2>/dev/null | cut -d' ' -f1,2)
+tmark="$HOME/.config/kestrel/plasma-tools-menu"
+if [ -n "$tid" ] && [ "$(cat "$tmark" 2>/dev/null)" != "$tid" ] && command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 --noincremental >/dev/null 2>&1 &&
+        { mkdir -p "${tmark%/*}" && echo "$tid" > "$tmark"; } || echo "kestrel-plasma: kbuildsycoca6 failed" >&2
+fi
+exec startplasma-wayland

@@ -1,0 +1,4 @@
+# Gives the desktop account's home the shell start-up files it lacks (once per system, kestrel-account --skel).
+user=root
+restart=no
+exec=[ -x /opt/kestrel/tools/bin/kestrel-account ] || exit 0; exec /opt/kestrel/tools/bin/kestrel-account --skel

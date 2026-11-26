@@ -1,0 +1,2 @@
+# Starts Linux apps the Android side asks for (launcher window, shortcuts).
+exec=t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-launchd ] || t=/usr/libexec/kestrel; exec $t/kestrel-launchd

@@ -1,0 +1,24 @@
+# The catalog changes while a confirmation is open: it closes, the ticked app that is gone is dropped, the size is measured
+# again. The catalog line comes 5 s after the start.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+watch 5 !list list-debian-no-krita.txt
+watch 0 catalog\t2\tdef
+on size gimp krita
+  out 640000000 900000000 exact
+on size gimp
+  out 400000000 500000000 exact
+@wait-idle
+@click-select
+@tick gimp
+@tick krita
+@expect-bar Install 2 apps · 640 MB
+@click-bar
+@expect-dialog Install 2 apps?
+@expect-no-dialog
+@expect-selected gimp
+@expect-bar Install 1 app · 400 MB
+@expect-rows firefox,chromium,google-chrome,thunderbird,qbittorrent,libreoffice,gimp,inkscape,blender,vlc,kdenlive,obs-studio,audacity,vscode

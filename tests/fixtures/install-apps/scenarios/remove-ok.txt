@@ -1,0 +1,26 @@
+# Remove: "Checking" on the row, the confirmation, then the request.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on plan-remove firefox
+  delay 1
+  out ok 3
+on remove -y firefox
+  emit 0.2 running\tapp:firefox\tremove\tremove\t50\t0\t0\tRemoving (1 s)\t
+  emit 0.8 done\tapp:firefox
+  emit 0 !list list-debian-gi-installed.txt
+@wait-idle
+@click firefox Remove
+@expect-button firefox !Checking
+@expect-button gimp !Install
+@snapshot remove-checking
+@expect-dialog Remove Firefox?
+@expect-dialog The app and the packages only it needed are removed. Your files and its settings stay.
+@snapshot remove-confirm
+@click-dialog Remove Firefox
+@expect-top Firefox is being removed. Wait until it is done.
+@expect-extra firefox Removing (1 s) · 50%
+@expect-button firefox
+@expect-top

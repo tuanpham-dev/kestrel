@@ -1,0 +1,6 @@
+# /etc/kestrel/environment.root: root mode (Settings → Root mode), loaded after
+# /etc/kestrel/environment. What the trap runtime did for programs, a preloaded library does: the
+# KGSL render node answers DRM's version query; SysV shared memory (the kernel has none).
+LD_PRELOAD=/usr/lib/aarch64-linux-gnu/kestrel/libkestrel-root.so
+# root mode, for scripts that differ (Chromium's sandbox helper works only here)
+KESTREL_ROOT=1

@@ -1,0 +1,113 @@
+#!/bin/sh
+# Starts GNOME Shell inside Kestrel's desktop window (the 60-gnome service).
+# GNOME Shell 51 and newer (Fedora, Arch) dropped --nested: Mutter's development kit shows the
+# shell in a window instead (gnome-shell --devkit starts mutter-devkit, a Wayland client of
+# Kestrel's compositor). The window's size is the shell's screen size, also after a rotation or a
+# resized DeX window; its first size is the desktop window's, in Kestrel's units
+# (/run/kestrel/output, "WIDTH HEIGHT", written by the app).
+# Ubuntu 26.04's GNOME Shell 50 has --devkit without --devkit-args (the viewer, from the
+# mutter-dev-bin package, makes a 1280x720 monitor and follows its window's size).
+# Older GNOME Shell (Debian, Ubuntu) runs --nested: an X11 window on Kestrel's Xwayland of a
+# fixed size, the desktop window's; a new size applies when GNOME starts again.
+# GNOME's own Wayland socket and X display, once up, go to $XDG_RUNTIME_DIR/nested-env (for
+# kestrel-launchd) and to the session bus's activation environment (apps D-Bus starts).
+set -- $(head -c 32 /run/kestrel/output 2>/dev/null | tr -cd '0-9 ')
+w=${1:-1600}; h=${2:-1000}
+[ "$w" -ge 320 ] 2>/dev/null && [ "$h" -ge 320 ] 2>/dev/null || { w=1600; h=1000; }
+export MUTTER_DEBUG_DUMMY_MODE_SPECS="${w}x$h"
+# Android's keyboard for text fields: Kestrel's Shell extension tells the app when GNOME wants an
+# on-screen keyboard (its apps do not reach Kestrel's text-input); enabled once, kept if the
+# user turns it off later
+mark="$HOME/.config/kestrel/gnome-keyboard"
+if [ ! -e "$mark" ]; then
+    cur=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null)
+    case "$cur" in
+        *kestrel-keyboard@kestrel*) true ;;
+        ''|'@as []'|'[]') gsettings set org.gnome.shell enabled-extensions "['kestrel-keyboard@kestrel']" ;;
+        *) gsettings set org.gnome.shell enabled-extensions "${cur%]}, 'kestrel-keyboard@kestrel']" ;;
+    esac && mkdir -p "${mark%/*}" && : > "$mark" # (tried again next time if it failed)
+fi
+# No lock screen runs here (no display manager), and GNOME Shell tells the user so ("Screen Lock disabled") the
+# first time it starts without one, noting that it did in this file: written here, the notice is not shown
+warned="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/lock-warning-shown"
+[ -e "$warned" ] || { mkdir -p "${warned%/*}" && : > "$warned"; } 2>/dev/null
+# The bundle's copy of the extension wins over one the kestrel-session package left in
+# /usr/share (an older release, which XDG_DATA_DIRS' order would pick): GNOME Shell reads the
+# user's extension folder first. A link only replaces nothing or an earlier link of ours; a folder
+# the user put there themselves stays.
+ext=kestrel-keyboard@kestrel
+bundled=/opt/kestrel/tools/share/gnome-shell/extensions/$ext
+udir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions"
+if [ -d "$bundled" ]; then
+    if [ -L "$udir/$ext" ] || [ ! -e "$udir/$ext" ]; then
+        [ "$(readlink "$udir/$ext" 2>/dev/null)" = "$bundled" ] || { mkdir -p "$udir" && ln -sfn "$bundled" "$udir/$ext"; }
+    fi
+fi
+# Touch gestures inside GNOME: Kestrel's extension reports the windows, open menus and
+# the primary selection to $XDG_RUNTIME_DIR/nested when KESTREL_NESTED_HELPER=1. Switched on per
+# distribution and per kind (the measured ones; any other keeps the reduced
+# set, one touch choice for the whole desktop). Kinds: the viewer window (Shell 50 and newer) and
+# the shell run nested as an X11 window (Debian's 48).
+NESTED_HELPER_VIEWER="debian:off ubuntu:on fedora:on arch:on"
+NESTED_HELPER_NESTED="debian:on ubuntu:off fedora:off arch:off"
+distro=$(. /etc/os-release 2>/dev/null; printf %s "$ID")
+[ "$distro" = archarm ] && distro=arch   # Arch Linux ARM's os-release ID
+helper_for() { # TABLE
+    for e in $1; do
+        [ "${e%%:*}" = "$distro" ] && [ "${e#*:}" = on ] && { export KESTREL_NESTED_HELPER=1; return 0; }
+    done
+    unset KESTREL_NESTED_HELPER
+    rm -f "$XDG_RUNTIME_DIR/nested" "$XDG_RUNTIME_DIR/nested-cmd"
+}
+env_file="$XDG_RUNTIME_DIR/nested-env"
+rm -f "$env_file"
+# sockets and locks of a GNOME that was running before are stale: those whose lock names a process
+# that is gone go (an X server of the user's own, such as an Xvnc on :1, keeps its socket)
+for s in /tmp/.X11-unix/X[1-9]*; do
+    [ -S "$s" ] || continue
+    n=${s##*/X}
+    pid=$(head -c 16 "/tmp/.X$n-lock" 2>/dev/null | tr -cd '0-9')
+    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$s" "/tmp/.X$n-lock"; fi
+done
+before=$(ls /tmp/.X11-unix 2>/dev/null | tr '\n' ' ')
+(
+    # GNOME's display: the X socket that appears after it starts (Mutter's Xwayland)
+    for i in $(seq 1 60); do
+        sleep 1
+        [ -S "$XDG_RUNTIME_DIR/gnome-0" ] || continue
+        d=
+        # the lowest new number, compared as a number (X10 is after X2)
+        for s in $(ls /tmp/.X11-unix 2>/dev/null); do
+            case " $before " in *" $s "*) continue ;; esac
+            n=${s#X}
+            case "$n" in ''|*[!0-9]*) continue ;; esac
+            if [ -z "$d" ] || [ "$n" -lt "$d" ]; then d=$n; fi
+        done
+        case "$d" in ''|*[!0-9]*) [ "$i" -lt 20 ] && continue; d= ;; esac
+        printf 'WAYLAND_DISPLAY=gnome-0\nDISPLAY=%s\n' "${d:+:$d}" > "$env_file.tmp" && mv -f "$env_file.tmp" "$env_file"
+        dbus-update-activation-environment WAYLAND_DISPLAY=gnome-0 ${d:+DISPLAY=:$d} XDG_CURRENT_DESKTOP=GNOME
+        exit 0
+    done
+) &
+# GNOME Shell 51 and newer: --devkit, when the viewer (mutter-devkit) is installed or --nested
+# is gone. A Shell that knows both flags without the viewer installed runs nested.
+help=$(gnome-shell --help 2>&1)
+viewer=
+for f in /usr/libexec/mutter-devkit /usr/lib/mutter-devkit /usr/lib64/mutter-devkit /usr/lib/*-linux-gnu/mutter-devkit; do
+    [ -x "$f" ] && viewer=$f
+done
+case "$help" in *--devkit*) devkit=1 ;; *) devkit= ;; esac
+case "$help" in *--nested*) nested=1 ;; *) nested= ;; esac
+if [ -n "$devkit" ] && { [ -n "$viewer" ] || [ -z "$nested" ]; }; then
+    # the viewer asks for a 480x480 minimum window, so a smaller desktop window (a phone, a rotation)
+    # would leave the shell's screen too big: the preload drops it (and unloads itself elsewhere)
+    helper_for "$NESTED_HELPER_VIEWER"
+    min=/opt/kestrel/tools/lib/libkestrel-devkit-min.so
+    [ -r "$min" ] && export LD_PRELOAD="$min${LD_PRELOAD:+:$LD_PRELOAD}"
+    case "$help" in
+        *--devkit-args*) exec gnome-shell --wayland --devkit --devkit-args="--monitor-size=${w}x$h" --wayland-display gnome-0 ;;
+        *) exec gnome-shell --wayland --devkit --wayland-display gnome-0 ;;
+    esac
+fi
+helper_for "$NESTED_HELPER_NESTED"
+exec gnome-shell --wayland --nested --wayland-display gnome-0

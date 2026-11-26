@@ -1,0 +1,9 @@
+# A line from `watch` that is not UTF-8 does not end the stream.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 running\tapp:gimp\tinstall\tdownload\t43\t48000000\t112000000\tDownloading \0377\0376 (9 s)\tGet:7 gimp
+watch 1 done\tapp:gimp
+@wait-idle
+@expect-top GIMP is being installed. Wait until it is done.
+@expect-top

@@ -1,0 +1,15 @@
+# Arch Linux: the size cannot be worked out; the dialog says so and Install still works.
+list list-arch.txt
+watch 0 distro\tarch\tArch Linux
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp
+  rc 1
+  err The size could not be worked out.
+@wait-idle
+@click gimp Install
+@expect-dialog Arch Linux also updates the system with every install. The size could not be worked out.
+@expect-dialog-button Install
+@click-dialog Install
+@expect-no-dialog

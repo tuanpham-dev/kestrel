@@ -1,0 +1,6 @@
+# KDE Plasma (Settings → Desktop): KWin nested in Kestrel's desktop window, Plasma inside it.
+# KWin finds Kestrel's Wayland socket (WAYLAND_DISPLAY) and runs the Plasma session with its own
+# socket and Xwayland.
+desktop=plasma
+shell=off
+exec=t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-plasma ] || t=/usr/libexec/kestrel; exec $t/kestrel-plasma

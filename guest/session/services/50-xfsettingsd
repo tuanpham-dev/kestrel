@@ -1,0 +1,3 @@
+# XFCE settings daemon (themes, fonts, xsettings for GTK); the desktop user's.
+desktop=xfce
+exec=exec xfsettingsd --replace --no-daemon

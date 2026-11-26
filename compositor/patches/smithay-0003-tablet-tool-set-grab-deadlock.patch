@@ -1,0 +1,14 @@
+diff --git a/src/input/tablet/tool/mod.rs b/src/input/tablet/tool/mod.rs
+index 1ec69889..d9aa710c 100644
+--- a/src/input/tablet/tool/mod.rs
++++ b/src/input/tablet/tool/mod.rs
+@@ -573,6 +573,9 @@ impl<D: TabletSeatHandler + 'static> TabletToolInnerHandle<'_, D> {
+ 
+         self.grab_op = GrabOp::Set(serial, Box::new(grab));
+ 
++        // the guard above must go first: the mutex is not reentrant (this deadlocked every tip
++        // down of a tablet tool over a client)
++        drop(inner);
+         self.inner
+             .lock()
+             .unwrap()

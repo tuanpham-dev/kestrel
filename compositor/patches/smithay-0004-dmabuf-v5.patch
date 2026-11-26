@@ -1,0 +1,15 @@
+diff --git a/src/wayland/dmabuf/mod.rs b/src/wayland/dmabuf/mod.rs
+index edd3b83e..beec0bd9 100644
+--- a/src/wayland/dmabuf/mod.rs
++++ b/src/wayland/dmabuf/mod.rs
+@@ -713,7 +713,9 @@ impl DmabufState {
+             );
+ 
+         let formats = Arc::new(formats);
+-        let version = if default_feedback.is_some() { 6 } else { 3 };
++        // (Kestrel) version 5 at most: version 6 drops the feedback's main_device event, which
++        // GTK 4.18 (Debian 13) still dereferences when it binds 6 (every GTK 4 app crashed)
++        let version = if default_feedback.is_some() { 5 } else { 3 };
+ 
+         let known_default_feedbacks = Arc::new(Mutex::new(Vec::new()));
+         let default_feedback = default_feedback.map(|f| Arc::new(Mutex::new(f.clone())));

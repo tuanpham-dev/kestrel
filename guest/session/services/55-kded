@@ -1,0 +1,4 @@
+# KDE apps without the Plasma shell (Settings → Desktop → KDE apps): KDE's daemon (themes, fonts,
+# global settings, the file dialogs' services).
+desktop=plasma+shell
+exec=exec kded6

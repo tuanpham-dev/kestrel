@@ -1,0 +1,20 @@
+# An install cancelled during its download: the row goes back to Install, no message, no dialog.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on install gimp
+  emit 0.2 running\tapp:gimp\tinstall\tdownload\t10\t11000000\t112000000\tDownloading 11 of 112 MB (2 s)\tGet:7 gimp
+on cancel
+  emit 0.2 failed\tapp:gimp\tCancelled
+@wait-idle
+@click gimp Install
+@expect-button gimp Cancel
+@click gimp Cancel
+@expect-row gimp install
+@expect-button gimp Install
+@expect-top
+@sleep 1800
+@expect-no-dialog
+@expect-row gimp install

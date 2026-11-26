@@ -1,0 +1,34 @@
+# Screen 3: the selection running, one app failed on its own.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size google-chrome libreoffice gimp
+  out 640000000 900000000 exact
+on install google-chrome libreoffice gimp
+  emit 0.2 running\tmulti:google-chrome,libreoffice,gimp\tinstall\tdownload\t42\t212000000\t498000000\tDownloading 212 of 498 MB (20 s)\tGet:41 http://deb.debian.org/debian trixie/main arm64 libreoffice-core [31.4 MB]
+  emit 0 multi\trunning\tcombined
+  emit 0 app\tgoogle-chrome\tfailed\tThe source's signature could not be checked.
+  emit 0 app\tlibreoffice\tdownloading\t
+  emit 0 app\tgimp\tdownloading\t
+@wait-idle
+@click-select
+@tick google-chrome
+@tick libreoffice
+@tick gimp
+@expect-bar Install 3 apps · 640 MB
+@click-bar
+@click-dialog Install
+@expect-bar Downloading 212 of 498 MB · 42%
+@expect-extra google-chrome The source's signature could not be checked.
+@snapshot s3-running-720
+@resize 360 640
+@wait-idle 200
+@snapshot s3-running-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s3-running-1600
+@resize 720 640
+@wait-idle 200

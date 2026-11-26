@@ -1,0 +1,4 @@
+# The X input method of Kestrel's X display: X11 apps' text focus opens Android's keyboard.
+# (KDE Plasma and GNOME run their apps on their own X display.)
+desktop=xfce,plasma+shell,gnome+shell
+exec=t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-xim ] || t=/usr/libexec/kestrel; exec $t/kestrel-xim

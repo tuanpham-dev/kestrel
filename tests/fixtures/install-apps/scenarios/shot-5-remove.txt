@@ -1,0 +1,30 @@
+# Screen 5: Remove: Checking on the row, then the confirmation.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-fedora.txt
+watch 0 distro\tfedora\tFedora
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on plan-remove firefox
+  delay 2
+  out ok 3
+@wait-idle
+@click firefox Remove
+@expect-button firefox !Checking
+@snapshot s5-checking-720
+@resize 360 640
+@wait-idle 200
+@snapshot s5-checking-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s5-checking-1600
+@resize 720 640
+@wait-idle 200
+@expect-dialog Remove Firefox?
+@snapshot s5-confirm-720
+@resize 360 640
+@wait-idle 200
+@snapshot s5-confirm-360
+@resize 720 640
+@wait-idle 200
+@click-dialog Cancel

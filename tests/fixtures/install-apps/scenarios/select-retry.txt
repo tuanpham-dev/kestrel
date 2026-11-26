@@ -1,0 +1,12 @@
+# Try again after a whole-selection failure starts the same apps again.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+watch 0 failed\tmulti:gimp,inkscape\tNo internet connection: the download stopped at 212 MB.
+watch 0 all\tNo internet connection: the download stopped at 212 MB.
+@wait-idle
+@expect-message No internet connection: the download stopped at 212 MB.
+@click-message Try again
+@expect-no-dialog

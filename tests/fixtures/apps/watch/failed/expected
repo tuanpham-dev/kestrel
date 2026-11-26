@@ -1,0 +1,4 @@
+distro	debian	Debian
+caps	multi
+catalog	@CATALOG@
+failed	app:krita	The download did not finish. Details: /var/log/kestrel/desktop-install.log

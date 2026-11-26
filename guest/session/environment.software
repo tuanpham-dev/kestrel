@@ -1,0 +1,12 @@
+# /etc/kestrel/environment.software: applied on top of /etc/kestrel/environment when the session
+# runs without the GPU (KESTREL_GPU=off: no usable GPU, or the user turned it off). Debian's Mesa
+# (llvmpipe) instead of Kestrel's Turnip/Zink. "-NAME" removes a variable.
+-LD_LIBRARY_PATH
+-VK_DRIVER_FILES
+-DRIRC_CONFIGDIR
+-MESA_LOADER_DRIVER_OVERRIDE
+-__GLX_VENDOR_LIBRARY_NAME
+-__EGL_VENDOR_LIBRARY_FILENAMES
+-KESTREL_ALLOC_SOCKET
+GALLIUM_DRIVER=llvmpipe
+LIBGL_ALWAYS_SOFTWARE=1

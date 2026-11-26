@@ -1,0 +1,4 @@
+# kestrel-session: the desktop user (who has no password) may use sudo, as in Kestrel's Arch and
+# Fedora images. In normal mode the root it gets is the runtime's (inside Linux only); in root mode
+# it is real root.
+kestrel ALL=(ALL) NOPASSWD: ALL

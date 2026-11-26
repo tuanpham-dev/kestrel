@@ -1,0 +1,38 @@
+#!/bin/bash
+# /usr/bin/journalctl (Kestrel). In root mode each unit's output is in
+# /var/log/journal/<unit file>.log (docker-systemctl-replacement); this shows it:
+#   journalctl -u UNIT [-f] [-n N]      (several -u: each in turn)
+# Without -u, or outside root mode, systemd's own journalctl.
+if [ "$(head -c 8 /.kestrel-backend 2>/dev/null)" = root ] && [ -d /run/systemd/system ]; then
+    units= follow= lines=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -u|--unit) units="$units $2"; shift ;;
+            -u*) units="$units ${1#-u}" ;;
+            --unit=*) units="$units ${1#--unit=}" ;;
+            -f|--follow) follow=1 ;;
+            -n|--lines) lines=$2; shift ;;
+            -n*) lines=${1#-n} ;;
+            --lines=*) lines=${1#--lines=} ;;
+            -e|--pager-end|--no-pager|-x|--catalog|-b|--boot) ;;
+        esac
+        shift
+    done
+    if [ -n "$units" ]; then
+        files=
+        for u in $units; do
+            case "$u" in *.*) ;; *) u=$u.service ;; esac
+            case "$u" in */*|..*) continue ;; esac
+            # named after the unit file (an instance logs with its template)
+            f=/var/log/journal/$u.log
+            case "$u" in *@?*.*) [ -f "$f" ] || f=/var/log/journal/${u%%@*}@.${u##*.}.log ;; esac
+            [ -f "$f" ] || f=/var/log/journal/$u.unit.log
+            [ -f "$f" ] && files="$files $f" || echo "-- No entries for $u --" >&2
+        done
+        [ -n "$files" ] || exit 0
+        if [ -n "$follow" ]; then exec tail -n "${lines:-10}" -F $files; fi
+        if [ -n "$lines" ]; then exec tail -n "$lines" $files; fi
+        exec cat $files
+    fi
+fi
+exec -a "${0##*/}" /usr/bin/journalctl.real "$@"

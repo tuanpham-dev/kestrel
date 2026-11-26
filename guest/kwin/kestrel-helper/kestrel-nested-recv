@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+# Receiver for the KWin script: owns nothing on D-Bus; it watches calls to
+# app.kestrel.Nested with dbus-monitor, and writes $XDG_RUNTIME_DIR/nested (atomically):
+#   v1 <CLOCK_MONOTONIC ms> <desktop logical width> <height>
+#   spot <x> <y>      the focused text field's caret (left, bottom) in desktop logical pixels, when known
+#   pid <pid of this receiver; the file is stale when it is gone>
+#   w <x> <y> <width> <height> <x11|wayland> <app id>      one per window, top first
+#   popup 0|1
+#   sel <stamp ms> <base64 of the primary selection, at most 64 KiB>   when there was one
+#   ack <seq>      the last command of $XDG_RUNTIME_DIR/nested-cmd that was applied
+# Commands (Kestrel's Copy and Paste into the desktop): nested-cmd holds one line
+# "v1 <seq> <c|cp> <base64 text>"; the text goes to the clipboard (wl-copy) and, for cp, the primary
+# selection (wl-copy --primary).
+# The receiver runs in its own process group (the session script ends the group). The file is
+# deleted at start and when the receiver exits (only when it is this receiver's own), and is only rewritten when its
+# content (apart from the v1 stamp) changes, at most every 30 ms.
+# The primary selection comes from "wl-paste --primary --watch" on the nested Wayland socket.
+import base64, os, selectors, signal, stat, subprocess, sys, time
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel")
+OUT = os.path.join(RUN, "nested")
+DEBUG = bool(os.environ.get("KESTREL_NESTED_DEBUG"))
+SEL_MAX = 65536
+THROTTLE = 0.03     # s between writes
+SETTLE = 3.0        # s a new process may still turn out to be X11 (KWin's client list lags)
+RECHECK = 0.3       # s between scans while a window is unsettled
+RELOAD = 1.0        # s between script reloads until the first Update arrives
+RELOADS = 15
+
+CMD = os.path.join(RUN, "nested-cmd")
+CMD_MAX = 400000
+PROBE = 5.0         # s between checks that the KWin script is still loaded
+
+state = {"popup": "0", "size": None, "spot": None, "recs": [], "sel": None, "stamp": 0, "ack": None}
+last_text = None
+last_write = 0.0
+
+
+def ms():
+    return time.monotonic_ns() // 1000000
+
+
+def remove(own=False):
+    """Deletes the file; with own, only when its pid line is this process's (another receiver's stays)."""
+    if own:
+        try:
+            with open(OUT) as f:
+                pid = next((l.split()[1] for l in f if l.startswith("pid ")), None)
+            if pid != str(os.getpid()):
+                return
+        except (OSError, IndexError):
+            return
+    try:
+        os.unlink(OUT)
+    except OSError:
+        pass
+
+
+def write(force=False):
+    """Writes the file if the body changed; a failed write is logged and tried again next time."""
+    global last_text, last_write
+    resolve()
+    lines = ["pid %d" % os.getpid()]
+    if state["spot"]:
+        lines.append("spot %d %d" % state["spot"])
+    lines += ["w " + line for line in window_lines()]
+    lines.append("popup " + state["popup"])
+    if state["sel"] is not None:
+        lines.append("sel %d %s" % (state["stamp"], state["sel"]))
+    if state["ack"] is not None:
+        lines.append("ack %s" % state["ack"])
+    text = "\n".join(lines) + "\n"
+    last_write = time.monotonic()
+    if text == last_text and not force:
+        return
+    tmp = OUT + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            size = " %d %d" % state["size"] if state["size"] else ""
+            f.write("v1 %d%s\n" % (ms(), size) + text)
+        os.replace(tmp, OUT)
+        last_text = text
+    except OSError as e:
+        last_text = None
+        print("write failed:", e, file=sys.stderr, flush=True)
+
+
+# Kind of each process: X11 clients are found through Xwayland's window manager client list.
+_wins = {}   # X11 window id -> pid, asked once per window
+_scan = [0.0]  # when the last scan ran
+_seen = {}   # pid of a current window -> (is x11, first seen)
+
+
+def x11_pids():
+    """Process ids of the clients of KWin's Xwayland, with one scan (a pid per new window only)."""
+    ids = []
+    try:
+        r = subprocess.run(["xprop", "-root", "_NET_CLIENT_LIST"], capture_output=True, text=True, timeout=3)
+        ids = [i.strip() for i in r.stdout.partition("#")[2].split(",") if i.strip()]
+        for i in ids:
+            if i in _wins:
+                continue
+            r = subprocess.run(["xprop", "-id", i, "_NET_WM_PID"], capture_output=True, text=True, timeout=3)
+            tail = r.stdout.partition("=")[2].strip()
+            if tail.isdigit():
+                _wins[i] = int(tail)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for gone in [i for i in _wins if i not in ids]:
+        del _wins[gone]
+    return set(_wins.values())
+
+
+def unsettled(now):
+    return [p for p, (x11, t) in _seen.items() if not x11 and now - t < SETTLE]
+
+
+def resolve():
+    """One scan for all windows when any process is still undecided; drops processes that are gone."""
+    now = time.monotonic()
+    pids = {int(r[4]) for r in state["recs"] if r[4].isdigit() and int(r[4]) > 0}
+    for p in [p for p in _seen if p not in pids]:
+        del _seen[p]
+    new = [p for p in pids if p not in _seen]
+    for p in new:
+        _seen[p] = (False, now)
+    # a new process is scanned at once, the undecided ones at most every RECHECK
+    if unsettled(now) and (new or now - _scan[0] >= RECHECK):
+        _scan[0] = now
+        found = x11_pids()
+        for p in pids:
+            if p in found:
+                _seen[p] = (True, _seen[p][1])
+
+
+def window_lines():
+    out = []
+    for x, y, w, h, pid, app in state["recs"]:
+        x11 = pid.isdigit() and _seen.get(int(pid), (False, 0))[0]
+        out.append("%s %s %s %s %s %s" % (x, y, w, h, "x11" if x11 else "wayland", app))
+    return out
+
+
+def update(payload):
+    parts = payload.split("|")
+    head = parts[0].split()
+    state["popup"] = head[0] if head and head[0] in ("0", "1") else "0"
+    state["size"] = None
+    state["spot"] = None
+    if len(head) >= 3 and head[1].isdigit() and head[2].isdigit() and int(head[1]) > 0 and int(head[2]) > 0:
+        state["size"] = (int(head[1]), int(head[2]))
+        try:
+            if len(head) == 5:
+                state["spot"] = (int(head[3]), int(head[4]))
+        except ValueError:
+            pass
+    recs = []
+    for p in parts[1:]:
+        f = p.split(" ", 5)
+        if len(f) == 6:
+            recs.append(f)
+    state["recs"] = recs
+
+
+def clip_sel(b64):
+    """The selection as base64, cut at a character boundary when it hit the 64 KiB limit."""
+    try:
+        raw = base64.b64decode(b64)
+    except ValueError:
+        return ""
+    if len(raw) >= SEL_MAX:
+        raw = raw[:SEL_MAX].decode("utf-8", "ignore").encode()
+    return base64.b64encode(raw).decode()
+
+
+def run(cmd):
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def reload_script():
+    # (Re)load the KWin script: its first report would otherwise go nowhere, and a receiver that
+    # was restarted has to hear the window list again. Called again until the first Update arrives
+    # (the monitor may not have been listening yet), so there is no fixed sleep.
+    path = os.environ.get("KESTREL_KWIN_SCRIPT") or os.path.expanduser(
+        "~/.local/share/kwin/scripts/kestrel-helper/contents/code/main.js")
+    base = ["gdbus", "call", "--session", "-d", "org.kde.KWin", "-o", "/Scripting", "-m", "org.kde.kwin.Scripting."]
+    for m, extra in (("unloadScript", ["kestrel-helper"]), ("loadScript", [path, "kestrel-helper"]), ("start", [])):
+        run(base[:-1] + [base[-1] + m] + extra)
+
+
+_cmd_seen = [None]
+
+
+def apply_command():
+    """Applies a new command file: the text to the clipboard (and the primary selection)."""
+    try:
+        st = os.lstat(CMD)
+        key = (st.st_mtime_ns, st.st_ino, st.st_size)
+        if key == _cmd_seen[0] or not stat.S_ISREG(st.st_mode) or st.st_size > CMD_MAX:
+            _cmd_seen[0] = key
+            return False
+        _cmd_seen[0] = key
+        with open(CMD, "rb") as f:
+            line = f.read(CMD_MAX + 1).decode("ascii", "ignore").split()
+        if len(line) != 4 or line[0] != "v1" or line[2] not in ("c", "cp") or not line[1].isdigit():
+            return False
+        text = base64.b64decode(line[3], validate=True)
+    except (OSError, ValueError):
+        return False
+    base = ["wl-copy", "--type", "text/plain;charset=utf-8"]
+    for extra in ([], ["--primary"]) if line[2] == "cp" else ([],):
+        try:
+            subprocess.run(base[:1] + extra + base[1:], input=text, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    state["ack"] = line[1]
+    return True
+
+
+def script_loaded():
+    """Whether KWin still has the helper script loaded (False also when KWin does not answer)."""
+    try:
+        r = subprocess.run(["gdbus", "call", "--session", "-d", "org.kde.KWin", "-o", "/Scripting", "-m",
+                            "org.kde.kwin.Scripting.isScriptLoaded", "kestrel-helper"],
+                           capture_output=True, text=True, timeout=4)
+        return "true" in r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def stop(*_):
+    sys.exit(0)
+
+
+def main():
+    global last_write, last_text
+    try:
+        os.setpgrp()   # own process group: the session script ends the receiver with everything it started
+    except OSError:
+        pass
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    signal.signal(signal.SIGINT, stop)
+    remove()
+    try:
+        os.unlink(CMD)
+    except OSError:
+        pass
+    sel = selectors.DefaultSelector()
+    mon = subprocess.Popen(
+        ["dbus-monitor", "--session", "type='method_call',interface='app.kestrel.Nested'"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    sel.register(mon.stdout, selectors.EVENT_READ, "dbus")
+    wl = None
+    try:
+        wl = subprocess.Popen(
+            ["wl-paste", "--primary", "--watch", "sh", "-c", "head -c 65536 | base64 -w0; echo"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        sel.register(wl.stdout, selectors.EVENT_READ, "sel")
+    except OSError:
+        wl = None
+    want, args = None, []
+    bufs = {}
+    seen_update = False
+    reloads = 0
+    next_reload = 0.0
+    next_probe = time.monotonic() + PROBE
+    gone = False           # the script is not loaded: the file is not there until it reports again
+    dirty = False          # a change waits for its write
+    try:
+        while True:
+            now = time.monotonic()
+            # the next thing to do without input: the reload retry, a coalesced write, a recheck
+            due = []
+            if not seen_update and reloads < RELOADS:
+                due.append(next_reload)
+            if dirty:
+                due.append(last_write + THROTTLE)
+            elif unsettled(now) and state["recs"]:
+                due.append(last_write + RECHECK)
+            due.append(next_probe)
+            # the command file is looked at every 100 ms (no inotify in Python's library)
+            timeout = max(0.0, min(min(due) - now, 0.1))
+            lines = []
+            for key, _ in sel.select(timeout):
+                # raw reads: a buffered readline() would keep lines the selector cannot see
+                chunk = os.read(key.fileobj.fileno(), 65536)
+                if not chunk:
+                    if key.data == "dbus":
+                        return          # the monitor died: the finally removes the file
+                    sel.unregister(key.fileobj)   # wl-paste died: windows go on
+                    continue
+                data = bufs.get(key.data, b"") + chunk
+                *done, bufs[key.data] = data.split(b"\n")
+                lines += [(key, d.decode("utf-8", "replace")) for d in done]
+            for key, line in lines:
+                if key.data == "sel":
+                    state["sel"] = clip_sel(line.strip())
+                    state["stamp"] = ms()
+                    dirty = True
+                elif "member=Update" in line:
+                    want, args = "upd", []
+                elif "member=Log" in line:
+                    want, args = "log", []
+                elif want and line.lstrip().startswith('string "'):
+                    s = line.strip()[len('string "'):]
+                    args.append(s[:s.rindex('"')])
+                    if want == "log":
+                        print("script:", args[0], file=sys.stderr, flush=True)
+                        want = None
+                    elif len(args) == 2:
+                        seen_update = True
+                        update(args[0])
+                        dirty = True
+                        if DEBUG:
+                            print("delay_ms", int(time.time() * 1000) - int(args[1]), file=sys.stderr, flush=True)
+                        want = None
+            if apply_command():
+                dirty = True
+            now = time.monotonic()
+            if now >= next_probe:
+                next_probe = now + PROBE
+                loaded = script_loaded()
+                if not loaded and not gone:
+                    # a script that is not running no longer reports: its last list is not the desktop's
+                    gone = True
+                    remove(own=True)
+                    last_text = None
+                    seen_update = False
+                    reloads = 0
+                    next_reload = 0.0
+                elif loaded and gone:
+                    gone = False
+                    reload_script()   # it came back without us: ask for a fresh report
+                elif gone:
+                    reload_script()   # still not running: try again every probe
+            if not seen_update and reloads < RELOADS and now >= next_reload:
+                reloads += 1
+                next_reload = now + RELOAD
+                reload_script()
+                continue
+            if dirty and now - last_write >= THROTTLE:
+                dirty = False
+                write()
+            elif not dirty and unsettled(now) and state["recs"] and now - last_write >= RECHECK:
+                write()
+    finally:
+        remove(own=True)
+        for p in (mon, wl):
+            if p and p.poll() is None:
+                p.terminate()
+
+
+if __name__ == "__main__":
+    main()

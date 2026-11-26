@@ -1,0 +1,2 @@
+# normal state, tap to click OFF: two-finger tap
+# no events were delivered to the app for this gesture

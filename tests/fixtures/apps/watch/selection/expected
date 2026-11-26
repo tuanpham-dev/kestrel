@@ -1,0 +1,8 @@
+distro	debian	Debian
+caps	multi
+catalog	@CATALOG@
+running	multi:gimp,vlc,krita	install	download	20	5	25	Downloading 5 of 25 MB (4 s)	
+multi	running	combined
+app	gimp	downloading	
+app	vlc	waiting	
+app	krita	waiting	

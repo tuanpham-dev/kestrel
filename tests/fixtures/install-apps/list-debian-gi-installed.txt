@@ -1,0 +1,15 @@
+firefox	installed	Firefox	internet	@CATALOG@/icons/firefox.png	Web browser
+chromium	unpatched	Chromium	internet	@CATALOG@/icons/chromium.png	Web browser
+google-chrome	missing	Google Chrome	internet	@CATALOG@/icons/google-chrome.png	Web browser · from Google's repository
+thunderbird	missing	Thunderbird	internet	@CATALOG@/icons/thunderbird.png	Email
+qbittorrent	missing	qBittorrent	internet	@CATALOG@/icons/qbittorrent.png	Torrent client
+libreoffice	missing	LibreOffice	office	@CATALOG@/icons/libreoffice.png	Documents, spreadsheets and slides
+gimp	installed	GIMP	graphics	@CATALOG@/icons/gimp.png	Photo editor
+inkscape	installed	Inkscape	graphics	@CATALOG@/icons/inkscape.png	Vector drawing
+krita	missing	Krita	graphics	@CATALOG@/icons/krita.png	Painting
+blender	missing	Blender	graphics	@CATALOG@/icons/blender.png	3D modelling
+vlc	missing	VLC	media	@CATALOG@/icons/vlc.png	Video and music player
+kdenlive	missing	Kdenlive	media	@CATALOG@/icons/kdenlive.png	Video editor
+obs-studio	missing	OBS Studio	media	@CATALOG@/icons/obs-studio.png	Recording and streaming
+audacity	missing	Audacity	media	@CATALOG@/icons/audacity.png	Audio editor
+vscode	missing	VS Code	development	@CATALOG@/icons/vscode.png	Code editor · from Microsoft's repository

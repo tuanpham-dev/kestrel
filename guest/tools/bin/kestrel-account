@@ -1,0 +1,170 @@
+#!/bin/sh
+# kestrel-account: the only writer of the desktop account's name, password and sudo state.
+#   kestrel-account NAME     reads the password (first line of stdin, may be empty), then:
+#                              1. renames the uid 70000 user and group to NAME, moves its home to /home/NAME
+#                              2. sets the password (empty: passwd -d)
+#                              3. writes /etc/sudoers.d/zz-kestrel-account, neutralises the image's by-name rule
+#                              4. writes /etc/kestrel/desktop-user and /etc/kestrel/sudo-mode
+#                              5. writes /etc/kestrel/account-done (last)
+#                           and gives the home the shell's start-up files it lacks (see --skel)
+#   kestrel-account --adopt  keeps the name, writes steps 3-5 with password-less sudo (once per existing system;
+#                            a password is only ever set by `kestrel-account NAME`)
+#   kestrel-account --skel   copies the /etc/skel start-up files (.bashrc, .bash_profile, .profile, .bash_logout)
+#                            the account's home lacks (a zero-length .profile or .bash_profile counts as
+#                            lacking), once per system (/etc/kestrel/skel-done). The images' homes came
+#                            without them: Fedora's /etc/bashrc, which sets its prompt, is reached only from ~/.bashrc.
+# The account is the user with uid 70000; else (root mode renumbers it to the app's uid) the user that
+# /etc/kestrel/desktop-user names; else `kestrel` (as Paths.account does in the app).
+# Every step looks at its own state, so a re-run after a kill completes what is left.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+export PATH
+K=/etc/kestrel
+SD=/etc/sudoers.d
+
+die() { echo "kestrel-account: $*" >&2; exit 1; }
+# NAME belongs to another user or group: exit 3, with nothing changed (the app offers another name)
+taken() { echo "kestrel-account: $*" >&2; exit 3; }
+
+# atomic small-file write: write_file MODE PATH CONTENT
+write_file() {
+    _t="$2.new.$$"
+    printf '%s\n' "$3" > "$_t"
+    chmod "$1" "$_t"
+    mv -f "$_t" "$2"
+}
+
+uid_user() {
+    _n=$(getent passwd 70000 | cut -d: -f1 || true)
+    if [ -z "$_n" ]; then
+        _n=$(head -n 1 "$K/desktop-user" 2>/dev/null || true)
+        [ -n "$_n" ] && getent passwd "$_n" >/dev/null || _n=
+    fi
+    if [ -z "$_n" ] && getent passwd kestrel >/dev/null; then _n=kestrel; fi
+    printf '%s' "$_n"
+}
+
+sudo_rule() {  # sudo_rule NAME MODE
+    mkdir -p "$SD"
+    _t="$SD/.zz-kestrel-account.new"   # sudo skips names with a dot
+    if [ "$2" = nopasswd ]; then printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$1" > "$_t"
+    else printf '%s ALL=(ALL) ALL\n' "$1" > "$_t"; fi
+    chmod 440 "$_t"
+    if command -v visudo >/dev/null 2>&1; then
+        visudo -cf "$_t" >/dev/null || { rm -f "$_t"; die "sudoers rule failed visudo"; }
+    fi
+    mv -f "$_t" "$SD/zz-kestrel-account"
+    # the image's by-name rule goes quiet when it is Kestrel's own line (anything else is the user's)
+    if [ -f "$SD/kestrel" ]; then
+        _other=$(grep -v '^[[:space:]]*\(#\|$\)' "$SD/kestrel" \
+            | grep -v -x -e 'kestrel ALL=(ALL) NOPASSWD: ALL' -e 'kestrel ALL=(ALL:ALL) NOPASSWD: ALL' || true)
+        if [ -z "$_other" ] && grep -q 'NOPASSWD' "$SD/kestrel"; then
+            _t="$SD/.kestrel.new"
+            printf '%s\n' "# Kestrel: this system's sudo rule is /etc/sudoers.d/zz-kestrel-account (kestrel-account)." > "$_t"
+            chmod 440 "$_t"
+            mv -f "$_t" "$SD/kestrel"
+        fi
+    fi
+}
+
+finish() {  # finish NAME MODE
+    sudo_rule "$1" "$2"
+    mkdir -p "$K"
+    write_file 644 "$K/desktop-user" "$1"
+    write_file 644 "$K/sudo-mode" "$2"
+    write_file 644 "$K/account-done" "$1"
+}
+
+# skel_files NAME: the start-up files of /etc/skel the home of NAME lacks
+skel_files() {
+    _pw=$(getent passwd "$1") || return 0
+    _h=$(printf '%s' "$_pw" | cut -d: -f6); _u=$(printf '%s' "$_pw" | cut -d: -f3); _g=$(printf '%s' "$_pw" | cut -d: -f4)
+    [ -d "$_h" ] || return 0
+    for _f in .bashrc .bash_profile .profile .bash_logout; do
+        [ -f "/etc/skel/$_f" ] || continue
+        if [ -e "$_h/$_f" ] || [ -L "$_h/$_f" ]; then
+            # an empty .profile or .bash_profile is what the images' builds left; anything else is the user's
+            { [ -s "$_h/$_f" ] || [ -L "$_h/$_f" ]; } && continue
+            case $_f in .profile|.bash_profile) ;; *) continue ;; esac
+        fi
+        install -m 644 -o "$_u" -g "$_g" "/etc/skel/$_f" "$_h/$_f" 2>/dev/null || true
+    done
+}
+
+if [ "${1:-}" = --skel ]; then
+    [ -e "$K/skel-done" ] && exit 0
+    name=$(uid_user)
+    [ -n "$name" ] || exit 0
+    skel_files "$name"
+    mkdir -p "$K"
+    : > "$K/skel-done"
+    exit 0
+fi
+
+if [ "${1:-}" = --adopt ]; then
+    [ -e "$K/account-done" ] && exit 0
+    name=$(uid_user)
+    [ -n "$name" ] || die "no user with uid 70000"
+    # an existing system keeps the password-less sudo it has had
+    finish "$name" nopasswd
+    exit 0
+fi
+
+name=${1:-}
+case $name in
+    ''|-*|[0-9]*|*[!a-z0-9_-]*) die "usage: kestrel-account NAME (reads the password from stdin) | --adopt | --skel" ;;
+esac
+pw=
+IFS= read -r pw || true
+
+cur=$(uid_user)
+if [ -n "$cur" ]; then
+    uid=$(getent passwd "$cur" | cut -d: -f3); gid=$(getent passwd "$cur" | cut -d: -f4)
+else
+    uid=70000; gid=70000
+fi
+# NAME must not belong to another user or group: checked before anything changes
+if [ "$cur" != "$name" ] && getent passwd "$name" >/dev/null; then taken "$name is already another user"; fi
+_g=$(getent group "$name" | cut -d: -f3 || true)
+if [ -n "$_g" ] && [ "$_g" != "$gid" ]; then taken "group $name already exists"; fi
+
+# a re-run is not done until it reaches the end
+rm -f "$K/account-done"
+
+# 1. the account: user, group, home
+if [ -z "$cur" ]; then
+    getent group "$gid" >/dev/null || groupadd -g "$gid" "$name"
+    useradd -m -u "$uid" -g "$gid" -s /bin/bash "$name"
+    cur=$name
+fi
+if [ "$cur" != "$name" ]; then
+    usermod -l "$name" "$cur"
+fi
+grp=$(getent group "$gid" | cut -d: -f1 || true)
+if [ -z "$grp" ]; then
+    groupadd -g "$gid" "$name"
+elif [ "$grp" != "$name" ]; then
+    groupmod -n "$name" "$grp"
+fi
+home=$(getent passwd "$name" | cut -d: -f6)
+if [ "$home" != "/home/$name" ]; then
+    if [ -d "$home" ] && [ ! -e "/home/$name" ]; then usermod -d "/home/$name" -m "$name"
+    else usermod -d "/home/$name" "$name"; fi
+fi
+[ -d "/home/$name" ] || { mkdir -p "/home/$name"; chown "$uid:$gid" "/home/$name"; chmod 750 "/home/$name"; }
+
+# 2. the password, always (chpasswd may warn about weak ones on Fedora: it still returns 0)
+if [ -n "$pw" ]; then
+    printf '%s:%s\n' "$name" "$pw" | chpasswd
+    mode=password
+else
+    passwd -d "$name" >/dev/null
+    mode=nopasswd
+fi
+
+# the shell's start-up files, if the home lacks them
+skel_files "$name"
+: > "$K/skel-done"
+
+# 3-5. sudo rule, the name for kestrel-init, the marker
+finish "$name" "$mode"

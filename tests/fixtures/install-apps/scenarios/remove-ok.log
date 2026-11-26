@@ -1,0 +1,2 @@
+plan-remove firefox
+remove -y firefox

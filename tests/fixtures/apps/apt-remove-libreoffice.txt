@@ -1,0 +1,100 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following packages will be REMOVED:
+  coinor-libcbc3.1 coinor-libcgl1 coinor-libclp1 coinor-libcoinmp0
+  coinor-libcoinutils3v5 coinor-libosi1v5 figlet fonts-opensymbol libabw-0.1-1
+  libargon2-1 libboost-iostreams1.83.0 libboost-locale1.83.0
+  libboost-thread1.83.0 libbox2d2 libcdr-0.1-1 libclucene-contribs1t64
+  libclucene-core1t64 libcmis-0.6-6t64 libcolamd3 libe-book-0.1-1 libeot0
+  libepubgen-0.1-1 libetonyek-0.1-1 libexttextcat-2.0-0 libexttextcat-data
+  libfreehand-0.1-1 liblangtag-common liblangtag1 libmhash2 libmspub-0.1-1
+  libmwaw-0.3-3 libmythes-1.2-0 libnumbertext-1.0-0 libnumbertext-data
+  libodfgen-0.1-1 liborcus-0.18-0 liborcus-parser-0.18-0 libpagemaker-0.0-0
+  libqxp-0.0-0 librasqal3t64 librdf0t64 libreoffice-base-core libreoffice-calc
+  libreoffice-common libreoffice-core libreoffice-draw libreoffice-impress
+  libreoffice-math libreoffice-style-colibre libreoffice-uiconfig-calc
+  libreoffice-uiconfig-common libreoffice-uiconfig-draw
+  libreoffice-uiconfig-impress libreoffice-uiconfig-math
+  libreoffice-uiconfig-writer libreoffice-writer librevenge-0.0-0
+  libstaroffice-0.0-0 libsuitesparseconfig7 libuno-cppu3t64
+  libuno-cppuhelpergcc3-3t64 libuno-purpenvhelpergcc3-3t64 libuno-sal3t64
+  libuno-salhelpergcc3-3t64 libvisio-0.1-1 libwpd-0.10-10 libwpg-0.3-3
+  libwps-0.4-4 libxmlsec1t64 libxmlsec1t64-nss libzmf-0.0-0 libzxcvbn0
+  python3-uno uno-libs-private ure
+0 upgraded, 0 newly installed, 75 to remove and 1 not upgraded.
+Remv libreoffice-calc [4:25.2.3-2+deb13u9]
+Remv coinor-libcoinmp0 [1.8.4+dfsg-2]
+Remv coinor-libcbc3.1 [2.10.12+ds-1]
+Remv coinor-libcgl1 [0.60.9+ds-1]
+Remv coinor-libclp1 [1.17.10+ds-1]
+Remv coinor-libosi1v5 [0.108.10+ds-2]
+Remv coinor-libcoinutils3v5 [2.11.11+ds-5]
+Remv figlet [2.2.5-3+b2]
+Remv libreoffice-math [4:25.2.3-2+deb13u9]
+Remv python3-uno [4:25.2.3-2+deb13u9]
+Remv libreoffice-core [4:25.2.3-2+deb13u9] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 libreoffice-writer:arm64 ]
+Remv fonts-opensymbol [4:102.12+LibO25.2.3-2+deb13u9] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 libreoffice-writer:arm64 ]
+Remv libreoffice-writer [4:25.2.3-2+deb13u9] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 ]
+Remv libabw-0.1-1 [0.1.3-1+b2] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 ]
+Remv libargon2-1 [0~20190702+dfsg-4+b2] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 ]
+Remv liborcus-0.18-0 [0.19.2-6+b1] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 ]
+Remv libboost-iostreams1.83.0 [1.83.0-4.2] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 ]
+Remv libboost-locale1.83.0 [1.83.0-4.2] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 ]
+Remv libboost-thread1.83.0 [1.83.0-4.2] [libreoffice-base-core:arm64 libreoffice-draw:arm64 libreoffice-impress:arm64 ]
+Remv libreoffice-impress [4:25.2.3-2+deb13u9] [libreoffice-base-core:arm64 libreoffice-draw:arm64 ]
+Remv libbox2d2 [2.4.1-3+b3] [libreoffice-base-core:arm64 libreoffice-draw:arm64 ]
+Remv libreoffice-draw [4:25.2.3-2+deb13u9] [libreoffice-base-core:arm64 ]
+Remv libcdr-0.1-1 [0.1.7-1+b3] [libreoffice-base-core:arm64 ]
+Remv libclucene-contribs1t64 [2.3.3.4+dfsg-1.2+b1] [libreoffice-base-core:arm64 ]
+Remv libclucene-core1t64 [2.3.3.4+dfsg-1.2+b1] [libreoffice-base-core:arm64 ]
+Remv libcmis-0.6-6t64 [0.6.2-2.1+b2] [libreoffice-base-core:arm64 ]
+Remv libcolamd3 [1:7.10.1+dfsg-1] [libreoffice-base-core:arm64 ]
+Remv libe-book-0.1-1 [0.1.3-2+b4] [libreoffice-base-core:arm64 ]
+Remv libeot0 [0.01-5+b2] [libreoffice-base-core:arm64 ]
+Remv libepubgen-0.1-1 [0.1.1-1+b2] [libreoffice-base-core:arm64 ]
+Remv libetonyek-0.1-1 [0.1.12-1] [libreoffice-base-core:arm64 ]
+Remv libexttextcat-2.0-0 [3.4.7-1+b1] [libreoffice-base-core:arm64 ]
+Remv libexttextcat-data [3.4.7-1] [libreoffice-base-core:arm64 ]
+Remv libfreehand-0.1-1 [0.1.2-3+b1] [libreoffice-base-core:arm64 ]
+Remv libreoffice-common [4:25.2.3-2+deb13u9] [libreoffice-base-core:arm64 ]
+Remv ure [4:25.2.3-2+deb13u9] [libreoffice-base-core:arm64 ]
+Remv liblangtag1 [0.6.7-1+b2] [libreoffice-base-core:arm64 ]
+Remv liblangtag-common [0.6.7-1] [libreoffice-base-core:arm64 ]
+Remv librdf0t64 [1.0.17-4+b1] [libreoffice-base-core:arm64 ]
+Remv librasqal3t64 [0.9.33-2.1+b2] [libreoffice-base-core:arm64 ]
+Remv libmhash2 [0.9.9.9-10] [libreoffice-base-core:arm64 ]
+Remv libmspub-0.1-1 [0.1.4-3+b5] [libreoffice-base-core:arm64 ]
+Remv libmwaw-0.3-3 [0.3.22-1+b2] [libreoffice-base-core:arm64 ]
+Remv libmythes-1.2-0 [2:1.2.5-1+b2] [libreoffice-base-core:arm64 ]
+Remv libnumbertext-1.0-0 [1.0.11-4+b2] [libreoffice-base-core:arm64 ]
+Remv libnumbertext-data [1.0.11-4] [libreoffice-base-core:arm64 ]
+Remv libodfgen-0.1-1 [0.1.8-2+b2] [libreoffice-base-core:arm64 ]
+Remv liborcus-parser-0.18-0 [0.19.2-6+b1] [libreoffice-base-core:arm64 ]
+Remv libpagemaker-0.0-0 [0.0.4-1+b2] [libreoffice-base-core:arm64 ]
+Remv libqxp-0.0-0 [0.0.2-1+b5] [libreoffice-base-core:arm64 ]
+Remv libreoffice-base-core [4:25.2.3-2+deb13u9]
+Remv libreoffice-style-colibre [4:25.2.3-2+deb13u9]
+Remv libreoffice-uiconfig-calc [4:25.2.3-2+deb13u9]
+Remv libreoffice-uiconfig-common [4:25.2.3-2+deb13u9]
+Remv libreoffice-uiconfig-draw [4:25.2.3-2+deb13u9]
+Remv libreoffice-uiconfig-impress [4:25.2.3-2+deb13u9]
+Remv libreoffice-uiconfig-math [4:25.2.3-2+deb13u9]
+Remv libreoffice-uiconfig-writer [4:25.2.3-2+deb13u9]
+Remv libzmf-0.0-0 [0.0.2-1+b9]
+Remv libwps-0.4-4 [0.4.14-2+b2]
+Remv librevenge-0.0-0 [0.0.5-3+b2] [libwpd-0.10-10:arm64 libstaroffice-0.0-0:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv libstaroffice-0.0-0 [0.0.7-1+b2] [libwpd-0.10-10:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv libsuitesparseconfig7 [1:7.10.1+dfsg-1] [libwpd-0.10-10:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv libuno-cppuhelpergcc3-3t64 [4:25.2.3-2+deb13u9] [libwpd-0.10-10:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv uno-libs-private [4:25.2.3-2+deb13u9] [libwpd-0.10-10:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv libuno-purpenvhelpergcc3-3t64 [4:25.2.3-2+deb13u9] [libwpd-0.10-10:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv libuno-cppu3t64 [4:25.2.3-2+deb13u9] [libwpd-0.10-10:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv libuno-salhelpergcc3-3t64 [4:25.2.3-2+deb13u9] [libwpd-0.10-10:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv libuno-sal3t64 [4:25.2.3-2+deb13u9] [libwpd-0.10-10:arm64 libvisio-0.1-1:arm64 libwpg-0.3-3:arm64 ]
+Remv libvisio-0.1-1 [0.1.7-1+b5] [libwpd-0.10-10:arm64 libwpg-0.3-3:arm64 ]
+Remv libwpg-0.3-3 [0.3.4-3+b2] [libwpd-0.10-10:arm64 ]
+Remv libwpd-0.10-10 [0.10.3-2+b2]
+Remv libxmlsec1t64-nss [1.2.41-1+b1]
+Remv libxmlsec1t64 [1.2.41-1+b1]
+Remv libzxcvbn0 [2.5+dfsg-2+b2]

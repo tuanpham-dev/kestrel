@@ -1,0 +1,16 @@
+# held state, tap to click ON: three-finger tap
+# expected: one middle click (0x112) press and release; the three fingers land within 5 ms
+# format: C (capturedPointer) <action> src tool buttons actionButton n actionId(pointer id of a POINTER_DOWN/UP, else -1) xy=<pointer id>:x,y;.. (raw pad units) t=eventTime ms
+# pad: 110 x 70 mm (user's ruler); event x spans the 70 mm axis (0..15999, 228.6 units/mm), event y the 110 mm axis (0..25599, 232.7 units/mm)
+# contacts (id: landing t, duration ms, max travel from landing mm, net travel mm): 1: 417444524, 71, 0.0, 0.0; 2: 417444524, 78, 0.0, 0.0; 0: 417444515, 94, 0.5, 0.5
+C ACTION_DOWN src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:9343.00,19359.00 t=417444515
+C ACTION_POINTER_DOWN(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:9343.00,19359.00;1:12104.00,14236.00 t=417444524
+C ACTION_POINTER_DOWN(2) src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=2 xy=0:9343.00,19359.00;1:12104.00,14236.00;2:10477.00,6922.00 t=417444524
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9268.00,19345.00;1:12104.00,14236.00;2:10477.00,6922.00 t=417444560
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9268.00,19330.00;1:12104.00,14236.00;2:10477.00,6922.00 t=417444569
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9253.00,19330.00;1:12104.00,14236.00;2:10477.00,6922.00 t=417444578
+C ACTION_POINTER_UP(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=1 xy=0:9253.00,19316.00;1:12104.00,14236.00;2:10477.00,6922.00 t=417444595
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:9253.00,19316.00;2:10477.00,6922.00 t=417444595
+C ACTION_POINTER_UP(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=2 xy=0:9253.00,19301.00;2:10477.00,6922.00 t=417444602
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:9253.00,19301.00 t=417444602
+C ACTION_UP src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:9253.00,19301.00 t=417444609

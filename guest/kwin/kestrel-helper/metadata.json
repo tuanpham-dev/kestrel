@@ -1,0 +1,14 @@
+{
+    "KPlugin": {
+        "Id": "kestrel-helper",
+        "Name": "Kestrel helper",
+        "Description": "Tells Kestrel where the windows are, whether a menu or dialog is open, and what is selected (touch gestures).",
+        "Authors": [{ "Name": "Kestrel" }],
+        "Version": "1",
+        "License": "GPL-3.0-or-later",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js",
+    "KPackageStructure": "KWin/Script"
+}

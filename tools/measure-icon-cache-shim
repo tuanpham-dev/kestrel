@@ -1,0 +1,20 @@
+#!/bin/sh
+# Measurement shim: stands in for gtk-update-icon-cache / gtk4-update-icon-cache (diverted, the real program
+# is "$0.real") and logs the epoch time with milliseconds at the begin and end of every call to
+# /var/log/kestrel/icon-cache-times.log:
+#   <epoch.ms> begin <pid> <args>
+#   <epoch.ms> end <pid> <status>
+# Kestrel's own wrapper writes the same format (only while /etc/kestrel/measure holds "times").
+L=/var/log/kestrel/icon-cache-times.log
+# gtk-update-icon-cache may be a link to gtk4-update-icon-cache (Debian 13): then its diverted copy names the other
+# program, and the call goes straight to that program's .real, so one call is logged once
+real="$0.real"
+if [ -L "$real" ]; then
+    t=$(readlink "$real")
+    case $t in */*) ;; *) real="$(dirname "$0")/$t.real" ;; esac
+fi
+echo "$(date +%s.%N) begin $$ $*" >> "$L"
+"$real" "$@"
+rc=$?
+echo "$(date +%s.%N) end $$ $rc" >> "$L"
+exit $rc

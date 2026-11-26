@@ -1,0 +1,18 @@
+# Arch Linux: the single-install confirmation is open and the catalog retires the app: the dialog closes and no request is
+# sent. The catalog line comes 4 s after the start.
+list list-arch.txt
+watch 0 distro\tarch\tArch Linux
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+watch 4 !list list-arch-no-gimp.txt
+watch 0 catalog\t2\tdef
+on size gimp
+  delay 30
+  out 640000000 900000000 exact
+@wait-idle
+@click gimp Install
+@expect-dialog Install GIMP?
+@expect-no-dialog
+@expect-rows firefox,chromium,google-chrome,thunderbird,qbittorrent,libreoffice,inkscape,krita,blender,vlc,kdenlive,obs-studio,audacity,vscode
+@sleep 500

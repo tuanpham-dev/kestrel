@@ -1,0 +1,14 @@
+firefox	installed	Firefox	internet	@CATALOG@/icons/firefox.png	Web browser · Also updates the system
+chromium	unpatched	Chromium	internet	@CATALOG@/icons/chromium.png	Web browser · Also updates the system
+google-chrome	unavailable	Google Chrome	internet	@CATALOG@/icons/google-chrome.png	Web browser · from Google's repository · Also updates the system
+thunderbird	missing	Thunderbird	internet	@CATALOG@/icons/thunderbird.png	Email · Also updates the system
+qbittorrent	missing	qBittorrent	internet	@CATALOG@/icons/qbittorrent.png	Torrent client · Also updates the system
+libreoffice	missing	LibreOffice	office	@CATALOG@/icons/libreoffice.png	Documents, spreadsheets and slides · Also updates the system
+inkscape	missing	Inkscape	graphics	@CATALOG@/icons/inkscape.png	Vector drawing · Also updates the system
+krita	missing	Krita	graphics	@CATALOG@/icons/krita.png	Painting · Also updates the system
+blender	unavailable	Blender	graphics	@CATALOG@/icons/blender.png	3D modelling · Also updates the system
+vlc	missing	VLC	media	@CATALOG@/icons/vlc.png	Video and music player · Also updates the system
+kdenlive	missing	Kdenlive	media	@CATALOG@/icons/kdenlive.png	Video editor · Also updates the system
+obs-studio	unavailable	OBS Studio	media	@CATALOG@/icons/obs-studio.png	Recording and streaming · Also updates the system
+audacity	missing	Audacity	media	@CATALOG@/icons/audacity.png	Audio editor · Also updates the system
+vscode	unavailable	VS Code	development	@CATALOG@/icons/vscode.png	Code editor · from Microsoft's repository · Also updates the system

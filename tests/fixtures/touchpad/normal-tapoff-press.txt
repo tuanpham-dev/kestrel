@@ -1,0 +1,23 @@
+# normal state, tap to click OFF: physical press (BUTTON_PRESS primary, 70 ms)
+# format: <P pointer()|C capturedPointer()> <action> src tool buttons actionButton n xy=x,y[;x,y..] t=eventTime(ms); tablet, Book Cover pad sec_touchpad_pogo
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=324.83,1847.00 t=388494070
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=320.76,1847.00 t=388494077
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=318.08,1847.00 t=388494085
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=315.40,1847.00 t=388494093
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=312.72,1847.00 t=388494102
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=311.42,1847.00 t=388494110
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=308.74,1847.00 t=388494118
+P ACTION_HOVER_EXIT src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=308.74,1847.00 t=388494128
+P ACTION_DOWN src=0x3002 tool=1 buttons=1 actionButton=0 n=1 xy=308.74,1847.00 t=388494128
+P ACTION_BUTTON_PRESS src=0x3002 tool=1 buttons=1 actionButton=1 n=1 xy=308.74,1847.00 t=388494128
+P ACTION_MOVE src=0x3002 tool=1 buttons=1 actionButton=0 n=1 xy=300.61,1847.00 t=388494177
+P ACTION_MOVE src=0x3002 tool=1 buttons=1 actionButton=0 n=1 xy=299.31,1847.00 t=388494193
+P ACTION_BUTTON_RELEASE src=0x3002 tool=1 buttons=0 actionButton=1 n=1 xy=299.31,1847.00 t=388494203
+P ACTION_UP src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=299.31,1847.00 t=388494203
+P ACTION_HOVER_ENTER src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=299.31,1847.00 t=388494203
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=297.92,1847.00 t=388494210
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=296.63,1847.00 t=388494227
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=296.63,1847.00 t=388494235
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=295.24,1847.00 t=388494243
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=296.63,1847.00 t=388494252
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=297.92,1847.00 t=388494262

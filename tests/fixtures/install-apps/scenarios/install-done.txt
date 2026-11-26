@@ -1,0 +1,28 @@
+# A single install started in the window: download, install phase, done; the row follows `watch`.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on install gimp
+  emit 0.3 running\tapp:gimp\tinstall\tdownload\t43\t48000000\t112000000\tDownloading 48 of 112 MB (9 s)\tGet:7 gimp
+  emit 1.2 running\tapp:gimp\tinstall\tinstall\t60\t0\t0\tInstalling (12 s)\tUnpacking gimp
+  emit 1.2 done\tapp:gimp
+  emit 0 !list list-debian-gi-installed.txt
+@wait-idle
+@click gimp Install
+@expect-row gimp working
+@expect-top GIMP is being installed. Wait until it is done.
+@expect-extra gimp Downloading 48 of 112 MB · 43%
+@expect-button gimp Cancel
+@expect-button firefox !Remove
+@expect-select disabled
+@snapshot install-download
+@expect-extra gimp Installing (12 s) · 60%
+@expect-button gimp
+@expect-top GIMP is being installed. Wait until it is done.
+@snapshot install-phase
+@expect-row gimp installed
+@expect-button gimp Remove
+@expect-button firefox Remove
+@expect-top

@@ -1,0 +1,17 @@
+#!/bin/sh
+# kestrel-browser: installs Firefox or Chromium on this system, run by the person who wants one.
+#   kestrel-browser firefox | chromium
+# A thin wrapper over kestrel-app, which holds the one definition of both (package names, Ubuntu's Mozilla
+# repository and Debian's Chromium, signing keys): the same install the Install apps page runs.
+#   kestrel-browser --setup
+# is `kestrel-app __setup`: on Ubuntu it half-installs snapd away and writes Mozilla's repository (its
+# signing key ships with Kestrel), the firefox pin and the snapd pin, so that a plain `sudo apt install firefox`
+# installs Mozilla's Firefox; on any other distribution it does nothing. The session runs it at start
+# (service 06-kestrel-setup) and kestrel-desktopd before an install.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+case ${1:-} in
+    firefox|chromium) exec "$here/kestrel-app" install "$1" ;;
+    --setup) [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; exec "$here/kestrel-app" __setup ;;
+    *) echo "usage: kestrel-browser firefox | chromium" >&2; exit 2 ;;
+esac

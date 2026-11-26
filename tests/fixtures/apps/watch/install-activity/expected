@@ -1,0 +1,4 @@
+distro	debian	Debian
+caps	multi
+catalog	@CATALOG@
+running	app:gimp	install	install	50	10	10	Installing (2 s)	Unpacking gimp

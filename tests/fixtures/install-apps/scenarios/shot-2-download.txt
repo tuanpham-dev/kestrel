@@ -1,0 +1,18 @@
+# Screen 2: a download started elsewhere, Cancel offered.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 running\tapp:google-chrome\tinstall\tdownload\t43\t48000000\t112000000\tDownloading 48 of 112 MB (9 s)\tGet:7 https://dl.google.com/linux/chrome/deb stable/main arm64 google-chrome-stable [112 MB]
+@wait-idle
+@expect-button google-chrome Cancel
+@snapshot s2-download-720
+@resize 360 640
+@wait-idle 200
+@snapshot s2-download-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s2-download-1600
+@resize 720 640
+@wait-idle 200

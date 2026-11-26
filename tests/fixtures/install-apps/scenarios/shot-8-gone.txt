@@ -1,0 +1,18 @@
+# Screen 8: the installer is not running.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-fedora.txt
+watch 0 distro\tfedora\tFedora
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 gone
+@wait-idle
+@expect-top Linux's installer is not running. Restart Linux from Kestrel.
+@snapshot s8-gone-720
+@resize 360 640
+@wait-idle 200
+@snapshot s8-gone-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s8-gone-1600
+@resize 720 640
+@wait-idle 200

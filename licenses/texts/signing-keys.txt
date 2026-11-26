@@ -1,0 +1,31 @@
+Package-signing keys bundled with Kestrel's guest tools (guest/tools/share/apps/keys)
+
+These files are the public OpenPGP keys that software vendors and Debian publish so that
+anyone can check their packages. Kestrel copies them unchanged so the app list can add
+the vendors' package repositories inside a Linux system; they belong to their owners and
+are distributed here only for that purpose. Each file is listed with its owner, the
+primary key fingerprints it holds and where its owner publishes it.
+
+debian-archive.asc
+  Owner: the Debian project (Debian Archive, Debian Security Archive and Debian Stable
+  Release keys for Debian 13 "trixie")
+  Fingerprints: 04B54C3CDCA79751B16BC6B5225629DF75B188BD
+                5E04A1E3223A19A20706E20F9904613D4CCE68C6
+                41587F7DB8C774BCCF131416762F67A0B2C39DE4
+  Published at: https://ftp-master.debian.org/keys.html (package debian-archive-keyring)
+
+google.asc, google-chrome.gpg (the same key, armoured and binary)
+  Owner: Google LLC (Linux Packages Signing Authority)
+  Fingerprint: EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+  Published at: https://dl.google.com/linux/linux_signing_key.pub
+
+microsoft.asc, microsoft.gpg (the same key, armoured and binary)
+  Owner: Microsoft Corporation (Release signing)
+  Fingerprint: BC528686B50D79E339D3721CEB3E94ADBE1229CF
+  Published at: https://packages.microsoft.com/keys/microsoft.asc
+
+mozilla.asc
+  Owner: Mozilla (the signing key of packages.mozilla.org, hosted on Google's Artifact
+  Registry, whose name the key carries)
+  Fingerprint: 35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3
+  Published at: https://packages.mozilla.org/apt/repo-signing-key.gpg

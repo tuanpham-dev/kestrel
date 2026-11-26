@@ -1,0 +1,5 @@
+# Android's audio (the sink and source in kestrel-android.conf) comes from the guest tools when the
+# system has no kestrel-session package to put it in /usr/share/pipewire; PipeWire has no search path
+# for another directory, so its configuration home is a runtime one (with the main file from /usr/share).
+exec=c=/opt/kestrel/tools/share/pipewire/kestrel-android.conf; if [ -f $c ] && [ ! -f /usr/share/pipewire/pipewire.conf.d/kestrel-android.conf ]; then d=$XDG_RUNTIME_DIR/config/pipewire/pipewire.conf.d; mkdir -p $d && cp $c $d/ && export XDG_CONFIG_HOME=$XDG_RUNTIME_DIR/config; fi; exec pipewire
+wait=$XDG_RUNTIME_DIR/pipewire-0

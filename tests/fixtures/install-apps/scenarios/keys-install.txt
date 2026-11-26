@@ -1,0 +1,18 @@
+# Enter on a focused Install button starts the install.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@click-chip Graphics
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@expect-focus btn-gimp
+@key Return
+@sleep 700

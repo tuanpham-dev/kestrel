@@ -1,0 +1,47 @@
+#!/bin/sh
+# /usr/bin/strace from kestrel-session; Debian's strace is diverted to /usr/bin/strace.real.
+#
+# Under Kestrel's runtime every intercepted system call shows up twice in strace: the program's
+# own call, which the kernel skips (strace prints a placeholder "= -1 ENETDOWN"), then the
+# runtime's calls on host paths (/data/data/<app>/...). This wrapper pipes strace's trace (not
+# the program's output) through a filter that drops the runtime's calls, hides its SIGSYS, and
+# gives each skipped call the result of the last runtime call made for it (same name preferred).
+# Calls the runtime answers without a host call (ids, uname, synthesized /proc files) show
+# "= ? (emulated)": strace cannot see their real result. Best effort: the program's exit status
+# and its own output are untouched; use KESTREL_STRACE_RAW=1 (or -o FILE) for the raw trace.
+REAL=/usr/bin/strace.real
+if [ ! -x "$REAL" ]; then echo "strace is not installed (apt install strace)" >&2; exit 127; fi
+if [ -n "$KESTREL_STRACE_RAW" ]; then exec "$REAL" "$@"; fi
+# a user -o (before the traced command) gets the raw trace
+for a in "$@"; do
+  case "$a" in -o|-o?*|--output|--output=*) exec "$REAL" -e 'signal=!SIGSYS' "$@";; -*) ;; *) break;; esac
+done
+FILTER='awk '\''
+  function pidof(l) { if (match(l, /^\[pid +[0-9]+\] /)) return substr(l, RSTART, RLENGTH); return "-" }
+  function name(l,   m) { sub(/^\[pid +[0-9]+\] /, "", l); m = match(l, /^[a-z0-9_]+\(/); return m ? substr(l, 1, RLENGTH - 1) : "" }
+  function result(l,   i) { i = match(l, / = [^=]*$/); return i ? substr(l, i) : "" }
+  function settle(p,   l) {
+    if (!(p in held)) return
+    l = held[p]
+    if (p in res) sub(/ = -1 ENETDOWN \(Network is down\)$/, res[p], l)
+    else if (p in anyres) sub(/ = -1 ENETDOWN \(Network is down\)$/, anyres[p], l)
+    else sub(/ = -1 ENETDOWN \(Network is down\)$/, " = ? (emulated)", l)
+    print l; delete held[p]; delete res[p]; delete anyres[p]
+  }
+  {
+    p = pidof($0)
+    if ($0 ~ /<unfinished \.\.\.>$/ || $0 ~ /<\.\.\. [a-z0-9_]+ resumed>/) { settle(p); print; next }
+    if ($0 ~ / = -1 ENETDOWN \(Network is down\)$/) { settle(p); held[p] = $0; next }
+    if ($0 ~ /"\/data\/(data|user\/[0-9]+)\/[^"\/]+\//) {
+      # the last runtime call of the same name wins, else the last of any name (statx -> newfstatat)
+      if (p in held) { if (name(held[p]) == name($0)) res[p] = result($0); else anyres[p] = result($0) }
+      next
+    }
+    if (name($0) ~ /^(getuid|geteuid|getgid|getegid|getresuid|getresgid|getgroups|setuid|setgid|setreuid|setregid|setresuid|setresgid|setfsuid|setfsgid|setgroups|uname|capget|capset)$/) {
+      settle(p); l = $0; sub(/ = [^=]*$/, " = ? (emulated)", l); print l; next
+    }
+    if ($0 ~ /^(\[pid +[0-9]+\] )?newfstatat\(AT_FDCWD, "\/storage\/emulated\/0", /) next   # the runtime: shared storage probe
+    settle(p); print
+  }
+  END { for (p in held) settle(p) }'\'' >&2'
+exec "$REAL" -e 'signal=!SIGSYS' -o "|$FILTER" "$@"

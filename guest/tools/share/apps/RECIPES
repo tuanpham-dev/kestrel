@@ -1,0 +1,5 @@
+# recipe	script	keys (files of this folder the script uses)
+microsoft	vscode	keys/microsoft.asc keys/microsoft.gpg
+google	google-chrome	keys/google.asc keys/google-chrome.gpg
+mozilla	firefox	keys/mozilla.asc
+debian	chromium	keys/debian-archive.asc

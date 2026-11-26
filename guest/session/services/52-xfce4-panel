@@ -1,0 +1,4 @@
+# Panels: menu, task list (wlr-foreign-toplevel), clock, launchers.
+desktop=xfce
+shell=off
+exec=i=0; while [ ! -e /run/kestrel/config/gtk-3.0/settings.ini ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; exec xfce4-panel --disable-wm-check

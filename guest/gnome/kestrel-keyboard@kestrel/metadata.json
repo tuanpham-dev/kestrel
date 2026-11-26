@@ -1,0 +1,6 @@
+{
+  "uuid": "kestrel-keyboard@kestrel",
+  "name": "Kestrel keyboard",
+  "description": "Opens Android's on-screen keyboard when a GNOME app wants text (Kestrel).",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"]
+}

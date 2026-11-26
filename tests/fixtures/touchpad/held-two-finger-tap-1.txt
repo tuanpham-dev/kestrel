@@ -1,0 +1,13 @@
+# held state, tap to click ON: two-finger tap
+# expected: one right click (0x111) press and release, no left click
+# format: C (capturedPointer) <action> src tool buttons actionButton n actionId(pointer id of a POINTER_DOWN/UP, else -1) xy=<pointer id>:x,y;.. (raw pad units) t=eventTime ms
+# pad: 110 x 70 mm (user's ruler); event x spans the 70 mm axis (0..15999, 228.6 units/mm), event y the 110 mm axis (0..25599, 232.7 units/mm)
+# contacts (id: landing t, duration ms, max travel from landing mm, net travel mm): 1: 417022324, 32, 0.0, 0.0; 0: 417022324, 47, 0.4, 0.4
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:7940.00,11363.00;1:7432.00,18271.00 t=417022324
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:7985.00,11363.00;1:7432.00,18271.00 t=417022334
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:8014.00,11363.00;1:7432.00,18271.00 t=417022341
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:8029.00,11363.00;1:7432.00,18271.00 t=417022349
+C ACTION_POINTER_UP(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:8029.00,11363.00;1:7432.00,18271.00 t=417022356
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:8029.00,11363.00 t=417022356
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:8029.00,11377.00 t=417022364
+C ACTION_UP src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:8029.00,11377.00 t=417022371

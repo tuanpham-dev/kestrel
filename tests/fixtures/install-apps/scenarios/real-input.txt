@@ -1,0 +1,24 @@
+# Real input, not the handler functions: a long press with the pointer enters Select mode and ticks the row, and the release
+# does not untick it; Enter on a focused tick box and Escape go through the toolkit's shortcut controllers.
+#helper real-input
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size *
+  out 640000000 900000000 exact
+@wait-idle
+@write-point google-chrome
+@wait-sync long-done
+@sleep 500
+@expect-select-mode true
+@expect-selected google-chrome
+@focus check-thunderbird
+@mark key-enter
+@wait-sync enter-done
+@expect-selected google-chrome,thunderbird
+@mark key-escape
+@wait-sync escape-done
+@expect-select-mode false
+@expect-selected

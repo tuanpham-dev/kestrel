@@ -1,0 +1,75 @@
+--- a/usr/bin/systemctl
++++ b/usr/bin/systemctl
+@@ -498,7 +498,10 @@
+         name = self.module or ""
+         filename = self.filename()
+         if filename:
+-            name = os.path.basename(filename)
++            base = os.path.basename(filename)
++            # (Kestrel) an instance of a template keeps its own name ("x@1.service", not "x@.service")
++            if not ("@." in base and self.module and "@" in self.module and "@." not in self.module):
++                name = base
+         return self.get("Unit", "Id", name)
+     def set(self, section, name, value):
+         return self.data.set(section, name, value)
+@@ -979,7 +982,15 @@
+         if module and "@" in module:
+             unit = parse_unit(module)
+             service = "%s@.service" % unit.prefix
+-            return self.load_sysd_unit_conf(service)
++            conf = self.load_sysd_unit_conf(service)
++            if conf:
++                # (Kestrel) the instance's own conf: its name gives %i (the template's is shared)
++                inst = SystemctlConf(conf.data, module)
++                inst.masked = conf.masked
++                inst.drop_in_files = conf.drop_in_files
++                inst._root = conf._root
++                return inst
++            return conf
+         return None
+     def load_sysd_unit_conf(self, module): # -> conf?
+         """ read the unit file with a UnitConfParser (systemd) """
+@@ -1801,12 +1812,43 @@
+         with waitlock(conf):
+             logg.debug(" start unit %s => %s", conf.name(), conf.filename())
+             return self.do_start_unit_from(conf)
++    def make_unit_directories(self, conf):
++        """ (Kestrel) RuntimeDirectory= and friends, made before any Exec line runs, owned by
++            the unit's User=/Group= and with the *DirectoryMode= (systemd does this) """
++        import pwd, grp
++        user = self.get_User(conf)
++        group = self.get_Group(conf)
++        uid = gid = -1
++        try:
++            if user:
++                pw = pwd.getpwnam(user) if not user.isdigit() else pwd.getpwuid(int(user))
++                uid, gid = pw.pw_uid, pw.pw_gid
++            if group:
++                gid = grp.getgrnam(group).gr_gid if not group.isdigit() else int(group)
++        except KeyError as e:
++            logg.warning("%s: no such user or group: %s", conf.name(), e)
++        for setting, base in [ ("RuntimeDirectory", "/run"), ("StateDirectory", "/var/lib"),
++                               ("CacheDirectory", "/var/cache"), ("LogsDirectory", "/var/log") ]:
++            names = self.expand_special(conf.get("Service", setting, ""), conf).split()
++            if not names:
++                continue
++            mode = int(conf.get("Service", setting + "Mode", "0755") or "0755", 8)
++            for name in names:
++                if name.startswith("/") or ".." in name.split("/"):
++                    continue
++                path = os.path.join(base, name)
++                if not os.path.isdir(path):
++                    os.makedirs(path, mode)
++                os.chmod(path, mode)
++                if uid >= 0 or gid >= 0:
++                    os.chown(path, uid, gid)
+     def do_start_unit_from(self, conf):
+         timeout = self.get_TimeoutStartSec(conf)
+         doRemainAfterExit = conf.getbool("Service", "RemainAfterExit", "no")
+         runs = conf.get("Service", "Type", "simple").lower()
+         env = self.get_env(conf)
+         self.exec_check_service(conf, env, "Exec") # all...
++        self.make_unit_directories(conf) # (Kestrel)
+         # for StopPost on failure:
+         returncode = 0
+         service_result = "success"

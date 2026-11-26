@@ -1,0 +1,9 @@
+# normal state, tap to click ON, gesture unlabelled (round 1 first attempt): DOWN buttons=0, then the button state appears only on ACTION_MOVE (buttons=1) and disappears on a later MOVE, with no BUTTON_PRESS/RELEASE. Not part of the normal-* set.
+# format: <P pointer()|C capturedPointer()> <action> src tool buttons actionButton n xy=x,y[;x,y..] t=eventTime(ms); tablet, Book Cover pad sec_touchpad_pogo
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=1064.71,311.44 t=385834273
+P ACTION_HOVER_EXIT src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=1064.71,311.44 t=385834575
+P ACTION_DOWN src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=1064.71,311.44 t=385834574
+P ACTION_MOVE src=0x3002 tool=1 buttons=1 actionButton=0 n=1 xy=1064.71,311.44 t=385834656
+P ACTION_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=1064.71,311.44 t=385834881
+P ACTION_UP src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=1064.71,311.44 t=385834921
+P ACTION_HOVER_ENTER src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=1064.71,311.44 t=385834921

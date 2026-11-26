@@ -1,0 +1,6 @@
+# /etc/xdg/xdg-desktop-portal-wlr/config (Kestrel): screen sharing offers Kestrel's one
+# output without asking (there is nothing to choose; the app asking still shows its own prompt)
+[screencast]
+chooser_type=none
+# (each frame is composed on the CPU, on the compositor's thread)
+max_fps=30

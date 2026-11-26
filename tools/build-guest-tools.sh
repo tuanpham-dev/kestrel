@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Builds Kestrel's guest tools bundle: the guest-side files the app mounts read-only at
+# /opt/kestrel/tools in every system, so one app update updates every distribution.
+#
+#   build/guest-tools/                 the layout (mirrors guest/kestrel-session/build-deb.sh)
+#     sbin/kestrel-init                session supervisor
+#     lib/libkestrel-root.so           root mode's preload
+#     libexec/                         kestrel-launchd, kestrel-desktopd, kestrel-shell, kestrel-plasma, kestrel-gnome,
+#                                      kestrel-icon-cache and kestrel-postponed (the shorter install, kestrel-desktopd's speed_setup),
+#                                      kestrel-im, kestrel-xim, kestrel-notifyd, kestrel-nested-recv, kestrel-bwrap and kestrel-bwrap.py (Flatpak's bwrap),
+#                                      kestrel-install-apps (the Install apps window, guest/apps)
+#     bin/                             every program of guest/tools/bin (kestrel-app, kestrel-browser, kestrel-account), kestrel-open
+#     handlers/applications/           the link handler's launcher (kestrel-open.desktop) and the Install apps entry
+#     services/                        default services; services/OVERRIDABLE names the ones a system may replace
+#     etc/                             environment, environment.*, desktop-user
+#     share/                           desktop-sets.tsv (kestrel-desktopd's package lists), apps-builtin/ (Kestrel's app list: one
+#                                      definition per app, hooks, flags.sh, vendor signing keys, SERIAL, RECIPES), apps (a link to
+#                                      /opt/kestrel/catalog/current: the catalog the app chose; a guest path, so it is dangling on
+#                                      the PC), catalog-engine (the engine level, from guest/tools/CATALOG_ENGINE),
+#                                      GNOME extension, kestrel-im.desktop, themes, PipeWire's Android audio config
+#     VERSION, MANIFEST                the version; sha256 of every other file (of a link: of its target text)
+#   app/src/main/assets/guest-tools.tar.zst   the bundle (reproducible tar, zstd)
+#   app/src/main/assets/guest-tools.id        the first 16 hex digits of sha256(MANIFEST): the bundle's name
+#
+# The full edition (tools/edition.sh) adds the files of private/guest/overlay on top of this layout (libexec/hooks/NAME
+# are what kestrel-launchd runs on "!hook NAME").
+#
+# Binaries are the same on every distribution (they run on Debian, Fedora, Arch and Ubuntu), so
+# there is no libexec/<family>/. Asset files are replaced only when their content changes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# the catalog's content must match the hash recorded with its serial (tools/catalog.sh bump after an edit)
+tools/catalog.sh check
+make -s -C runtime guest
+# the two input-method helpers, built on this computer against guest/sysroot.lock's packages, when missing or older
+# than their sources (the scripts, the C file, the lock)
+for h in im xim; do
+  if [ ! -x "runtime/out/kestrel-$h" ] || [ -n "$(find "guest/$h/kestrel-$h.c" "tools/build-$h.sh" guest/sysroot.lock -newer "runtime/out/kestrel-$h")" ]; then
+    "tools/build-$h.sh"
+  fi
+done
+# every guest binary built on this computer runs on Debian 13's glibc (2.41) or newer: a builder with a newer cross glibc
+# could otherwise make binaries that need symbols the oldest supported systems lack
+GLIBC_MAX=2.41
+for f in runtime/out/kestrel-init runtime/out/libkestrel-root.so runtime/out/kestrel-im runtime/out/kestrel-xim; do
+  need=$(aarch64-linux-gnu-readelf -V --wide "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+  if [ -n "$need" ] && [ "$(printf '%s\n%s\n' "$need" "$GLIBC_MAX" | sort -V | tail -1)" != "$GLIBC_MAX" ]; then
+    echo "guest tools: $f needs glibc $need, newer than Debian 13's $GLIBC_MAX (build it with an older cross glibc)" >&2; exit 1
+  fi
+done
+B=build/guest-tools
+rm -rf "$B"
+VERSION=$(tr -d ' \n' < guest/tools/VERSION)
+install -D -m 755 runtime/out/kestrel-init "$B/sbin/kestrel-init"
+install -D -m 755 runtime/out/libkestrel-root.so "$B/lib/libkestrel-root.so"
+# GNOME's devkit viewer without its 480x480 minimum size (kestrel-gnome preloads it)
+aarch64-linux-gnu-gcc -O2 -Wall -Werror -shared -fPIC -o "$B/lib/libkestrel-devkit-min.so" guest/gnome/kestrel-devkit-min.c -ldl
+for f in kestrel-launchd kestrel-desktopd kestrel-plasma kestrel-gnome kestrel-icon-cache kestrel-postponed kestrel-bwrap; do install -D -m 755 "guest/session/bin/$f" "$B/libexec/$f"; done
+install -D -m 644 guest/session/bin/kestrel-bwrap.py "$B/libexec/kestrel-bwrap.py"   # run by kestrel-bwrap (python3 -I)
+install -D -m 755 guest/shell/kestrel-shell "$B/libexec/kestrel-shell"
+install -D -m 755 runtime/out/kestrel-im "$B/libexec/kestrel-im"
+install -D -m 755 runtime/out/kestrel-xim "$B/libexec/kestrel-xim"
+install -D -m 755 guest/notifyd/kestrel-notifyd "$B/libexec/kestrel-notifyd"
+# touch gestures inside KDE Plasma: the receiver, and the KWin script kestrel-plasma installs for the person
+install -D -m 755 guest/kwin/kestrel-helper/kestrel-nested-recv "$B/libexec/kestrel-nested-recv"
+install -D -m 644 guest/kwin/kestrel-helper/metadata.json "$B/share/kwin/scripts/kestrel-helper/metadata.json"
+install -D -m 644 guest/kwin/kestrel-helper/contents/code/main.js "$B/share/kwin/scripts/kestrel-helper/contents/code/main.js"
+install -D -m 755 guest/open/kestrel-open "$B/bin/kestrel-open"
+if [ -d guest/tools/bin ]; then for f in guest/tools/bin/*; do install -D -m 755 "$f" "$B/bin/${f##*/}"; done; fi
+install -d "$B/services"
+install -m 644 guest/session/services/* "$B/services/"
+# what a system's own /etc/kestrel/services entry of the same name replaces (Fedora: swaybg draws
+# the wallpaper, its xfdesktop has no Wayland support); any other name there is added
+printf '%s\n' 51-xfdesktop > "$B/services/OVERRIDABLE"
+for e in guest/session/environment guest/session/environment.*; do install -D -m 644 "$e" "$B/etc/${e##*/}"; done
+echo kestrel > "$B/etc/desktop-user"
+# KWin's InputMethod entry: the same file, with Exec in the bundle (the deb's path is not there on Fedora or Arch)
+mkdir -p "$B/share"
+sed 's#^Exec=/usr/libexec/kestrel/#Exec=/opt/kestrel/tools/libexec/#' guest/im/kestrel-im.desktop > "$B/share/kestrel-im.desktop"
+chmod 644 "$B/share/kestrel-im.desktop"
+install -D -m 644 -t "$B/share/gnome-shell/extensions/kestrel-keyboard@kestrel" guest/gnome/kestrel-keyboard@kestrel/*
+# Kestrel's link handler for every distribution: the same desktop file id as the deb's, so
+# where a system has its own copy (the deb's, an image's) this one shadows it, so the Exec and the icon are the
+# current ones: its folder is first in XDG_DATA_DIRS and alone there (the rest of share/ must not shadow a
+# distribution's data, themes among them). The default (etc/xdg/mimeapps.list) is last in XDG_CONFIG_DIRS, so
+# a system's or user's own default still wins. The folder also holds the Install apps entry (app.kestrel.InstallApps.desktop):
+# the phone's Linux apps list reads only a system's own folders, so the entry shows in the desktop's menu and not there
+sed 's#^Exec=/usr/bin/kestrel-open#Exec=/opt/kestrel/tools/bin/kestrel-open#' guest/open/kestrel-open.desktop > "$B/handlers.tmp"
+install -D -m 644 "$B/handlers.tmp" "$B/handlers/applications/kestrel-open.desktop"; rm "$B/handlers.tmp"
+install -D -m 755 guest/apps/kestrel-install-apps "$B/libexec/kestrel-install-apps"
+install -D -m 644 guest/apps/app.kestrel.InstallApps.desktop "$B/handlers/applications/app.kestrel.InstallApps.desktop"
+install -D -m 644 guest/apps/app.kestrel.InstallApps.svg "$B/handlers/icons/hicolor/scalable/apps/app.kestrel.InstallApps.svg"
+install -D -m 644 guest/open/mimeapps.list "$B/etc/xdg/mimeapps.list"
+install -D -m 644 guest/session/share/desktop-sets.tsv "$B/share/desktop-sets.tsv"
+# Kestrel's built-in app list (data 644, the tree kept: keys/ is in it): sourced and read, never run from here. share/apps is the
+# link everything reads through (the files Kestrel wrote into systems name /opt/kestrel/tools/share/apps/flags.sh): it names
+# the catalog the app chose, in the folder the app binds read-only at /opt/kestrel/catalog. Both folders are bound with
+# --bind-ro-guest, so the runtime resolves this absolute link as a guest path
+(cd guest/tools/share && find apps -type f | LC_ALL=C sort | while IFS= read -r f; do install -D -m 644 "$f" "$OLDPWD/$B/share/apps-builtin/${f#apps/}"; done)
+ln -s /opt/kestrel/catalog/current "$B/share/apps"
+install -D -m 644 guest/tools/CATALOG_ENGINE "$B/share/catalog-engine"
+install -D -m 644 guest/session/pipewire/kestrel-android.conf "$B/share/pipewire/kestrel-android.conf"
+install -D -m 644 guest/session/pipewire/client-no-rt.conf "$B/share/pipewire/client-no-rt.conf"
+install -D -m 644 guest/session/themes/Greybird-dark/gtk-4.0/gtk.css "$B/share/themes/Greybird-dark/gtk-4.0/gtk.css"
+# the full edition's own guest files (the app's gradle build hands its edition over as KESTREL_PRIVATE)
+EDITION=$(tools/edition.sh)
+echo "guest tools: $EDITION edition (KESTREL_PRIVATE=${KESTREL_PRIVATE-unset})"
+if [ "$EDITION" = full ] && [ -d private/guest/overlay ]; then cp -a private/guest/overlay/. "$B"/; fi
+echo "$VERSION" > "$B/VERSION"
+# a link's line is the sha256 of its target text (GuestBundle.hashOf); sha256sum would follow it, and fail on a dangling one
+(cd "$B" && find . \( -type f -o -type l \) ! -name MANIFEST | LC_ALL=C sort | while IFS= read -r f; do
+    if [ -L "$f" ]; then printf '%s  %s\n' "$(printf %s "$(readlink "$f")" | sha256sum | cut -d' ' -f1)" "$f"; else sha256sum "$f"; fi
+done > MANIFEST)
+ID=$(sha256sum "$B/MANIFEST" | cut -c1-16)
+A=app/src/main/assets
+mkdir -p "$A"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+tar -C "$B" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u+rw,go+r-w -cf - . | zstd -q -19 -T0 -o "$T/guest-tools.tar.zst"
+echo "$ID" > "$T/guest-tools.id"
+for f in guest-tools.tar.zst guest-tools.id; do cmp -s "$T/$f" "$A/$f" || cp "$T/$f" "$A/$f"; done
+echo "guest tools $VERSION ($ID): $(du -h "$A/guest-tools.tar.zst" | cut -f1), $(wc -l < "$B/MANIFEST") files"

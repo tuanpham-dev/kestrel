@@ -1,0 +1,6 @@
+id=kestrel
+name=Kestrel root mode
+version=1
+versionCode=1
+author=Kestrel
+description=SELinux rules for Kestrel's root mode: its Linux runs in the kestrel_guest domain and can pass shared memory to the Kestrel app.

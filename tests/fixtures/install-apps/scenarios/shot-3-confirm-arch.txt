@@ -1,0 +1,27 @@
+# Screen 3: the confirmation on Arch Linux with its sentence.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-arch.txt
+watch 0 distro\tarch\tArch Linux
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size thunderbird libreoffice inkscape
+  out 1480000000 3000000000 exact
+@wait-idle
+@click-select
+@tick thunderbird
+@tick libreoffice
+@tick inkscape
+@expect-bar Install 3 apps · 1,480 MB
+@click-bar
+@expect-dialog Arch Linux also updates the system with every install.
+@snapshot s3-confirm-arch-720
+@resize 360 640
+@wait-idle 200
+@snapshot s3-confirm-arch-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s3-confirm-arch-1600
+@resize 720 640
+@wait-idle 200
+@click-dialog Cancel

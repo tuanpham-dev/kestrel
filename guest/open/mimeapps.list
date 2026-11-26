@@ -1,0 +1,6 @@
+# Kestrel: web and mail links open in Android. A user's own choice
+# (~/.config/mimeapps.list) still wins.
+[Default Applications]
+x-scheme-handler/http=kestrel-open.desktop
+x-scheme-handler/https=kestrel-open.desktop
+x-scheme-handler/mailto=kestrel-open.desktop

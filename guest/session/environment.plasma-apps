@@ -1,0 +1,7 @@
+# /etc/kestrel/environment.plasma-apps: KDE apps (Settings → Desktop), no Plasma shell: each app
+# in Kestrel's own windows (DeX app windows, or the one desktop), with KDE's look and settings.
+XDG_CURRENT_DESKTOP=KDE
+XDG_SESSION_DESKTOP=KDE
+KDE_FULL_SESSION=true
+KDE_SESSION_VERSION=6
+QT_QPA_PLATFORMTHEME=kde

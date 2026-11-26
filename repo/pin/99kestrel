@@ -1,0 +1,7 @@
+# Kestrel's own packages come from the Kestrel archive, preferred over any other source (even
+# one with a newer version). 990, not 1001: above every other source, but apt never downgrades
+# an installed newer build (one installed by hand, or a source that is behind). Limited to these
+# names: another source claiming "o=Kestrel" cannot pin anything else.
+Package: kestrel-mesa kestrel-session
+Pin: release o=Kestrel
+Pin-Priority: 990

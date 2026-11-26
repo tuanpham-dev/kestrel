@@ -1,0 +1,21 @@
+# held state, tap to click ON: three-finger tap
+# expected: one middle click (0x112) press and release; the third finger lands 9 ms after the second
+# format: C (capturedPointer) <action> src tool buttons actionButton n actionId(pointer id of a POINTER_DOWN/UP, else -1) xy=<pointer id>:x,y;.. (raw pad units) t=eventTime ms
+# pad: 110 x 70 mm (user's ruler); event x spans the 70 mm axis (0..15999, 228.6 units/mm), event y the 110 mm axis (0..25599, 232.7 units/mm)
+# contacts (id: landing t, duration ms, max travel from landing mm, net travel mm): 2: 417438768, 89, 0.0, 0.0; 1: 417438759, 106, 0.7, 0.7; 0: 417438741, 130, 1.1, 1.1
+C ACTION_DOWN src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:9179.00,18546.00 t=417438741
+C ACTION_POINTER_DOWN(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:9179.00,18546.00;1:11955.00,13220.00 t=417438759
+C ACTION_POINTER_DOWN(2) src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=2 xy=0:9179.00,18546.00;1:11955.00,13220.00;2:10671.00,6037.00 t=417438768
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9119.00,18488.00;1:12014.00,13177.00;2:10671.00,6037.00 t=417438786
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9119.00,18474.00;1:12029.00,13177.00;2:10671.00,6037.00 t=417438795
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9104.00,18459.00;1:12044.00,13162.00;2:10671.00,6037.00 t=417438804
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9104.00,18445.00;1:12059.00,13148.00;2:10671.00,6037.00 t=417438813
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9089.00,18430.00;1:12059.00,13133.00;2:10671.00,6037.00 t=417438822
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9089.00,18416.00;1:12059.00,13119.00;2:10671.00,6037.00 t=417438831
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9089.00,18401.00;1:12059.00,13104.00;2:10671.00,6037.00 t=417438840
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=-1 xy=0:9089.00,18387.00;1:12044.00,13104.00;2:10671.00,6037.00 t=417438849
+C ACTION_POINTER_UP(2) src=0x100008 tool=1 buttons=0 actionButton=0 n=3 actionId=2 xy=0:9089.00,18358.00;1:12000.00,13075.00;2:10671.00,6037.00 t=417438857
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=-1 xy=0:9089.00,18358.00;1:12000.00,13075.00 t=417438857
+C ACTION_POINTER_UP(1) src=0x100008 tool=1 buttons=0 actionButton=0 n=2 actionId=1 xy=0:9134.00,18285.00;1:12000.00,13075.00 t=417438865
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:9134.00,18285.00 t=417438865
+C ACTION_UP src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:9134.00,18285.00 t=417438871

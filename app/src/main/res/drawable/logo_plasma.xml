@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- plasma: converted from the project's SVG logo, keeping its own colour -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#1D99F3"
+        android:pathData="M 6 0 c -.831 0 -1.5 .669 -1.5 1.5 S 5.169 3 6 3 s 1.5 -.669 1.5 -1.5 S 6.831 0 6 0 m 10.5 0 -3 3 L 18 7.5 13.5 12 l 3 3 4.5 -4.5 3 -3 z M 2.25 9 A 2.245 2.245 0 0 0 0 11.25 a 2.245 2.245 0 0 0 2.25 2.25 2.245 2.245 0 0 0 2.25 -2.25 A 2.245 2.245 0 0 0 2.25 9 M 9 18 c -1.662 0 -3 1.338 -3 3 s 1.338 3 3 3 3 -1.338 3 -3 -1.338 -3 -3 -3" />
+</vector>

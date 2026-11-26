@@ -1,0 +1,53 @@
+Distribution and desktop logos (app/src/main/res/drawable/logo_*.xml)
+
+The app shows these seven logos to name the Linux distributions and desktops it installs. Each is a vector
+drawing converted from the logo's Simple Icons SVG (https://github.com/simple-icons/simple-icons; its path data is
+unchanged). Simple Icons releases its icon data under CC0-1.0 (https://github.com/simple-icons/simple-icons/blob/develop/LICENSE.md)
+and states that this waives no trademark rights and does not mean every icon is CC0
+(https://github.com/simple-icons/simple-icons/blob/develop/DISCLAIMER.md). Each logo is its owner's trademark; it
+identifies that project, and its use here implies no endorsement of Kestrel by the project.
+
+logo_arch.xml: Arch Linux logo (Simple Icons "archlinux")
+  Origin: https://archlinux.org/art/
+  Trademark: Arch Linux; held by Levente Polyák and Judd Vinet on behalf of Arch Linux
+  Licence of the artwork: none published; use is under the Arch Linux trademark policy
+  Terms: https://terms.archlinux.org/docs/trademark-policy/
+
+logo_debian.xml: Debian Open Use Logo (Simple Icons "debian")
+  Origin: https://www.debian.org/logos/
+  Trademark: Software in the Public Interest, Inc.
+  Licence of the artwork: Copyright (c) 1999 Software in the Public Interest, Inc.; released under the terms of the GNU
+  Lesser General Public License, version 3 or any later version (LGPL-3.0-or-later,
+  https://www.gnu.org/licenses/lgpl-3.0.txt), or, at your option, of the Creative Commons Attribution-ShareAlike 3.0
+  Unported License (CC-BY-SA-3.0, https://creativecommons.org/licenses/by-sa/3.0/legalcode)
+  Terms: https://www.debian.org/logos/
+
+logo_fedora.xml: Fedora logo (Simple Icons "fedora")
+  Origin: https://docs.fedoraproject.org/en-US/project/brand/
+  Trademark: Red Hat, Inc. (the Fedora trademarks)
+  Licence of the artwork: none published; use is under the Fedora trademark guidelines
+  Terms: https://docs.fedoraproject.org/en-US/legal/trademark-guidelines/
+
+logo_gnome.xml: GNOME logo, "the GNOME foot" (Simple Icons "gnome")
+  Origin: https://gitlab.gnome.org/Teams/Design/brand
+  Trademark: GNOME Foundation
+  Licence of the artwork: none published; use is under the GNOME trademark guidelines
+  Terms: https://foundation.gnome.org/trademark-guidelines/
+
+logo_plasma.xml: KDE Plasma logo (Simple Icons "kdeplasma")
+  Origin: https://kde.org/stuff/clipart/
+  Trademark: KDE e.V. (KDE and its logos)
+  Licence of the artwork: KDE states its logo artwork is subject to the GNU LGPL
+  Terms: https://kde.org/stuff/clipart/
+
+logo_ubuntu.xml: Ubuntu logo, "Circle of Friends" (Simple Icons "ubuntu")
+  Origin: https://design.ubuntu.com/resources
+  Trademark: Canonical Ltd. (registered in word and logo form)
+  Licence of the artwork: none published; use is under Canonical's intellectual property policy
+  Terms: https://canonical.com/legal/intellectual-property-policy, https://canonical.com/legal/trademarks
+
+logo_xfce.xml: Xfce logo (Simple Icons "xfce")
+  Origin: https://www.xfce.org/download#artwork
+  Trademark: the Xfce Development Team (no trademark terms published)
+  Licence of the artwork: Xfce states that copying of the Xfce logo is subject to the GNU LGPL
+  Terms: https://www.xfce.org/download#artwork

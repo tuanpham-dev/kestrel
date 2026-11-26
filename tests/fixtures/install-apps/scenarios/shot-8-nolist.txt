@@ -1,0 +1,18 @@
+# Screen 8: the catalog is missing.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-none.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@expect-top Kestrel's app list is missing. Restart Linux from Kestrel.
+@snapshot s8-nolist-720
+@resize 360 640
+@wait-idle 200
+@snapshot s8-nolist-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s8-nolist-1600
+@resize 720 640
+@wait-idle 200

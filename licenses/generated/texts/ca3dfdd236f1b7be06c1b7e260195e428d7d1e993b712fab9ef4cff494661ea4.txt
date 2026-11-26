@@ -1,0 +1,6 @@
+cesu8 (https://github.com/emk/cesu8-rs): its package and repository hold no licence file. Copyright line, from
+src/lib.rs:
+
+Copyright 2012-2014 The Rust Project Developers and Eric Kidd.
+
+Licensed under the Apache License, Version 2.0 or the MIT license, at your option (Cargo.toml: Apache-2.0/MIT).

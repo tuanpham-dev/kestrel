@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Logo option B (bird and prompt), scaled 0.58 about the centre: its farthest corner is 29dp from the middle,
+     inside the 33dp circle every launcher mask keeps, so round and squircle masks never cut the wings or the prompt. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="22.1"
+        android:translateY="22.1"
+        android:scaleX="0.58"
+        android:scaleY="0.58">
+        <path
+            android:fillColor="@color/ic_launcher_bird"
+            android:pathData="M53,37 L20,20 L30,38 L46,47 Z" />
+        <path
+            android:fillColor="@color/ic_launcher_bird"
+            android:pathData="M57,37 L90,20 L80,38 L64,47 Z" />
+        <path
+            android:fillColor="@color/ic_launcher_bird"
+            android:pathData="M55,26 C60.5,26 63,31.5 62.5,38 L61,51 L55,57 L49,51 L47.5,38 C47,31.5 49.5,26 55,26 Z" />
+        <path
+            android:pathData="M24,68 L38,77 L24,86"
+            android:strokeColor="@color/ic_launcher_prompt"
+            android:strokeWidth="8.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M48,86 L80,86"
+            android:strokeColor="@color/ic_launcher_prompt"
+            android:strokeWidth="8.5"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

@@ -1,0 +1,8 @@
+# The installer is not running: the list shows, the line says why.
+list list-fedora.txt
+watch 0 distro\tfedora\tFedora
+watch 0 gone
+@wait-idle
+@expect-top Linux's installer is not running. Restart Linux from Kestrel.
+@expect-row firefox installed
+@expect-row gimp install

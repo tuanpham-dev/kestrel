@@ -1,0 +1,18 @@
+# Screen 2: a desktop install running; no row shows progress.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 running\tplasma:full\tinstall\tdownload\t12\t1000000\t9000000\tDownloading 1 of 9 MB (3 s)\tGet:1 plasma
+@wait-idle
+@expect-top KDE Plasma is being installed. Wait until it is done.
+@snapshot s2-desktop-720
+@resize 360 640
+@wait-idle 200
+@snapshot s2-desktop-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s2-desktop-1600
+@resize 720 640
+@wait-idle 200

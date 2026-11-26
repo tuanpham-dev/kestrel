@@ -1,0 +1,36 @@
+[package]
+name = "compositor"
+version = "0.1.0"
+edition = "2021"
+description = "Kestrel's Wayland compositor: protocol state, window management and the scene handed to a presentation backend"
+
+[lib]
+name = "kestrel_compositor"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+wayland-protocols-wlr = { version = "0.3", features = ["server"] }
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "9ff2c5a410e91c592e19d6fb126c299308dce119", default-features = false, features = ["wayland_frontend", "desktop", "xwayland"] }
+log = "0.4"
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-sys = { version = "0.6", features = ["media"] }
+android_logger = "0.14"
+
+[dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+debug = 1
+
+# Smithay with Kestrel's patches (compositor/prepare-smithay.sh)
+[patch."https://github.com/Smithay/smithay.git"]
+smithay = { path = "../build/third_party/smithay" }

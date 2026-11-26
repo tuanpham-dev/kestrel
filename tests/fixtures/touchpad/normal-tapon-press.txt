@@ -1,0 +1,8 @@
+# normal state, tap to click ON: physical press (BUTTON_PRESS primary, 0.2 s)
+# format: <P pointer()|C capturedPointer()> <action> src tool buttons actionButton n xy=x,y[;x,y..] t=eventTime(ms); tablet, Book Cover pad sec_touchpad_pogo
+P ACTION_HOVER_EXIT src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=893.71,141.15 t=388128257
+P ACTION_DOWN src=0x3002 tool=1 buttons=1 actionButton=0 n=1 xy=893.71,141.15 t=388128257
+P ACTION_BUTTON_PRESS src=0x3002 tool=1 buttons=1 actionButton=1 n=1 xy=893.71,141.15 t=388128257
+P ACTION_BUTTON_RELEASE src=0x3002 tool=1 buttons=0 actionButton=1 n=1 xy=893.71,141.15 t=388128457
+P ACTION_UP src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=893.71,141.15 t=388128457
+P ACTION_HOVER_ENTER src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=893.71,141.15 t=388128457

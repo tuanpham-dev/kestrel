@@ -1,0 +1,55 @@
+# /etc/kestrel/environment: added to every session service's environment by kestrel-init.
+# Kestrel's Mesa (Zink on Turnip) comes from the app, mounted read-only at /opt/kestrel/mesa in every system
+# (shadowing a kestrel-mesa package's copy); its loader files are named here, not found in /usr/share, so a
+# system without the package gets it too, and only this one ICD and EGL vendor load. (The libraries are in
+# lib/aarch64-linux-gnu; lib/ is for an Arch system whose package is not shadowed)
+# Kestrel's tools (kestrel-browser) on the session's PATH, and the games folders Debian and Ubuntu install
+# games in (supertux2, supertuxkart, 0ad: their menu entries name the bare command)
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/games:/usr/games:/opt/kestrel/tools/bin
+LD_LIBRARY_PATH=/opt/kestrel/mesa/lib/aarch64-linux-gnu:/opt/kestrel/mesa/lib
+VK_DRIVER_FILES=/opt/kestrel/mesa/share/vulkan/icd.d/freedreno_icd.aarch64.json
+MESA_LOADER_DRIVER_OVERRIDE=zink
+GALLIUM_DRIVER=zink
+__GLX_VENDOR_LIBRARY_NAME=kestrel
+__EGL_VENDOR_LIBRARY_FILENAMES=/opt/kestrel/mesa/share/glvnd/egl_vendor.d/50_kestrel.json
+DRIRC_CONFIGDIR=/opt/kestrel/mesa/share/drirc.d
+# Firefox under the runtime: SELinux refuses re-opening memfds; the crash reporter hangs.
+MOZ_SHM_NO_SEALS=1
+MOZ_CRASHREPORTER_DISABLE=1
+# Desktop session on Kestrel's Wayland compositor (socket in the runtime directory).
+WAYLAND_DISPLAY=wayland-0
+XDG_SESSION_TYPE=wayland
+XDG_CURRENT_DESKTOP=XFCE
+XDG_SESSION_DESKTOP=xfce
+GDK_BACKEND=wayland,x11
+QT_QPA_PLATFORM=wayland
+SDL_VIDEODRIVER=wayland
+# SDL 2 on Wayland: Kestrel's decoration answer is client-side, SDL then turns to libdecor, and with
+# no libdecor plugin installed (Debian installs none with SDL) it recreates the window and never draws
+# a frame: SuperTux, SuperTuxKart and every SDL game showed nothing. Without libdecor SDL draws no
+# title bar, as on the desktop Kestrel draws none either; per-app windows get Android's frame.
+SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0
+# Flatpak runs its apps through this instead of bubblewrap, which needs user namespaces Android does
+# not give apps (libexec/kestrel-bwrap: the same file tree with the mounts Kestrel's runtime emulates)
+FLATPAK_BWRAP=/opt/kestrel/tools/libexec/kestrel-bwrap
+MOZ_ENABLE_WAYLAND=1
+ELECTRON_OZONE_PLATFORM_HINT=auto
+_JAVA_AWT_WM_NONREPARENTING=1
+KESTREL_ALLOC_SOCKET=/run/kestrel/kestrel-alloc
+# Hardware video decoding: Kestrel's VA-API driver hands pictures to Android's decoder over
+# this socket. Firefox's media sandbox cannot reach it, so that sandbox is off (Firefox's other
+# process sandboxes stay on).
+LIBVA_DRIVER_NAME=kestrel
+KESTREL_VIDEO_SOCKET=/run/kestrel/kestrel-video
+MOZ_DISABLE_RDD_SANDBOX=1
+# X11 apps: Xwayland, started by the compositor; their input method is kestrel-xim
+DISPLAY=:0
+XMODIFIERS=@im=kestrel
+# Per-app windows (DeX): kestrel-launchd puts GTK settings without title-bar buttons in
+# /run/kestrel/config while Android draws the frame; a user's own settings still win.
+XDG_CONFIG_DIRS=/run/kestrel/config:/etc/xdg:/opt/kestrel/tools/etc/xdg
+# Kestrel's link handler first (its entry shadows a system's older copy of the same id), then the system's own;
+# the themes Kestrel adds (a GTK 4 Greybird-dark) come last
+XDG_DATA_DIRS=/opt/kestrel/tools/handlers:/usr/local/share:/usr/share:/var/lib/flatpak/exports/share:/usr/share/kestrel/data:/opt/kestrel/tools/share
+# GTK 3 apps open and save files through xdg-desktop-portal
+GTK_USE_PORTAL=1

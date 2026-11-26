@@ -1,0 +1,71 @@
+# Select mode end to end (the installer's real end: the request exits 1, `done multi:` with record state done, no `all`): three ticks, the size, the confirmation, the running selection, two installed rows and one Failed.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp inkscape krita
+  delay 0.4
+  out 640000000 900000000 exact
+on install gimp inkscape krita
+  rc 1
+  emit 0.3 running\tmulti:gimp,inkscape,krita\tinstall\tdownload\t42\t212000000\t498000000\tDownloading 212 of 498 MB (20 s)\tGet:41 libreoffice-core
+  emit 0 multi\trunning\tcombined
+  emit 0 app\tgimp\tdownloading\t
+  emit 0 app\tinkscape\twaiting\t
+  emit 0 app\tkrita\twaiting\t
+  emit 1.5 running\tmulti:gimp,inkscape,krita\tinstall\tinstall\t70\t0\t0\tInstalling (4 s)\tUnpacking
+  emit 0 app\tgimp\tinstalled\t
+  emit 0 app\tinkscape\tinstalling\t
+  emit 1.5 !list list-debian-gi-installed.txt
+  emit 0 done\tmulti:gimp,inkscape,krita
+  emit 0 multi\tdone\tsingle
+  emit 0 app\tgimp\tinstalled\t
+  emit 0 app\tinkscape\tinstalled\t
+  emit 0 app\tkrita\tfailed\tA package could not be found.
+@wait-idle
+@click-select
+@expect-select-mode true
+@expect-button gimp
+@expect-button firefox
+@snapshot select-empty
+@tick gimp
+@tick inkscape
+@tick krita
+@expect-selected gimp,inkscape,krita
+@expect-bar Install 3 apps · Checking the size
+@expect-bar Install 3 apps · 640 MB
+@snapshot select-three
+@click-bar
+@expect-dialog Install 3 apps?
+@expect-dialog GIMP, Inkscape and Krita: 640 MB to download.
+@expect-dialog-button Install
+@snapshot select-confirm
+@click-dialog Install
+@expect-select-mode false
+@expect-top 3 apps are being installed. Wait until it is done.
+@expect-bar Downloading 212 of 498 MB · 42%
+@expect-row gimp working
+@expect-extra gimp Downloading
+@expect-extra inkscape Waiting
+@snapshot select-running
+@expect-bar-note Cannot be cancelled while installing
+@expect-extra inkscape Installing
+@expect-row gimp installed
+@expect-button gimp !Remove
+@expect-row krita working
+@expect-row krita failed
+@expect-row gimp installed
+@expect-row inkscape installed
+@expect-button gimp Remove
+@expect-button inkscape Remove
+@expect-button krita Try again
+@expect-extra krita A package could not be found.
+@expect-message
+@expect-top
+@expect-bar
+@sleep 2000
+@expect-no-dialog
+@expect-message
+@expect-row krita failed
+@snapshot select-done

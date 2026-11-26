@@ -1,0 +1,15 @@
+# /etc/kestrel/environment.plasma: the KDE Plasma desktop (Settings → Desktop), loaded after
+# /etc/kestrel/environment. KWin runs nested in Kestrel's window and gives its own clients a
+# Wayland socket and an X display: those of Kestrel's compositor are not passed on.
+XDG_CURRENT_DESKTOP=KDE
+XDG_SESSION_DESKTOP=KDE
+KDE_FULL_SESSION=true
+KDE_SESSION_VERSION=6
+-DISPLAY
+-XMODIFIERS
+-GTK_USE_PORTAL
+KESTREL_NESTED_SHELL=plasmashell
+# KWin 6.8 and later find their GPU through udev, which sees no devices under the runtime
+# (Android refuses /sys/class and uevent sockets): name Kestrel's render node, or KWin finds no
+# compositor ("The used windowing system requires compositing") and quits. Older KWin ignores it.
+KWIN_RENDER_NODES=/dev/dri/renderD128

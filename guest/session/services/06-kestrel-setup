@@ -1,0 +1,9 @@
+# PipeWire clients get no real-time scheduling (client-no-rt.conf: the realtime portal's answer would set RLIMIT_RTTIME 0 and KWin and
+# GNOME Shell would be killed). Files only, no network: `sudo apt install firefox` works on Ubuntu (Mozilla's repository and pins, kestrel-app __setup),
+# the patches of installed apps are applied again and those of removed apps dropped (kestrel-app __refresh), and sudo
+# finds Kestrel's tools (kestrel-app, kestrel-browser) in its secure_path.
+# At its end, on any exit, it writes /run/kestrel/catalog-setup-done: the catalog reads of the start-up steps are over (the app
+# switches catalogs only after that, and after the installer's "v2 catalog" line).
+user=root
+restart=no
+exec=trap ': > /run/kestrel/catalog-setup-done' EXIT; t=/opt/kestrel/tools; c=$t/share/pipewire/client-no-rt.conf; d=/etc/pipewire/client.conf.d; if [ -f $c ]; then cmp -s $c $d/50-kestrel-no-rt.conf || { mkdir -p $d && cp $c $d/50-kestrel-no-rt.conf; }; fi; [ -x $t/bin/kestrel-app ] || exit 0; $t/bin/kestrel-app __setup || true; $t/bin/kestrel-app __refresh || true; [ -d /etc/sudoers.d ] || exit 0; f=/etc/sudoers.d/kestrel-path; c='Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/kestrel/tools/bin"'; [ "$(cat $f 2>/dev/null)" = "$c" ] || { printf '%s\n' "$c" > $f.new && chmod 440 $f.new && { ! command -v visudo >/dev/null 2>&1 || visudo -cf $f.new >/dev/null; } && mv -f $f.new $f || rm -f $f.new; }

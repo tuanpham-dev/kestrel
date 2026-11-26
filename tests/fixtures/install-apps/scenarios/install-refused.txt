@@ -1,0 +1,19 @@
+# The installer took the request and failed it: the child exits 1 but `watch` has the `failed` line, so the row is Failed and
+# no dialog shows.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on install gimp
+  rc 1
+  err No package named gimp.
+  emit 0.3 failed\tapp:gimp\tNo package named gimp.
+@wait-idle
+@click gimp Install
+@expect-row gimp failed
+@expect-extra gimp No package named gimp.
+@expect-button gimp Try again
+@sleep 2000
+@expect-no-dialog
+@expect-row gimp failed

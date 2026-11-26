@@ -1,0 +1,7 @@
+Package: *
+Pin: release o=Debian
+Pin-Priority: 50
+
+Package: chromium chromium-common chromium-sandbox chromium-l10n
+Pin: release o=Debian
+Pin-Priority: 500

@@ -1,0 +1,4 @@
+# /etc/kestrel/environment.gnome-apps: GNOME apps (Settings → Desktop), no GNOME Shell: each app
+# in Kestrel's own windows (DeX app windows, or the one desktop), with GNOME's look and settings.
+XDG_CURRENT_DESKTOP=GNOME
+XDG_SESSION_DESKTOP=gnome

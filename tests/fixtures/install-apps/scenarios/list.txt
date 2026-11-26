@@ -1,0 +1,41 @@
+# The list on Debian with nothing running: rows and states, chips, the 360-pixel layout.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@expect-row firefox installed
+@expect-row chromium patch
+@expect-row google-chrome install
+@expect-row thunderbird install
+@expect-row gimp install
+@expect-row vscode install
+@expect-top
+@expect-button firefox Remove
+@expect-button chromium Patch
+@expect-button gimp Install
+@expect-narrow false
+@expect-button-beside firefox
+@expect-scrollable
+@snapshot list-debian
+# the chips
+@click-chip Graphics
+@expect-rows gimp,inkscape,krita,blender
+@click-chip Media
+@expect-rows vlc,kdenlive,obs-studio,audacity
+@click-chip All
+@expect-row firefox installed
+@expect-button firefox Remove
+@resize 360 640
+@wait-idle 200
+@expect-narrow true
+@expect-row firefox installed
+@expect-button-below firefox
+@expect-button-below gimp
+@expect-scrollable
+@snapshot list-debian-360
+@resize 720 640
+@wait-idle 200
+@expect-narrow false
+@expect-button-beside firefox

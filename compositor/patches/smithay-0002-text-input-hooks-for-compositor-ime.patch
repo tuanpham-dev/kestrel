@@ -1,0 +1,53 @@
+diff --git a/src/wayland/text_input/mod.rs b/src/wayland/text_input/mod.rs
+index 64840337..4dad09bf 100644
+--- a/src/wayland/text_input/mod.rs
++++ b/src/wayland/text_input/mod.rs
+@@ -75,6 +75,13 @@ pub trait TextInputActivation {
+ 
+     /// Code to run after text input is deactivated
+     fn deactivated(&mut self) {}
++
++    /// The active text input committed its surrounding text (`cursor` and `anchor` are byte
++    /// offsets into `text`). Lets a compositor that is itself the input method see it.
++    fn surrounding_text(&mut self, _text: &str, _cursor: u32, _anchor: u32) {}
++
++    /// The active text input committed its cursor rectangle (surface-local).
++    fn cursor_rectangle(&mut self, _rect: crate::utils::Rectangle<i32, crate::utils::Logical>) {}
+ }
+ 
+ /// Extends [Seat] with text input functionality
+@@ -169,6 +176,14 @@ where
+                 handle.add_instance(&instance);
+                 if input_method_handle.has_instance() {
+                     handle.enter();
++                } else if handle.compositor_input_method() {
++                    // the compositor is the input method: a text input made while its client
++                    // already has focus enters that surface now
++                    if let Some(focus) = handle.focus() {
++                        if wayland_server::Resource::id(&focus).same_client_as(&wayland_server::Resource::id(&instance)) {
++                            instance.enter(&focus);
++                        }
++                    }
+                 }
+             }
+             zwp_text_input_manager_v3::Request::Destroy => {
+diff --git a/src/wayland/text_input/text_input_handle.rs b/src/wayland/text_input/text_input_handle.rs
+index f18a1597..435b7dac 100644
+--- a/src/wayland/text_input/text_input_handle.rs
++++ b/src/wayland/text_input/text_input_handle.rs
+@@ -329,6 +329,7 @@ where
+                 }
+ 
+                 if let Some((text, cursor, anchor)) = new_state.surrounding_text.take() {
++                    state.surrounding_text(&text, cursor, anchor);
+                     self.input_method_handle.with_instance(move |input_method| {
+                         input_method.object.surrounding_text(text, cursor, anchor)
+                     });
+@@ -347,6 +348,7 @@ where
+                 }
+ 
+                 if let Some(rect) = new_state.cursor_rectangle.take() {
++                    state.cursor_rectangle(rect);
+                     self.input_method_handle
+                         .set_text_input_rectangle::<D>(state, rect);
+                 }

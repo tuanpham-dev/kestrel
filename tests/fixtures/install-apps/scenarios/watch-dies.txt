@@ -1,0 +1,7 @@
+# `kestrel-app watch` dies at once: the window starts it again after 2, then 4 seconds, not every 2. In 8 seconds that
+# is three starts (the .watches file); every start kills the old child first.
+list list-debian.txt
+watch-dies
+@sleep 8000
+@expect-top
+@expect-row firefox installed

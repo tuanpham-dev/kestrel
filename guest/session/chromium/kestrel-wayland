@@ -1,0 +1,24 @@
+# Kestrel: Chromium on Kestrel's Wayland compositor with the Android keyboard (text-input v3),
+# and video decoded by Android's hardware decoder through Kestrel's VA-API driver
+# (the driver is not one Chromium knows, hence VaapiIgnoreDriverChecks). Installed as
+# /etc/chromium.d/kestrel-wayland by kestrel-session.
+# The options come from the catalog's flags.sh (Kestrel's tools bundle), read at every launch, so a catalog
+# that changes them reaches the next Chromium start. The list after the else is the same set, for a guest run
+# without the tools bundle (a test compares the two).
+if [ -r /opt/kestrel/tools/share/apps/flags.sh ]; then
+    . /opt/kestrel/tools/share/apps/flags.sh
+    export CHROMIUM_FLAGS="$CHROMIUM_FLAGS $(kestrel_flags chromium)"
+else
+    export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiIgnoreDriverChecks"
+    # Chromium's sandbox: unprivileged user namespaces, or the setuid chrome-sandbox helper. Android
+    # gives apps no user namespaces, but the helper works in both modes: really in root mode, emulated
+    # by the runtime in normal mode, where Chromium's seccomp-bpf layer then confines its child
+    # processes: its filter decides every call a process makes itself, but not the calls the runtime
+    # makes for it (it can jump to the runtime's gadget), and there is no PID or
+    # network namespace there: chrome://sandbox says "not adequately sandboxed", which beats
+    # --no-sandbox. Without the helper (chromium-sandbox not installed)
+    # Chromium refuses to start, so then it runs without its sandbox (it says so in a bar).
+    if ! unshare -Ur true 2>/dev/null && ! [ -u /usr/lib/chromium/chrome-sandbox ]; then
+        export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox"
+    fi
+fi

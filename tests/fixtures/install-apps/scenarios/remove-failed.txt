@@ -1,0 +1,14 @@
+# The removal could not be checked: its sentence in a dialog with Close.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on plan-remove firefox
+  rc 1
+  err Start Linux from Kestrel first.
+@wait-idle
+@click firefox Remove
+@expect-dialog Start Linux from Kestrel first.
+@click-dialog Close
+@expect-no-dialog

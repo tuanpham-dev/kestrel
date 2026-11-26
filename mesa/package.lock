@@ -1,0 +1,6 @@
+# The kestrel-mesa package tools/build-guest-mesa.sh packs when build/out has no own build: downloaded from the first of
+# MESA_DEB_URLS that gives a file with MESA_DEB_SHA256 (the `mesa` release keeps every version's file; the `apt`
+# release holds only the newest). tools/publish-mesa.sh uploads this file to the `mesa` release.
+MESA_DEB=kestrel-mesa_26.2.7-k2_arm64.deb
+MESA_DEB_SHA256=3a06f5960554d854bb5ec1362465779cdd505ee6eb091bc6f3be0b83b8848313
+MESA_DEB_URLS="https://github.com/tuanpham-dev/kestrel-images/releases/download/mesa/$MESA_DEB https://github.com/tuanpham-dev/kestrel-images/releases/download/apt/$MESA_DEB"

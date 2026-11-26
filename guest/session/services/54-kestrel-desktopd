@@ -1,0 +1,3 @@
+# Installs KDE Plasma or GNOME when chosen in the app's Settings (apt, as root).
+user=root
+exec=t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-desktopd ] || t=/usr/libexec/kestrel; exec $t/kestrel-desktopd

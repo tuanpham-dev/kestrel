@@ -1,0 +1,10 @@
+# /etc/kestrel/environment.gnome: the GNOME desktop (Settings → Desktop), loaded after
+# /etc/kestrel/environment. GNOME Shell runs nested on Kestrel's Xwayland (DISPLAY=:0) and
+# gives its own clients a Wayland socket (gnome-0) and X display.
+XDG_CURRENT_DESKTOP=GNOME
+XDG_SESSION_DESKTOP=gnome
+-WAYLAND_DISPLAY
+-GTK_USE_PORTAL
+KESTREL_NESTED_SHELL=gnome-shell
+KESTREL_NESTED_WAYLAND=gnome-0
+-XMODIFIERS

@@ -1,0 +1,11 @@
+type kestrel_guest domain
+type kestrel_guest_tmpfs file_type
+typeattribute kestrel_guest mlstrustedsubject
+allow kestrel_guest * * *
+allow magisk kestrel_guest process { transition dyntransition }
+type_transition kestrel_guest tmpfs file kestrel_guest_tmpfs
+allow kestrel_guest_tmpfs tmpfs filesystem associate
+allow untrusted_app kestrel_guest fd use
+allow untrusted_app kestrel_guest_tmpfs file { read write map getattr }
+allow untrusted_app kestrel_guest fifo_file { read write getattr }
+allow untrusted_app kestrel_guest unix_stream_socket { read write getattr }

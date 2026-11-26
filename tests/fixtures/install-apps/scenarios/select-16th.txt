@@ -1,0 +1,33 @@
+# The 16th tick is refused with its line.
+list list-16.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size *
+  out 1000000000 2000000000 exact
+@wait-idle
+@click-select
+@tick firefox
+@tick chromium
+@tick google-chrome
+@tick thunderbird
+@tick qbittorrent
+@tick libreoffice
+@tick gimp
+@tick inkscape
+@tick krita
+@tick blender
+@tick vlc
+@tick kdenlive
+@tick obs-studio
+@tick audacity
+@tick vscode
+@expect-bar Install 15 apps · Checking the size
+@tick-refused extra-app
+@expect-top At most 15 apps at a time
+@expect-bar Install 15 apps · Checking the size
+@snapshot select-sixteenth
+@tick vscode
+@expect-top
+@expect-bar Install 14 apps · Checking the size

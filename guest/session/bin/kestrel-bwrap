@@ -1,0 +1,11 @@
+#!/bin/sh
+# Flatpak's bwrap on Kestrel (FLATPAK_BWRAP in the session environment): kestrel-bwrap.py beside
+# this file does the work. It needs python3, which Debian and Ubuntu desktops have; a system
+# without it gets one plain line instead of "No such file or directory" from an interpreter that
+# is not there, and Flatpak reports the app as failed to start.
+here=$(dirname "$0")
+for py in /usr/bin/python3 /usr/local/bin/python3; do
+    [ -x "$py" ] && exec "$py" -I "$here/kestrel-bwrap.py" "$@"
+done
+echo "bwrap: Flatpak apps need python3 on Kestrel (install the python3 package)" >&2
+exit 1

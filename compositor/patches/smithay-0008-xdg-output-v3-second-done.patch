@@ -1,0 +1,42 @@
+diff --git a/src/wayland/output/mod.rs b/src/wayland/output/mod.rs
+index 27f12030..a89a4a1f 100644
+--- a/src/wayland/output/mod.rs
++++ b/src/wayland/output/mod.rs
+@@ -230,6 +230,27 @@ impl Output {
+             xdg_output.change_current_state(new_mode, new_scale, new_location, new_transform);
+         }
+ 
++        // (Kestrel) a client with an xdg_output of version 3 on this output hears wl_output.done
++        // twice per change. libxfce4windowing before 4.20.6 (Debian 13 has 4.20.2) applies a
++        // monitor's new geometry only on every second done once xdg-output 3 is bound, so with
++        // one done per change xfdesktop kept the size from the change before (its background
++        // then covered part of the output). A repeated done carries no change for other clients.
++        let xdg_v3_clients: Vec<wayland_server::backend::ClientId> = inner
++            .xdg_output
++            .as_ref()
++            .map(|x| {
++                x.inner
++                    .lock()
++                    .unwrap()
++                    .instances
++                    .iter()
++                    .filter_map(|i| i.upgrade().ok())
++                    .filter(|i| i.version() >= 3)
++                    .filter_map(|i| i.client().map(|c| c.id()))
++                    .collect()
++            })
++            .unwrap_or_default();
++
+         let mut flags = WMode::Current;
+         if inner.preferred_mode == new_mode {
+             flags |= WMode::Preferred;
+@@ -256,6 +277,9 @@ impl Output {
+             }
+             if output.version() >= 2 {
+                 output.done();
++                if output.client().is_some_and(|c| xdg_v3_clients.contains(&c.id())) {
++                    output.done();
++                }
+             }
+         }
+     }

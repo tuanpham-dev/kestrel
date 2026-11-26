@@ -1,0 +1,16 @@
+# Patch: one request, the progress and the end come from `watch`.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on patch chromium
+  emit 0.3 running\tapp:chromium\tpatch\tpatch\t0\t0\t0\tApplying\t
+  emit 1 done\tapp:chromium
+  emit 0 !list list-debian-gi-installed.txt
+@wait-idle
+@click chromium Patch
+@expect-top Kestrel's options are being applied to Chromium. Wait until that is done.
+@expect-extra chromium Applying Kestrel's options
+@expect-top
+@expect-row chromium patch

@@ -1,0 +1,20 @@
+# Screen 2: the install phase, no Cancel and the row says why.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-fedora.txt
+watch 0 distro\tfedora\tFedora
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 running\tapp:vlc\tinstall\tinstall\t60\t0\t0\tInstalling (12 s)\t[38/61] Installing vlc-plugins-base-0:3.0.23-4.fc45.aarch64
+@wait-idle
+@expect-button vlc
+@scroll-to-end
+@sleep 300
+@snapshot s2-install-phase-720
+@resize 360 640
+@wait-idle 200
+@snapshot s2-install-phase-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s2-install-phase-1600
+@resize 720 640
+@wait-idle 200

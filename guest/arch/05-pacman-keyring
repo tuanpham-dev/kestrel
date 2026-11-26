@@ -1,0 +1,5 @@
+# Arch Linux ARM: pacman's keyring, made on this device at the first start (the image ships none:
+# a master key in the image would be every install's).
+user=root
+restart=no
+exec=[ -d /etc/pacman.d/gnupg ] || { pacman-key --init && pacman-key --populate archlinuxarm; }

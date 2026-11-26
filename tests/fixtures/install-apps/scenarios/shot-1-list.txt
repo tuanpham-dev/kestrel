@@ -1,0 +1,26 @@
+# Screen 1: the list on Arch Linux.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-arch.txt
+watch 0 distro\tarch\tArch Linux
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@expect-extra google-chrome Not available on Arch Linux
+@snapshot s1-list-arch-720
+@resize 360 640
+@wait-idle 200
+@snapshot s1-list-arch-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s1-list-arch-1600
+@resize 720 640
+@wait-idle 200
+@click-chip Graphics
+@expect-rows gimp,inkscape,krita,blender
+@snapshot s1-list-chip-720
+@resize 360 640
+@wait-idle 200
+@snapshot s1-list-chip-360
+@resize 720 640
+@wait-idle 200

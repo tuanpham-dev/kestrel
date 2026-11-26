@@ -1,0 +1,477 @@
+#!/bin/sh
+# Starts Linux apps for the Android side (the app's launcher window and Android shortcuts):
+# reads one desktop file id per line ("org.xfce.mousepad") from $XDG_RUNTIME_DIR/launch,
+# a FIFO only the app's own uid can reach, and runs that application's Exec line as the desktop
+# user with the session environment. Ids are names, never paths or commands.
+#
+# Two control lines set the title-bar buttons for the window mode (Android draws the frame of
+# per-app windows, so apps drawing their own header bar should not repeat its buttons):
+#   !decorations per-app    GTK apps started from now on, and X11 GTK apps at once, show none
+#   !decorations desktop    back to the defaults
+# The GTK file is /run/kestrel/config/gtk-{3,4}.0/settings.ini (first in XDG_CONFIG_DIRS).
+#
+#   !theme dark|light       GTK theme follows Android's dark mode
+#
+# Touch-friendly controls, sent by the app at every session start:
+#   !touch on|off           wide scrollbars, larger header-bar buttons, no overlay scrolling and
+#                           a 16 px drag threshold in GTK apps started from now on (gtk.css blocks,
+#                           settings.ini, and the system's own GSettings, restored on off)
+#
+# Hooks, for files an extension adds to the guest tools:
+#   !hook NAME              runs /opt/kestrel/tools/libexec/hooks/NAME when it is an executable file
+#                           (NAME is [a-z0-9-] only); any other line of this form is ignored
+#
+# Apps are started with Android's current language (/run/kestrel/lang).
+#
+# Android audio focus:
+#   !media pause    media players that are playing (MPRIS) pause, and are remembered
+#   !media play     the remembered ones play again
+# Android's shared storage, when bound at /sdcard, also as ~/Android
+if [ -d /sdcard ] && [ -n "$HOME" ] && [ ! -e "$HOME/Android" ] && [ ! -L "$HOME/Android" ]; then
+    ln -s /sdcard "$HOME/Android"
+fi
+fifo="$XDG_RUNTIME_DIR/launch"
+rm -f "$fifo"
+mkfifo -m 600 "$fifo" || exit 1
+# a writer of our own keeps the FIFO open, so reads wait instead of seeing end-of-file
+exec 3<>"$fifo"
+# GTK settings Kestrel controls (title-bar buttons, dark theme), written together into the
+# settings.ini first in XDG_CONFIG_DIRS; X11 GTK apps get them as xsettings at once.
+cfg=/run/kestrel/config
+layout=
+dark=0
+touch=0
+gtk_settings() {
+    icons=$(xfconf-query -c xsettings -p /Net/IconThemeName 2>/dev/null)
+    if [ -z "$icons" ] || [ ! -d "/usr/share/icons/$icons" ]; then
+        icons=; for t in elementary-xfce Adwaita; do [ -d "/usr/share/icons/$t" ] && { icons=$t; break; }; done
+    fi
+    if [ -z "$layout" ] && [ "$touch" != 1 ]; then
+        rm -f "$cfg/gtk-3.0/settings.ini" "$cfg/gtk-4.0/settings.ini"
+        return
+    fi
+    for v in 3 4; do
+        mkdir -p "$cfg/gtk-$v.0"
+        {
+            echo '[Settings]'
+            [ -n "$layout" ] && echo "gtk-decoration-layout=$layout"
+            if [ "$XDG_CURRENT_DESKTOP" = XFCE ]; then
+                # GTK on Wayland ignores xfsettingsd (xsettings): menus show no icons without
+                # these, and GSettings' icon theme is "Tango", which most distributions lack
+                echo 'gtk-menu-images=true'
+                echo 'gtk-button-images=true'
+                [ -n "$icons" ] && echo "gtk-icon-theme-name=$icons"
+            fi
+            # X11 GTK apps and GTK 4.24 read these from here; the other GTK 3 and 4 from GSettings
+            if [ "$touch" = 1 ]; then
+                echo 'gtk-overlay-scrolling=false'
+                echo 'gtk-dnd-drag-threshold=16'
+            fi
+            # no dark preference: GTK 3 and 4 take the theme from GSettings, live (a dark
+            # preference here is read once and would keep them dark whatever the theme says)
+        } > "$cfg/gtk-$v.0/settings.ini"
+    done
+}
+decorations() {
+    case "$1" in
+        per-app)
+            layout='menu:'
+            xfconf-query -c xsettings -p /Gtk/DecorationLayout -n -t string -s 'menu:' 2>/dev/null
+            # GNOME apps take it from GNOME's settings (through the portal), not settings.ini
+            gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:' 2>/dev/null ;;
+        desktop)
+            if [ "$XDG_CURRENT_DESKTOP" = XFCE ]; then
+                # Kestrel is XFCE's window manager and draws no frame: the apps draw their own, and
+                # GTK's Wayland default is a close button only (no minimize or maximize), which
+                # Chromium and Firefox take as well; xfwm4's layout (xsettings) reaches X11 apps only
+                layout=':minimize,maximize,close'
+                gsettings set org.gnome.desktop.wm.preferences button-layout "$layout" 2>/dev/null
+            elif [ "$XDG_CURRENT_DESKTOP" = GNOME ]; then
+                # GNOME's default is a close button only; Chrome and the other apps drawing their
+                # own title bar have nothing else to minimise or maximise their window by
+                layout=
+                gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,maximize,close' 2>/dev/null
+            else
+                layout=
+                gsettings reset org.gnome.desktop.wm.preferences button-layout 2>/dev/null
+            fi
+            xfconf-query -c xsettings -p /Gtk/DecorationLayout -r 2>/dev/null ;;
+        *) echo "refused: decorations $1" >&2; return ;;
+    esac
+    echo "$1" > /run/kestrel/decorations 2>/dev/null
+    gtk_settings
+    echo "decorations: $1" >&2
+}
+# Android's dark mode
+theme() {
+    case "$1" in dark) dark=1 ;; light) dark=0 ;; *) return ;; esac
+    # only the default theme follows Android; a theme the user chose stays. XFCE's setting is
+    # the theme (xfsettingsd passes it to X11 apps); without XFCE (or before xfconfd is up)
+    # nothing but color-scheme is touched
+    # The defaults (XFCE's own Xfce, GTK's Adwaita, Kestrel's Greybird) follow; Greybird where it
+    # is installed, else GTK's built-in Adwaita
+    if [ -d /usr/share/themes/Greybird ]; then light=Greybird; else light=Adwaita; fi
+    if cur=$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null); then
+        case "$cur" in
+            ''|Xfce|Adwaita|Adwaita-dark|Greybird|Greybird-dark)
+                if [ "$dark" = 1 ]; then t=$light-dark; else t=$light; fi
+                xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "$t"
+                # running GTK 3 and 4 apps on Wayland follow GSettings at once
+                gsettings set org.gnome.desktop.interface gtk-theme "$t" 2>/dev/null ;;
+        esac
+    fi
+    # libadwaita and portal clients: color-scheme, unless the user chose one (changed it since
+    # this session last wrote it, or asked for light, which Kestrel never writes)
+    if [ "$dark" = 1 ]; then cs=prefer-dark; else cs=default; fi
+    was=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | tr -d "'")
+    mine=$(cat "$XDG_RUNTIME_DIR/kestrel-color-scheme" 2>/dev/null)
+    if { [ -n "$mine" ] && [ "$was" = "$mine" ]; } || { [ -z "$mine" ] && [ "$was" != prefer-light ]; }; then
+        gsettings set org.gnome.desktop.interface color-scheme "$cs" 2>/dev/null && echo "$cs" > "$XDG_RUNTIME_DIR/kestrel-color-scheme"
+    fi
+    gtk_settings
+    # the portal's color-scheme (kestrel-notifyd --portal watches it)
+    echo "$1" > /run/kestrel/theme
+    echo "theme: $1" >&2
+}
+mpris() { # name method [args...]
+    n=$1; m=$2; shift 2
+    dbus-send --session --print-reply --dest="$n" /org/mpris/MediaPlayer2 "$m" "$@" 2>/dev/null
+}
+media() {
+    paused=/run/kestrel/media-paused
+    case "$1" in
+        pause)
+            : > "$paused"
+            for n in $(dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                    org.freedesktop.DBus.ListNames 2>/dev/null | grep -o 'org\.mpris\.MediaPlayer2\.[A-Za-z0-9._-]*'); do
+                if mpris "$n" org.freedesktop.DBus.Properties.Get string:org.mpris.MediaPlayer2.Player string:PlaybackStatus | grep -q Playing; then
+                    mpris "$n" org.mpris.MediaPlayer2.Player.Pause && echo "$n" >> "$paused"
+                fi
+            done ;;
+        play)
+            [ -f "$paused" ] && while IFS= read -r n; do mpris "$n" org.mpris.MediaPlayer2.Player.Play; done < "$paused"
+            rm -f "$paused" ;;
+    esac
+    echo "media: $1" >&2
+}
+# "!hook NAME": the hook runs on its own, without the FIFO and without input
+hook() {
+    case "$1" in ''|*[!a-z0-9-]*) echo "refused: !hook $1" >&2; return ;; esac
+    h=/opt/kestrel/tools/libexec/hooks/$1
+    if [ -f "$h" ] && [ -x "$h" ]; then "$h" </dev/null 3<&- & fi
+}
+# The nested desktop's compositor (KDE Plasma, GNOME) has its own Wayland socket and X display:
+# GNOME's shell writes them to $XDG_RUNTIME_DIR/nested-env; Plasma's shell (plasmashell) got
+# them in its start environment. Waits a little for a desktop still starting; false (the app is
+# not started) when there is none, so no app lands on Kestrel's own display over the desktop.
+nested_env() {
+    [ -n "$KESTREL_NESTED_SHELL" ] || return 0
+    found=
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if [ -n "$KESTREL_NESTED_WAYLAND" ]; then
+            if [ -f "$XDG_RUNTIME_DIR/nested-env" ]; then src="$XDG_RUNTIME_DIR/nested-env"; found=1; break; fi
+        else
+            pid=$(pgrep -x "$KESTREL_NESTED_SHELL" | head -1)
+            if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then src=; found=1; break; fi
+        fi
+        sleep 1
+    done
+    [ -n "$found" ] || { echo "no $KESTREL_NESTED_SHELL: not started" >&2; return 1; }
+    for v in WAYLAND_DISPLAY DISPLAY; do
+        if [ -n "$src" ]; then val=$(sed -n "s/^$v=//p" "$src" | head -1)
+        else val=$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$v=//p" | head -1); fi
+        case "$val" in ''|*[!A-Za-z0-9:._-]*) ;; *) export "$v=$val" ;; esac
+    done
+    return 0
+}
+# Chrome and Chromium (and their kin) draw their own title bar by default, with caption buttons of
+# their own next to Kestrel's bar (XFCE's one-window desktop: the compositor draws it, deco.rs). With
+# "Use system title bar and borders" on they ask for server-side decorations and draw none. Set where the
+# profile has no choice yet (a later choice in chrome://settings/appearance stays), also before the
+# browser first starts.
+if [ "$XDG_CURRENT_DESKTOP" = XFCE ]; then
+    [ -x /opt/kestrel/tools/bin/kestrel-chrome-prefs ] && /opt/kestrel/tools/bin/kestrel-chrome-prefs || true
+fi
+# XFCE's panel waits for the GTK file (its menu icons): write it before the first control line comes
+# (the app sends its mode once, so a launchd restart takes the last one it sent back up)
+if [ "$XDG_CURRENT_DESKTOP" = XFCE ]; then
+    case "$(head -c 16 /run/kestrel/decorations 2>/dev/null)" in
+        per-app) decorations per-app ;;
+        *) decorations desktop ;;
+    esac
+fi
+# GNOME: the buttons too, unless the user chose a layout of their own (GNOME's default is "appmenu:close")
+if [ "$XDG_CURRENT_DESKTOP" = GNOME ]; then
+    case "$(gsettings get org.gnome.desktop.wm.preferences button-layout 2>/dev/null)" in
+        "'appmenu:close'") decorations desktop ;;
+    esac
+fi
+
+# Touch-friendly controls. GSettings: the two keys GTK 3 on Wayland (also through the desktop
+# portal in XFCE) and GTK 4.18 read, written through the session's own bus; the previous state
+# (also "unset") is kept in a file and put back on off. drag-threshold is an int32: plain 16.
+touch_keys='org.gnome.desktop.interface overlay-scrolling
+org.gnome.desktop.peripherals.mouse drag-threshold'
+touch_val() {
+    case "$1 $2" in
+        'org.gnome.desktop.interface overlay-scrolling') echo false ;;
+        'org.gnome.desktop.peripherals.mouse drag-threshold') echo 16 ;;
+    esac
+}
+touch_has_key() { gsettings list-keys "$1" 2>/dev/null </dev/null | grep -qx "$2"; }
+# prints unset, set, or nothing when this cannot be told (a tool that fails tells nothing: the next one is tried)
+touch_user_state() {
+    if command -v dconf >/dev/null 2>&1; then
+        if out=$(dconf read "/$(printf %s "$1" | tr . /)/$2" 2>/dev/null </dev/null); then
+            if [ -z "$out" ]; then echo unset; else echo set; fi
+            return 0
+        fi
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if out=$(python3 -c 'import sys
+from gi.repository import Gio
+print("unset" if Gio.Settings.new(sys.argv[1]).get_user_value(sys.argv[2]) is None else "set")' "$1" "$2" 2>/dev/null </dev/null) && [ -n "$out" ]; then
+            echo "$out"
+        fi
+    fi
+    return 0
+}
+# The system's own packages before Flatpak and Snap in GNOME Software (the source it picks on an app's page): Flatpak
+# apps get no GPU on Kestrel (their runtime's Mesa has no driver for it, kestrel-bwrap). Set once per user, only while
+# the person has no value of their own; the mark keeps a later change of theirs (also back to the default). GNOME
+# Software's schema not installed yet: tried again at the next start. Discover needs nothing: its default source is
+# already the system's (discoverrc [ResourcesModel] currentApplicationBackend=packagekit-backend).
+native_first() {
+    mark="${XDG_STATE_HOME:-$HOME/.local/state}/kestrel/native-first"
+    [ -e "$mark" ] && return 0
+    command -v gsettings >/dev/null 2>&1 || return 0
+    touch_has_key org.gnome.software packaging-format-preference || return 0
+    case $(touch_user_state org.gnome.software packaging-format-preference) in
+        unset) # 'deb' (Debian, Ubuntu) and 'rpm' (Fedora's "RPM": GNOME Software compares without case)
+            gsettings set org.gnome.software packaging-format-preference "['deb', 'rpm', 'flatpak', 'snap']" </dev/null 2>/dev/null || return 0 ;;
+        set) ;;          # the person's own value
+        *) return 0 ;;   # cannot be told: the next start tries again
+    esac
+    mkdir -p "${mark%/*}" && : > "$mark"
+}
+# State file, one line per key: "<schema> <key> unset|value <text>"; "# applied" after the first set (a
+# repeat of on sees a value that is not ours as the person's and leaves it: "<schema> <key> changed").
+touch_gsettings() {
+    tdir="${XDG_STATE_HOME:-$HOME/.local/state}/kestrel"
+    tf="$tdir/touch-friendly.prev"
+    case "$1" in
+        on)
+            if [ ! -f "$tf" ]; then
+                mkdir -p "$tdir" || return
+                : > "$tf.tmp"
+                printf '%s\n' "$touch_keys" | while read -r s k; do
+                    touch_has_key "$s" "$k" || { echo "touch: no $s $k" >&2; continue; }
+                    cur=$(gsettings get "$s" "$k" </dev/null 2>/dev/null) || { echo "touch: cannot read $s $k" >&2; continue; }
+                    st=$(touch_user_state "$s" "$k")
+                    if [ "$st" = unset ]; then
+                        echo "$s $k unset" >> "$tf.tmp"
+                    else
+                        [ -n "$st" ] || echo "touch: cannot tell unset from default for $k" >&2
+                        echo "$s $k value $cur" >> "$tf.tmp"
+                    fi
+                done
+                mv -f "$tf.tmp" "$tf"
+            fi
+            applied=
+            grep -qx '# applied' "$tf" 2>/dev/null && applied=1
+            printf '%s\n' "$touch_keys" | while read -r s k; do
+                touch_has_key "$s" "$k" || continue
+                grep -q "^$s $k " "$tf" 2>/dev/null || continue
+                v=$(touch_val "$s" "$k")
+                cur=$(gsettings get "$s" "$k" </dev/null 2>/dev/null) || continue
+                [ "$cur" = "$v" ] && continue
+                if [ -n "$applied" ]; then
+                    # set by us before and not ours now: the person's value stays
+                    grep -qx "$s $k changed" "$tf" || { echo "$s $k changed" >> "$tf"; echo "touch: $k changed by hand, left" >&2; }
+                    continue
+                fi
+                gsettings set "$s" "$k" "$v" </dev/null 2>/dev/null || echo "touch: cannot set $s $k" >&2
+            done
+            [ -n "$applied" ] || echo '# applied' >> "$tf" ;;
+        off)
+            [ -f "$tf" ] || return 0
+            keep="$tf.keep"
+            : > "$keep"
+            while read -r s k kind text; do
+                case "$s" in ''|'#'*) continue ;; esac
+                [ "$kind" = changed ] && continue
+                if grep -qx "$s $k changed" "$tf"; then echo "touch: $k was changed by hand, left" >&2; continue; fi
+                # the bus does not answer: the line stays for the next off
+                cur=$(gsettings get "$s" "$k" </dev/null 2>/dev/null) || { echo "$s $k $kind $text" >> "$keep"; continue; }
+                [ "$cur" = "$(touch_val "$s" "$k")" ] || { echo "touch: $k is not ours any more, left" >&2; continue; }
+                case "$kind" in
+                    unset) gsettings reset "$s" "$k" </dev/null 2>/dev/null ;;
+                    value) gsettings set "$s" "$k" "$text" </dev/null 2>/dev/null ;;
+                    *) true ;;
+                esac || { echo "touch: cannot restore $s $k" >&2; echo "$s $k $kind $text" >> "$keep"; }
+            done < "$tf"
+            if [ -s "$keep" ]; then mv -f "$keep" "$tf"; else rm -f "$keep" "$tf"; fi ;;
+    esac
+}
+# gtk.css blocks (GTK 3's min-width is the content box: smaller numbers for the same size)
+css_begin='/* kestrel touch-friendly: begin */'
+css_end='/* kestrel touch-friendly: end */'
+css_body() {
+    if [ "$1" = 3 ]; then
+        echo 'scrollbar slider { min-width: 11px; min-height: 11px; }'
+        echo 'headerbar button.titlebutton { min-width: 34px; min-height: 32px; }'
+    else
+        echo 'scrollbar slider { min-width: 14px; min-height: 14px; }'
+        echo 'headerbar button.titlebutton, windowcontrols button { min-width: 40px; min-height: 40px; }'
+    fi
+}
+# begin and end lines alternate, begin first, and the file does not end inside a block
+css_ordered() {
+    awk '/^\/\* kestrel touch-friendly: begin( nl)? \*\/$/ { if (open) bad = 1; open = 1; next }
+         /^\/\* kestrel touch-friendly: end \*\/$/ { if (!open) bad = 1; open = 0; next }
+         END { exit (bad || open) ? 1 : 0 }' "$1"
+}
+css_blocks() { grep -c -e '^/\* kestrel touch-friendly: begin \*/$' -e '^/\* kestrel touch-friendly: begin nl \*/$' "$1"; }
+css_one() { # version on|off
+    orig="$HOME/.config/gtk-$1.0/gtk.css"; f=$orig; link=
+    if [ -L "$orig" ]; then
+        link=1; f=$(readlink -f "$orig")
+        [ -n "$f" ] || { echo "touch: cannot resolve $orig" >&2; return; }
+    fi
+    if [ ! -e "$f" ]; then
+        [ "$2" = on ] || return 0
+        mkdir -p "$(dirname "$f")" || { echo "touch: cannot create $f" >&2; return; }
+    fi
+    tmp="$f.kestrel-tmp"
+    nb=0; removed=
+    if [ -f "$f" ]; then
+        css_ordered "$f" || { echo "touch: unbalanced block in $f, left alone" >&2; return; }
+        nb=$(css_blocks "$f")
+    fi
+    if [ "$nb" -gt 0 ]; then
+        removed=1
+        sed -e '/^\/\* kestrel touch-friendly: begin\( nl\)\? \*\/$/,/^\/\* kestrel touch-friendly: end \*\/$/d' "$f" > "$tmp" || { rm -f "$tmp"; return; }
+        # the newline the block's begin line recorded as ours goes with it (block last in the file)
+        if grep -q -x -F '/* kestrel touch-friendly: begin nl */' "$f" && [ "$(tail -n1 "$f")" = "$css_end" ]; then
+            head -c -1 "$tmp" > "$tmp.2" && mv -f "$tmp.2" "$tmp"
+        fi
+    elif [ -f "$f" ]; then
+        # no block: nothing to remove on off (a file is deleted only when removing our block empties it)
+        [ "$2" = off ] && return 0
+        cp -p "$f" "$tmp" || { rm -f "$tmp"; return; }
+    else
+        : > "$tmp"
+    fi
+    if [ "$2" = on ]; then
+        {
+            mark=$css_begin
+            if [ -s "$tmp" ] && [ -n "$(tail -c1 "$tmp")" ]; then printf '\n'; mark='/* kestrel touch-friendly: begin nl */'; fi
+            echo "$mark"; css_body "$1"; echo "$css_end"
+        } >> "$tmp"
+    elif [ -n "$removed" ] && ! grep -q '[^[:space:]]' "$tmp" && [ -z "$link" ]; then
+        rm -f "$tmp" "$f"; rmdir "$(dirname "$orig")" 2>/dev/null; return 0
+    fi
+    [ -f "$f" ] && chmod --reference="$f" "$tmp" 2>/dev/null
+    mv -f "$tmp" "$f" || { rm -f "$tmp"; echo "touch: cannot write $f" >&2; }
+}
+touch_css() { css_one 3 "$1"; css_one 4 "$1"; }
+touch_friendly() {
+    case "$1" in on) touch=1 ;; off) touch=0 ;; *) return ;; esac
+    # kept beside "decorations": a restart of this script takes the last setting back up
+    if [ "$touch" = 1 ]; then echo 1; else echo 0; fi > /run/kestrel/touch 2>/dev/null
+    gtk_settings
+    touch_gsettings "$1"
+    touch_css "$1"
+    echo "touch: $1" >&2
+}
+case "$(head -c 1 /run/kestrel/touch 2>/dev/null)" in 1) touch_friendly on ;; esac
+
+# The pointer's theme and size for the app's trackpad mode: "<theme> <size>" in
+# $XDG_RUNTIME_DIR/cursor, rewritten (temp file, rename) only when they change. Read once now, then
+# when the desktop's own setting changes: a watcher per desktop (xfconf and gsettings print a line
+# per change; KDE's file is looked at by mtime every 3 s, there is no inotifywait in the images).
+# The two functions are kept as text: this shell runs them (the first report), and the watcher is a
+# fresh shell under setsid, so that it is a process group of its own that the EXIT trap ends whole.
+cursor_src=$(cat <<'CURSOR_EOF'
+cursor_report() {
+    t=; z=
+    case "$XDG_CURRENT_DESKTOP" in
+        XFCE)
+            t=$(xfconf-query -c xsettings -p /Gtk/CursorThemeName 2>/dev/null)
+            z=$(xfconf-query -c xsettings -p /Gtk/CursorThemeSize 2>/dev/null) ;;
+        KDE)
+            t=$(kreadconfig6 --file kcminputrc --group Mouse --key cursorTheme 2>/dev/null)
+            z=$(kreadconfig6 --file kcminputrc --group Mouse --key cursorSize 2>/dev/null) ;;
+        *)
+            t=$(gsettings get org.gnome.desktop.interface cursor-theme 2>/dev/null | tr -d "'")
+            z=$(gsettings get org.gnome.desktop.interface cursor-size 2>/dev/null) ;;
+    esac
+    t=$(printf %s "$t" | tr -cd 'A-Za-z0-9._ -')
+    z=$(printf %s "$z" | tr -cd '0-9')
+    [ -n "$t" ] || t=$(printf %s "$XCURSOR_THEME" | tr -cd 'A-Za-z0-9._ -')
+    [ -n "$z" ] && [ "$z" != 0 ] || z=$(printf %s "$XCURSOR_SIZE" | tr -cd '0-9')
+    [ -n "$t" ] || t=default
+    [ -n "$z" ] && [ "$z" != 0 ] || z=24
+    [ "$t $z" = "$(cat "$XDG_RUNTIME_DIR/cursor" 2>/dev/null)" ] && return 0
+    echo "$t $z" > "$XDG_RUNTIME_DIR/cursor.tmp" && mv -f "$XDG_RUNTIME_DIR/cursor.tmp" "$XDG_RUNTIME_DIR/cursor"
+}
+cursor_watch() {
+    case "$XDG_CURRENT_DESKTOP" in
+        XFCE) xfconf-query -c xsettings -m 2>/dev/null ;;
+        KDE)
+            f="$HOME/.config/kcminputrc"; m=$(stat -c %Y "$f" 2>/dev/null)
+            while kill -0 "$1" 2>/dev/null; do
+                sleep 3
+                n=$(stat -c %Y "$f" 2>/dev/null)
+                [ "$n" != "$m" ] && { m=$n; echo changed; }
+            done ;;
+        *) gsettings monitor org.gnome.desktop.interface 2>/dev/null ;;
+    esac | while IFS= read -r _; do cursor_report; done
+}
+CURSOR_EOF
+)
+eval "$cursor_src"
+cursor_report
+native_first
+# the watcher does not keep the FIFO (3) open
+setsid sh -c "$cursor_src"'
+cursor_watch "$1"' sh $$ 3<&- &
+cursor_watcher=$!
+# the watcher, its monitor and their children (its process group) end with this script
+trap 'kill -s TERM -- "-$cursor_watcher" 2>/dev/null || { pkill -P "$cursor_watcher" 2>/dev/null; kill "$cursor_watcher" 2>/dev/null; }' EXIT
+trap 'exit 0' TERM INT HUP
+
+while IFS= read -r id <&3; do
+    case "$id" in
+        '!decorations per-app'|'!decorations desktop') decorations "${id#!decorations }"; continue ;;
+        '!media pause'|'!media play') media "${id#!media }"; continue ;;
+        '!touch on'|'!touch off') touch_friendly "${id#!touch }"; continue ;;
+        '!theme dark'|'!theme light') theme "${id#!theme }"; continue ;;
+        '!hook '*) hook "${id#!hook }"; continue ;;
+        ''|.*|*/*|*[!A-Za-z0-9._+-]*) echo "refused: $id" >&2; continue ;;
+    esac
+    f=
+    # the folders the app's launcher lists (GuestApps.kt), Flatpak's and Snap's exports too
+    for d in "$HOME/.local/share/applications" /usr/local/share/applications /usr/share/applications \
+             "$HOME/.local/share/flatpak/exports/share/applications" /var/lib/flatpak/exports/share/applications \
+             /var/lib/snapd/desktop/applications; do
+        if [ -f "$d/$id.desktop" ]; then f="$d/$id.desktop"; break; fi
+    done
+    if [ -z "$f" ]; then echo "no such app: $id" >&2; continue; fi
+    entry() { sed -n '/^\[Desktop Entry\]/,/^\[/{s/^'"$1"'=//p}' "$f" | head -1; }
+    # field codes (%f %U ...) dropped: nothing is opened, the app just starts
+    cmd=$(entry Exec | sed -e 's/ *%[fFuUdDnNickvm]//g' -e 's/%%/%/g')
+    [ -n "$cmd" ] || { echo "no Exec in $f" >&2; continue; }
+    if [ "$(entry Terminal)" = true ]; then
+        case "$XDG_CURRENT_DESKTOP" in KDE) cmd="konsole -e $cmd" ;; GNOME) cmd="kgx -- $cmd" ;; *) cmd="xfce4-terminal -x $cmd" ;; esac
+    fi
+    echo "launch $id: $cmd" >&2
+    # Android's current language (it may have changed since the session started); the time
+    # zone is /etc/localtime, which the app keeps current
+    lang=$(head -c 64 /run/kestrel/lang 2>/dev/null | tr -cd 'A-Za-z0-9_.@-')
+    # a full desktop (KDE Plasma, GNOME) runs its own compositor nested in Kestrel's: apps go
+    # to it, with the Wayland socket and X display its shell got
+    nested_env || continue
+    # double fork: the app is reparented to kestrel-init, which reaps it
+    ( [ -n "$lang" ] && export LANG="$lang"; setsid sh -c "exec $cmd" </dev/null >/dev/null 2>&1 & )
+done

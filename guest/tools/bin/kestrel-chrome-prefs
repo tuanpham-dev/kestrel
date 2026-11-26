@@ -1,0 +1,57 @@
+#!/bin/sh
+# kestrel-chrome-prefs: turns on "Use system title bar and borders" for Chrome and Chromium where the
+# profile has no choice yet (a later choice in chrome://settings/appearance stays). Their own title bar
+# has no minimise, maximise or close buttons here (Plasma) or repeats Kestrel's bar (XFCE's one-window
+# desktop); with the system's one, the window manager draws the frame.
+# Run by kestrel-plasma and kestrel-launchd at the session's start, also before the browser first starts.
+# Acts only for a browser that is installed or has a profile, never while it runs (it rewrites the
+# file on exit), and changes nothing it is not sure about.
+for d in google-chrome chromium; do
+    cfg=${XDG_CONFIG_HOME:-$HOME/.config}
+    found=
+    for b in /usr/bin/$d /usr/local/bin/$d /opt/google/chrome/chrome /usr/lib/chromium/chromium /usr/lib64/chromium-browser/chromium-browser; do
+        case "$d:$b" in google-chrome:*chromium*|chromium:*google*) continue ;; esac
+        [ -e "$b" ] && found=1
+    done
+    [ -d "$cfg/$d" ] && found=1
+    [ -n "$found" ] || continue
+    running=
+    for c in /proc/[0-9]*/comm; do
+        read -r name < "$c" 2>/dev/null || continue
+        case "$name" in chrome|chromium|chromium-browse) running=1; break ;; esac
+    done
+    [ -z "$running" ] || continue
+    python3 -I - "$cfg/$d/Default/Preferences" <<'PY' || true
+import json, os, sys
+p = sys.argv[1]
+try:
+    data = json.load(open(p))
+    mode = os.stat(p).st_mode & 0o777
+except FileNotFoundError:
+    data, mode = {}, 0o600
+except Exception:
+    sys.exit()  # unreadable: the browser's own to repair
+if not isinstance(data, dict):
+    sys.exit()
+b = data.setdefault("browser", {})
+if not isinstance(b, dict) or "custom_chrome_frame" in b:
+    sys.exit()
+b["custom_chrome_frame"] = False
+d = os.path.dirname(p)
+os.makedirs(os.path.dirname(d), mode=0o700, exist_ok=True)
+os.makedirs(d, mode=0o700, exist_ok=True)
+tmp = p + ".kestrel"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, separators=(",", ":"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, p)
+except BaseException:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+PY
+done

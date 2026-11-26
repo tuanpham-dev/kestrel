@@ -1,0 +1,2060 @@
+#!/usr/bin/python3
+# Kestrel's Touch shell: the session for a touch screen, one app at a
+# time. Started by kestrel-init when the shell switch is on (services/52-kestrel-shell), with
+# XFCE (it replaces the panel and the desktop), and with KDE Plasma or GNOME (it is the launcher
+# of their apps).
+#
+#   - Home: a status bar (system name, date, time), the clock, Recent (the last used apps and how
+#     long ago), All apps (category chips, search) and a bottom bar: Home, Apps (with the count of
+#     open apps), Close
+#   - Apps: the open apps as cards with a preview (a screen capture taken while the app was in
+#     front, wlr-screencopy; the app's icon on a tinted card when the compositor offers none), the
+#     one in front marked, a close control on each card and Close all
+#   - an app in front fills the area between the bars; on a phone, with Android's keyboard up, the
+#     bottom bar folds into the status bar (the app keeps its height)
+#
+# Looks: Kestrel (XFCE), Breeze (KDE Plasma), Adwaita (GNOME) from KESTREL_SHELL_LOOK = kestrel|kde|gnome,
+# light or dark from KESTREL_THEME, the system's name from KESTREL_SYSTEM_NAME. The Android side
+# says whether the keyboard is up in /run/kestrel/ime ("1" or "0").
+#
+# GTK 4 with gtk4-layer-shell for the bars and the screens; the running apps come from
+# wlr-foreign-toplevel-management and their previews from wlr-screencopy over a second Wayland
+# connection of the shell's own (a small client of the wire protocol below: no other Python
+# Wayland binding is needed).
+
+import ctypes
+import json
+import math
+import mmap
+import os
+import socket
+import struct
+import sys
+import time
+import traceback
+from string import Template
+
+# ---- the bottom-edge swipe: no GTK in it, so --selftest runs anywhere ----
+HOME_PX = 72  # a swipe up at least this far, lifted: Home
+CLAIM_PX = 16  # up this far the swipe takes the touch from the button under it (the edge strip's tap slop, EDGE_TAP_PX)
+APPS_PX = 48  # up at least this far and then still...
+REST_PX = 8  # ...within this many px...
+REST_MS = 300  # ...for this long: the Apps switcher
+
+
+class EdgeSwipe:
+    """One swipe up from the bottom edge. `update` gets the finger's offset (dy, negative is up) and a time in ms; it
+    returns what the caller does: "claim" (the travel passed CLAIM_PX: take the touch from the button under it), "arm"
+    (past APPS_PX and the finger moved: (re)start a REST_MS timer that calls `poll`), "disarm" (back under APPS_PX:
+    stop that timer). `poll` returns "apps" once; `end` returns "home"; `cancel` drops the gesture."""
+
+    def __init__(self):
+        self.begin(False)
+
+    def begin(self, enabled=True):
+        self.on = enabled  # False: the keyboard is up, or the gesture is not ours
+        self.claimed = False
+        self.fired = False
+        self.at = None  # (up px, ms) where the finger last moved more than REST_PX
+
+    def update(self, dy, t):
+        up = -dy
+        out = []
+        if not self.on or self.fired:
+            return out
+        if up >= CLAIM_PX and not self.claimed:
+            self.claimed = True
+            out.append("claim")
+        if up < APPS_PX:
+            if self.at is not None:
+                self.at = None
+                out.append("disarm")
+            return out
+        if self.at is None or abs(up - self.at[0]) > REST_PX:
+            self.at = (up, t)
+            out.append("arm")
+        return out
+
+    def poll(self, t):
+        if self.on and not self.fired and self.at is not None and t - self.at[1] >= REST_MS:
+            self.fired = True
+            return "apps"
+        return None
+
+    def cancel(self):
+        self.on = False
+        self.at = None
+
+    def end(self, dy, t):
+        ours = self.on and not self.fired
+        self.on = False
+        return "home" if ours and -dy >= HOME_PX else None
+
+
+def selftest():
+    """The edge swipe without a screen: 150 px is Home, 80 px and a rest is Apps, 30 px is nothing."""
+    s = EdgeSwipe()
+    s.begin()
+    for i, dy in enumerate((-20, -50, -90, -130, -150)):  # a quick swipe: never rests
+        s.update(dy, i * 20)
+        assert s.poll(i * 20 + 20) is None
+    assert s.end(-150, 100) == "home", "150 px: Home"
+    s.begin()
+    ev = s.update(-30, 0) + s.update(-80, 100)
+    assert ev == ["claim", "arm"], ev
+    assert s.update(-82, 200) == [] and s.poll(250) is None, "within 8 px but not yet 300 ms"
+    assert s.poll(400) == "apps", "80 px and a rest: Apps"
+    assert s.poll(900) is None and s.end(-80, 1000) is None, "once, and the end adds nothing"
+    s.begin()
+    assert s.update(-10, 0) == [] and s.update(-30, 10) == ["claim"], "the touch is ours from 16 px, so no button click"
+    assert s.poll(900) is None and s.end(-30, 1000) is None, "30 px: nothing"
+    s.begin()
+    s.update(-60, 0)
+    assert s.update(-20, 100) == ["disarm"] and s.poll(900) is None and s.end(-20, 1000) is None, "dropped back under 48 px: no Apps"
+    s.begin()
+    s.update(-60, 0)
+    assert s.update(-20, 100) == ["disarm"] and s.update(-60, 1100) == ["arm"] and s.poll(1500) == "apps", "rising again re-arms"
+    s.begin()
+    s.update(-60, 0)
+    s.cancel()
+    assert s.poll(900) is None and s.update(-100, 950) == [] and s.end(-150, 960) is None, "cancel: nothing more"
+    s.begin()
+    s.update(-60, 0)
+    assert s.update(-100, 50) == ["arm"] and s.poll(340) is None and s.poll(350) == "apps", "moving restarts the rest"
+    s.begin(False)
+    assert s.update(-150, 0) == [] and s.end(-150, 10) is None, "the keyboard is up: nothing"
+    s.begin()
+    assert s.end(-72, 10) == "home" and s.end(-71, 10) is None
+    print("kestrel-shell: selftest ok")
+
+
+if "--selftest" in sys.argv[1:]:
+    selftest()
+    sys.exit(0)
+
+# gtk4-layer-shell must be loaded before libwayland-client (its documented requirement for
+# language bindings)
+try:
+    ctypes.CDLL("libgtk4-layer-shell.so.0")
+except OSError as e:
+    print(f"kestrel-shell: gtk4-layer-shell is not installed ({e})", file=sys.stderr)
+    sys.exit(1)
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
+from gi.repository import Gtk4LayerShell as Layer  # noqa: E402
+
+if "--check" in sys.argv[1:]:
+    sys.exit(0)  # the start check (kestrel-desktopd, the app's installer): everything above loaded
+
+# ---- looks -----------------------------------------------------------------------------------
+# The colour tokens (the touch home and its .look-kde / .look-gnome
+# blocks): Kestrel's own tokens are the canvas's k-dark (true black) and k-light.
+
+KESTREL = {
+    "dark": dict(bg="#000000", bg2="#000000", surface="#171719", surface2="#252427", sel="#333236", line="#2E2D31",
+                 line2="#5E5D62", text="#E7EDF2", text2="#C9D3DB", muted="#9AA8B4", disabled="#7C8994",
+                 accent="#F08A3C", onaccent="#1A1006"),
+    "light": dict(bg="#F5F7F9", bg2="#E9EDF1", surface="#FFFFFF", surface2="#EEF2F5", sel="#DCE3EA", line="#D5DDE4",
+                  line2="#8D99A4", text="#16202A", text2="#33414E", muted="#56636F", disabled="#6B7782",
+                  accent="#F08A3C", onaccent="#1A1006"),
+}
+KDE = {
+    "dark": dict(bg="#1E2124", bg2="#17191B", surface="#2A2E32", surface2="#31363B", line="#3B4045", line2="#5D646B",
+                 text="#EFF0F1", text2="#DADDE0", muted="#A9AFB4", accent="#3DAEE9", onaccent="#0C1F2A", sel="#31363B"),
+    "light": dict(bg="#EFF0F1", bg2="#E3E5E7", surface="#FFFFFF", surface2="#F3F4F5", line="#D1D5D9", line2="#8D959C",
+                  text="#232629", text2="#31363B", muted="#5D6268", accent="#2E86C1", onaccent="#FFFFFF", sel="#DDE3E8"),
+}
+GNOME = {
+    "dark": dict(bg="#222226", bg2="#1A1A1D", surface="#303034", surface2="#38383D", line="#3E3E44", line2="#66666E",
+                 text="#F6F5F4", text2="#E0DEDC", muted="#B3B1B7", accent="#1C71D8", onaccent="#FFFFFF", sel="#38383D"),
+    "light": dict(bg="#FAFAFA", bg2="#EBEBED", surface="#FFFFFF", surface2="#F2F2F3", line="#DEDDDA", line2="#95939A",
+                  text="#241F31", text2="#3D3846", muted="#5E5C64", accent="#1C71D8", onaccent="#FFFFFF", sel="#E4E4E7"),
+}
+FONTS = {
+    "kestrel": ('Inter, "Noto Sans", sans-serif', '"Space Grotesk", Inter, "Noto Sans", sans-serif', 20),
+    "kde": ('"Noto Sans", sans-serif', '"Noto Sans", sans-serif', 8),
+    "gnome": ('Cantarell, "Noto Sans", sans-serif', 'Cantarell, "Noto Sans", sans-serif', 14),
+}
+
+LOOK = os.environ.get("KESTREL_SHELL_LOOK", "kestrel")
+if LOOK not in FONTS:
+    LOOK = "kestrel"
+THEME = "light" if os.environ.get("KESTREL_THEME") == "light" else "dark"
+
+
+def tokens():
+    t = dict(KESTREL[THEME])  # the desktop looks keep the canvas's disabled colour
+    t.update({"kestrel": {}, "kde": KDE[THEME], "gnome": GNOME[THEME]}[LOOK])
+    t["font"], t["head"], t["r"] = FONTS[LOOK]
+    t["pressed"] = "rgba(128, 128, 128, 0.22)"
+    return t
+
+
+TILE_SIZES = (24, 26, 32, 36, 44, 48, 56, 64)
+CSS = Template("""
+* { font-family: $font; }
+window.ks-home { background: $bg; color: $text; }
+window.ks-bar { color: $text; }
+window.ks-bar.m-home { background: $bg; }
+window.ks-bar.m-switcher, window.ks-bar.m-app { background: $bg2; }
+window.ks-bar.nav-home { background: $bg; border-top: 1px solid $line; }
+window.ks-bar.nav-switcher { background: $bg2; border-top: 1px solid $line; }
+window.ks-bar.nav-app { background: $bg2; border-top: 1px solid $surface2; }
+window.ks-switcher { background: $bg2; color: $text; }
+flowboxchild { padding: 0; margin: 0; outline: none; background: none; }
+label { color: $text; }
+label.muted { color: $muted; }
+label.ks-status { font-size: 13px; color: $muted; }
+label.ks-clock { font: 600 72px $head; letter-spacing: -1px; }
+label.ks-date { font-size: 16px; color: $muted; }
+label.ks-section { font: 600 13px $font; letter-spacing: 0.6px; color: $muted; }
+label.ks-letter { color: $text; }
+label.ks-name { font: 600 15px $font; }
+label.ks-sub { font-size: 12px; color: $muted; }
+label.ks-appname { font-size: 13px; }
+label.ks-h1 { font: 600 30px $head; }
+label.ks-h1 .count { color: $muted; }
+label.ks-empty { font-size: 17px; color: $muted; }
+label.ks-hdrname { font: 600 13px $font; }
+label.ks-hdrtitle { font-size: 13px; color: $muted; }
+label.ks-badge { min-width: 22px; min-height: 22px; border-radius: 12px; background: $accent; color: $onaccent;
+                 font: 700 12px $font; padding: 0 6px; }
+label.ks-pill { min-height: 20px; border-radius: 10px; background: $accent; color: $onaccent; font: 700 12px $font; padding: 0 8px; }
+
+button.ks-btn { background: none; border: 1px solid transparent; box-shadow: none; outline: none; padding: 0; margin: 0;
+                min-height: 0; min-width: 0; color: $text; text-shadow: none; }
+button.ks-btn:active { background: $pressed; }
+button.ks-dock { min-height: 50px; min-width: 148px; padding: 0 20px; border-radius: 26px; font: 600 15px $font; }
+button.ks-dock.on { background: $surface; }
+button.ks-dock.off { border: 1px dashed $line2; color: $disabled; }
+button.ks-dock.off label { color: $disabled; }
+button.ks-dock-s { min-height: 42px; min-width: 130px; padding: 0 18px; border-radius: 22px; font: 600 14px $font; }
+button.ks-dock-s.on { background: $surface2; }
+.phone-nav button.ks-dock-s { min-width: 88px; padding: 0 10px; }
+button.ks-dock-s.off { color: $disabled; }
+button.ks-dock-s.off label { color: $disabled; }
+label.ks-badge-s { min-width: 20px; min-height: 20px; border-radius: 10px; background: $accent; color: $onaccent;
+                   font: 700 12px $font; padding: 0 6px; }
+button.ks-tab { min-height: 54px; padding: 0; border-radius: 12px; }
+button.ks-tab label.tab { font: 600 12px $font; }
+button.ks-tab.off label.tab { color: $disabled; }
+box.ks-tabpill { min-width: 64px; min-height: 32px; border-radius: 16px; border: 1px solid transparent; }
+box.ks-tabpill.on { background: $sel; }
+box.ks-tabpill.off { border: 1px dashed $line2; }
+label.ks-tabbadge { min-width: 18px; min-height: 18px; border-radius: 9px; background: $accent; color: $onaccent;
+                    font: 700 12px $font; padding: 0 5px; }
+button.ks-round { min-width: 44px; min-height: 44px; border-radius: 22px; padding: 0; }
+button.ks-round.filled { background: $surface2; }
+button.ks-round-s { min-width: 36px; min-height: 36px; border-radius: 18px; padding: 0; }
+/* nearly clear, not none: a surface GTK has nothing to draw on gets no buffer, and the compositor
+   hit-tests only what is drawn (the strip then takes no touches) */
+window.ks-edge, window.ks-edge * { background: rgba(0, 0, 0, 0.01); border: none; box-shadow: none; }
+window.ks-pan, window.ks-pan * { background: none; }
+box.ks-panbar { background: $accent; border-radius: 2px; opacity: 0.9; }
+button.ks-closeall { min-height: 42px; padding: 0 20px; border-radius: 22px; border: 1px solid $line2; font: 600 14px $font; }
+button.ks-closeall:disabled { border: 1px dashed $line2; color: $disabled; }
+button.ks-closeall:disabled label { color: $disabled; }
+button.ks-chip { min-height: 42px; padding: 0 16px; border-radius: 22px; border: 1px solid $line; font: 600 14px $font; }
+button.ks-chip.on { background: $accent; border-color: $accent; }
+button.ks-chip.on label { color: $onaccent; }
+button.ks-rcard { min-height: 70px; padding: 12px; border-radius: ${r}px; background: $surface; border: 1px solid $line; }
+button.ks-rcard.running { border-color: $accent; }
+button.ks-rcard-p { min-height: 86px; padding: 10px 4px; border-radius: 16px; background: $surface; border: 1px solid $line; }
+button.ks-rcard-p.running { border-color: $accent; }
+button.ks-app { padding: 8px 4px; }
+.phone button.ks-app { padding: 4px 0; }
+.phone label.ks-appname { font-size: 12px; }
+
+box.ks-search { border-radius: 26px; background: $surface; border: 1px solid $line; padding: 0 18px; }
+.phone box.ks-search { padding: 0 16px; }
+entry.ks-entry, entry.ks-entry text { background: none; border: none; box-shadow: none; outline: none; color: $text;
+                                      min-height: 50px; padding: 0; font-size: 16px; }
+entry.ks-entry placeholder, entry.ks-entry text placeholder { color: $muted; opacity: 1; }
+box.tile { background: $surface; border: 1px solid $line; }
+box.tile.in-card { background: $surface2; }
+box.tile.round { border-radius: 99px; }
+box.ks-card { border-radius: 18px; border: 1px solid $line; background: $surface; }
+box.ks-preview { border-radius: 18px; border: 1px solid $line; background: $surface; overflow: hidden;
+                 box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35); }
+box.ks-preview.p { border-radius: 0; border: none; box-shadow: none; }
+box.ks-pbar { background: $surface2; }
+box.ks-fallback { background: $surface2; }
+label.ks-ptitle { font-size: 13px; color: $text2; }
+box.tint0, box.tile.tint0 { background: rgba(230, 106, 44, 0.30); } box.tint1, box.tile.tint1 { background: rgba(76, 139, 245, 0.30); }
+box.tint2, box.tile.tint2 { background: rgba(40, 120, 168, 0.30); } box.tint3, box.tile.tint3 { background: rgba(62, 124, 201, 0.30); }
+box.tint4, box.tile.tint4 { background: rgba(107, 63, 160, 0.34); } box.tint5, box.tile.tint5 { background: rgba(154, 116, 20, 0.34); }
+box.tint6, box.tile.tint6 { background: rgba(180, 96, 15, 0.32); } box.tint7, box.tile.tint7 { background: rgba(92, 107, 120, 0.34); }
+scrolledwindow, scrolledwindow viewport { background: none; }
+undershoot, overshoot { background: none; }
+""")
+
+
+def build_css():
+    t = tokens()
+    css = CSS.substitute(t)
+    for s in TILE_SIZES:
+        # the tile rounding: tablet r*size/72+6, phone 30 %
+        css += f"box.tile-{s} {{ border-radius: {round(t['r'] * s / 72 + 6)}px; }}\n.phone box.tile-{s} {{ border-radius: {round(s * 0.3)}px; }}\n"
+    return css.encode()
+
+
+# ---- icons of the shell (stroke glyphs, in the text colour of where they are) -----
+
+GLYPHS = {
+    "home": '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>',
+    "apps": '<rect x="3" y="5" width="8" height="14" rx="2"/><rect x="13" y="5" width="8" height="14" rx="2"/>',
+    "close": '<path d="M6 6l12 12M18 6L6 18"/>',
+    "search": '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+    "fullscreen": '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+    "unfullscreen": '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
+}
+_icon_dir = None
+
+
+def glyph(name, size, color, width=2):
+    """An icon of GLYPHS drawn in `color` (an SVG file in the user's cache, loaded as an icon)."""
+    global _icon_dir
+    if _icon_dir is None:
+        _icon_dir = os.path.join(GLib.get_user_cache_dir(), "kestrel-shell")
+        os.makedirs(_icon_dir, exist_ok=True)
+    path = os.path.join(_icon_dir, f"{name}-{color.lstrip('#')}-{width}.svg")
+    if not os.path.exists(path):
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" '
+               f'stroke="{color}" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round">{GLYPHS[name]}</svg>')
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write(svg)
+        os.replace(tmp, path)
+    mons = Gdk.Display.get_default().get_monitors()
+    scale = max([mons.get_item(i).get_scale_factor() for i in range(mons.get_n_items())] or [1])
+    img = Gtk.Image.new_from_paintable(Gtk.IconPaintable.new_for_file(Gio.File.new_for_path(path), size, scale))
+    img.set_pixel_size(size)
+    return img
+
+
+# ---- wlr-foreign-toplevel and wlr-screencopy over the Wayland wire protocol ----------------------
+
+ST_MAXIMIZED, ST_MINIMIZED, ST_ACTIVATED, ST_FULLSCREEN = 0, 1, 2, 3
+
+
+def wl_string(s):
+    b = s.encode() + b"\0"
+    return struct.pack("<I", len(b)) + b + b"\0" * (-len(b) % 4)
+
+
+class Toplevel:
+    def __init__(self, oid):
+        self.id = oid
+        self.title = ""
+        self.app_id = ""
+        self.states = set()
+        self.pending = {}
+
+
+class Toplevels:
+    """The running apps, kept current from the compositor's foreign-toplevel events; screen captures."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        path = os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self.next_id = 2
+        self.buf = b""
+        self.registry = self.new_id()
+        self.manager = None
+        self.seat = None
+        self.shm = None
+        self.output = None
+        self.copier = None
+        self.copier_version = 1
+        self.handles = {}  # object id -> Toplevel
+        self.frames = {}  # screencopy frame id -> capture in progress
+        self.send(1, 1, struct.pack("<I", self.registry))  # wl_display.get_registry
+        GLib.io_add_watch(self.sock.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.readable)
+
+    def new_id(self):
+        i = self.next_id
+        self.next_id += 1
+        return i
+
+    def send(self, obj, opcode, args=b"", fd=None):
+        msg = struct.pack("<II", obj, ((8 + len(args)) << 16) | opcode) + args
+        if fd is None:
+            self.sock.sendall(msg)
+        else:
+            # the descriptor goes with the first bytes; a partial send continues with the rest
+            sent = socket.send_fds(self.sock, [msg], [fd])
+            if sent < len(msg):
+                self.sock.sendall(msg[sent:])
+
+    def bind(self, name, iface, version):
+        oid = self.new_id()
+        self.send(self.registry, 0, struct.pack("<I", name) + wl_string(iface) + struct.pack("<II", version, oid))
+        return oid
+
+    def readable(self, fd, cond):
+        try:
+            return self._readable(fd, cond)
+        except SystemExit:
+            raise
+        except Exception as e:  # a frozen window list helps nobody: restarted by kestrel-init
+            print(f"kestrel-shell: {e!r}", file=sys.stderr)
+            traceback.print_exc()
+            sys.exit(1)
+
+    def _readable(self, _fd, cond):
+        hup = bool(cond & (GLib.IO_HUP | GLib.IO_ERR))
+        changed = None
+        # on a hang-up what the compositor sent before it is still dispatched (an error message among it)
+        while True:
+            try:
+                data = self.sock.recv(65536, socket.MSG_DONTWAIT if hup else 0)
+            except (BlockingIOError, ConnectionError):
+                data = b""
+            if not data:
+                if hup or cond & GLib.IO_IN:
+                    if changed:
+                        self.on_change(changed == "set")
+                    sys.exit(0)  # the compositor went away: the session ends with it
+                break
+            self.buf += data
+            c = self.parse()
+            if c:
+                changed = "set" if c == "set" or changed == "set" else "state"
+            if not hup:
+                break
+        if changed:
+            self.on_change(changed == "set")
+        return True
+
+    def parse(self):
+        changed = None
+        while len(self.buf) >= 8:
+            obj, word = struct.unpack_from("<II", self.buf)
+            size, op = word >> 16, word & 0xFFFF
+            if size < 8:
+                print("kestrel-shell: bad Wayland message", file=sys.stderr)
+                sys.exit(1)
+            if len(self.buf) < size:
+                break
+            body, self.buf = self.buf[8:size], self.buf[size:]
+            ev = self.event(obj, op, body)
+            if ev:
+                changed = "set" if ev == "set" or changed == "set" else "state"
+        return changed
+
+    @staticmethod
+    def string(body, off):
+        n = struct.unpack_from("<I", body, off)[0]
+        s = body[off + 4:off + 4 + max(n - 1, 0)].decode(errors="replace")
+        return s, off + 4 + n + (-n % 4)
+
+    def event(self, obj, op, body):
+        if obj == 1 and op == 0:  # wl_display.error
+            oid, code = struct.unpack_from("<II", body)
+            msg, _ = self.string(body, 8)
+            print(f"kestrel-shell: Wayland protocol error {code} on object {oid}: {msg}", file=sys.stderr)
+            sys.exit(1)
+        if obj == self.registry and op == 0:  # wl_registry.global
+            name = struct.unpack_from("<I", body)[0]
+            iface, off = self.string(body, 4)
+            version = struct.unpack_from("<I", body, off)[0]
+            if iface == "zwlr_foreign_toplevel_manager_v1" and self.manager is None:
+                self.manager = self.bind(name, iface, min(version, 3))
+            elif iface == "wl_seat" and self.seat is None:
+                self.seat = self.bind(name, iface, 1)
+            elif iface == "wl_shm" and self.shm is None:
+                self.shm = self.bind(name, iface, 1)
+            elif iface == "wl_output" and self.output is None:
+                self.output = self.bind(name, iface, 1)
+            elif iface == "zwlr_screencopy_manager_v1" and self.copier is None:
+                self.copier_version = min(version, 3)
+                self.copier = self.bind(name, iface, self.copier_version)
+            return False
+        if obj in self.frames:
+            self.frame_event(obj, op, body)
+            return False
+        if obj == self.manager:
+            if op == 0:  # toplevel(new_id)
+                hid = struct.unpack_from("<I", body)[0]
+                self.handles[hid] = Toplevel(hid)
+                t = self.handles[hid]
+                t.new = True
+            return False
+        t = self.handles.get(obj)
+        if t is None:
+            return False
+        if op == 0:
+            t.pending["title"] = self.string(body, 0)[0]
+        elif op == 1:
+            t.pending["app_id"] = self.string(body, 0)[0]
+        elif op == 4:
+            n = struct.unpack_from("<I", body)[0]
+            t.pending["states"] = set(struct.unpack_from(f"<{n // 4}I", body, 4))
+        elif op == 5:  # done
+            for k, v in t.pending.items():
+                setattr(t, k, v)
+            t.pending.clear()
+            if getattr(t, "new", False):
+                t.new = False
+                return "set"
+            return "state"
+        elif op == 6:  # closed
+            self.send(obj, 7)  # destroy
+            del self.handles[obj]
+            return "set"
+        return False
+
+    def all(self):
+        return [t for t in self.handles.values() if not getattr(t, "new", False)]
+
+    @staticmethod
+    def group_key(t):
+        info = info_for(t.app_id)
+        return info.get_id() if info else t.app_id
+
+    def visible(self):
+        """One toplevel per app (a dialog or second window of an app counts with it; the one in front leads)."""
+        lead = {}
+        for t in self.all():
+            k = self.group_key(t)
+            cur = lead.get(k)
+            if cur is None or (ST_ACTIVATED in t.states and ST_ACTIVATED not in cur.states):
+                lead[k] = t
+        return list(lead.values())
+
+    def front(self):
+        for t in self.handles.values():
+            if ST_ACTIVATED in t.states and ST_MINIMIZED not in t.states and not getattr(t, "new", False):
+                return t
+        return None
+
+    def activate(self, t):
+        if ST_MINIMIZED in t.states:
+            self.send(t.id, 3)  # unset_minimized
+        if self.seat:
+            self.send(t.id, 4, struct.pack("<I", self.seat))
+
+    def minimize(self, t):
+        self.send(t.id, 2)
+
+    def close(self, t):
+        # closing an app closes its dialogs too
+        k = self.group_key(t)
+        for h in [h for h in self.all() if self.group_key(h) == k] or [t]:
+            self.send(h.id, 5)
+
+    # -- screencopy: a region of the output into a shm buffer, handed to `done` as a Gdk.Texture (None: failed)
+
+    def can_capture(self):
+        return bool(self.copier and self.shm and self.output)
+
+    def capture(self, x, y, w, h, done):
+        if not self.can_capture() or w <= 0 or h <= 0:
+            done(None)
+            return
+        fid = self.new_id()
+        self.frames[fid] = {"done": done}
+        # capture_output_region(frame, overlay_cursor, output, x, y, width, height)
+        self.send(self.copier, 1, struct.pack("<IiIiiii", fid, 0, self.output, x, y, w, h))
+
+    def frame_event(self, fid, op, body):
+        f = self.frames[fid]
+        if op == 0:  # buffer(format, width, height, stride)
+            f["fmt"], f["w"], f["h"], f["stride"] = struct.unpack_from("<IIII", body)
+            if f["fmt"] not in (0, 1):  # wl_shm ARGB8888, XRGB8888: the only ones decoded below
+                print(f"kestrel-shell: screencopy offers an unknown buffer format {f['fmt']:#x}", file=sys.stderr)
+                f["bad"] = True
+                if self.copier_version < 3:
+                    self.frame_finish(fid, False)
+            elif self.copier_version < 3:
+                self.frame_copy(fid)
+        elif op == 6:  # buffer_done
+            if f.get("bad"):
+                self.frame_finish(fid, False)
+            else:
+                self.frame_copy(fid)
+        elif op == 2:  # ready
+            self.frame_finish(fid, True)
+        elif op == 3:  # failed
+            self.frame_finish(fid, False)
+
+    def frame_copy(self, fid):
+        f = self.frames[fid]
+        if "buf" in f:
+            return
+        size = f["stride"] * f["h"]
+        try:
+            fd = os.memfd_create("kestrel-shell-capture")
+            os.ftruncate(fd, size)
+            pool, buf = self.new_id(), self.new_id()
+            self.send(self.shm, 0, struct.pack("<Ii", pool, size), fd)  # wl_shm.create_pool
+            self.send(pool, 0, struct.pack("<IiiiiI", buf, 0, f["w"], f["h"], f["stride"], f["fmt"]))  # create_buffer
+            self.send(pool, 1)  # destroy (the buffer stays)
+        except OSError:
+            self.frame_finish(fid, False)
+            return
+        f["fd"], f["buf"] = fd, buf
+        self.send(fid, 0, struct.pack("<I", buf))  # copy
+
+    def frame_finish(self, fid, ok):
+        f = self.frames.pop(fid)
+        tex = None
+        if "fd" in f:
+            if ok:
+                try:
+                    size = f["stride"] * f["h"]
+                    with mmap.mmap(f["fd"], size, prot=mmap.PROT_READ) as m:
+                        data = GLib.Bytes.new(m[:])
+                    tex = Gdk.MemoryTexture.new(f["w"], f["h"], Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, data, f["stride"])
+                except (OSError, ValueError):
+                    tex = None
+            os.close(f["fd"])
+            self.send(f["buf"], 0)  # wl_buffer.destroy
+        self.send(fid, 1)  # frame.destroy
+        f["done"](tex)
+
+
+# ---- apps ------------------------------------------------------------------------------------
+
+CATEGORIES = {
+    "internet": {"Network", "WebBrowser", "Email", "Chat", "InstantMessaging", "IRCClient", "FileTransfer", "P2P", "News", "RemoteAccess", "Feed", "Telephony", "VideoConference"},
+    "office": {"Office", "TextEditor", "WordProcessor", "Spreadsheet", "Presentation", "Calendar", "ContactManagement", "Calculator", "Dictionary", "Publishing", "Viewer", "Finance", "ProjectManagement"},
+    "media": {"AudioVideo", "Audio", "Video", "Player", "Music", "Graphics", "Photography", "Recorder", "Mixer", "Sequencer", "Tuner", "Midi", "2DGraphics", "3DGraphics", "RasterGraphics", "VectorGraphics", "Scanning", "OCR", "Camera"},
+    "system": {"System", "Settings", "TerminalEmulator", "FileManager", "Monitor", "PackageManager", "Security", "Core", "DesktopSettings", "HardwareSettings", "FileTools", "Filesystem", "Emulator", "Accessibility"},
+}
+CHIPS = (("all", "All"), ("internet", "Internet"), ("office", "Office"), ("media", "Media"), ("system", "System"))
+TINTS = 8
+
+
+def app_list():
+    apps = [a for a in Gio.AppInfo.get_all() if a.should_show()]
+    apps.sort(key=lambda a: a.get_display_name().casefold())
+    return apps
+
+
+def categories_of(app):
+    raw = app.get_categories() if isinstance(app, Gio.DesktopAppInfo) else ""
+    have = set(filter(None, (raw or "").split(";")))
+    return {k for k, names in CATEGORIES.items() if have & names}
+
+
+OWN = {"kde": ({"KDE", "Qt"}, "org.kde."), "gnome": ({"GNOME"}, "org.gnome.")}
+
+
+def is_own(app):
+    """Whether the app belongs to the look's desktop (KDE: Categories KDE or Qt, or an org.kde.* id; GNOME: Categories GNOME or an org.gnome.* id; GTK alone is not GNOME's).
+    The Kestrel look has no desktop of its own: every app is listed in one group."""
+    if LOOK not in OWN:
+        return True
+    cats, prefix = OWN[LOOK]
+    raw = app.get_categories() if isinstance(app, Gio.DesktopAppInfo) else ""
+    return bool(set(filter(None, (raw or "").split(";"))) & cats) or (app.get_id() or "").lower().startswith(prefix)
+
+
+def tint_of(key):
+    return sum((key or "?").encode()) % TINTS
+
+
+_info_cache = {}
+
+
+def info_for(app_id):
+    """The desktop entry of a running app (its Wayland app id or X11 class); cached until the app list changes."""
+    if not app_id:
+        return None
+    if app_id not in _info_cache:
+        _info_cache[app_id] = _info_for(app_id)
+    return _info_cache[app_id]
+
+
+def _info_for(app_id):
+    for name in (app_id, app_id.lower(), app_id.split(".")[-1].lower()):
+        try:
+            a = Gio.DesktopAppInfo.new(name + ".desktop")
+        except TypeError:
+            a = None
+        if a:
+            return a
+    low = app_id.lower()
+    best, best_rank = None, 0
+    for a in Gio.AppInfo.get_all():
+        did = (a.get_id() or "").lower().removesuffix(".desktop")
+        wm = (a.get_string("StartupWMClass") or "").lower() if isinstance(a, Gio.DesktopAppInfo) else ""
+        exe = os.path.basename((a.get_executable() or "")).lower()
+        # "mousepad" for org.xfce.mousepad.desktop; a window class; the program's name. The program's own entry
+        # outranks another entry with the same window class (Mousepad's "Text Editor Settings" has class Mousepad too)
+        rank = 3 if (did == low or did.endswith("." + low)) else 2 if exe == low else 1 if wm == low else 0
+        if rank and isinstance(a, Gio.DesktopAppInfo) and "settings" in (a.get_categories() or "").lower() and "settings" not in low:
+            rank -= 0.5  # a settings entry is the last choice
+        if rank > best_rank:
+            best, best_rank = a, rank
+    return best
+
+
+_themes = {}
+
+
+def fallback_theme(name):
+    """A GTK icon theme by name, apart from the one in use (None when it is not installed)."""
+    if name not in _themes:
+        t = None
+        if os.path.isdir(f"/usr/share/icons/{name}"):
+            t = Gtk.IconTheme()
+            t.set_theme_name(name)
+        _themes[name] = t
+    return _themes[name]
+
+
+def display_scale():
+    mons = Gdk.Display.get_default().get_monitors()
+    return max([mons.get_item(i).get_scale_factor() for i in range(mons.get_n_items())] or [1])
+
+
+def letter_tile(name, size):
+    """No theme has the icon: the app's first letter, in bold (on a tinted tile, see tile())."""
+    ch = next((c for c in (name or "?") if c.isalnum()), "?").upper()
+    lbl = Gtk.Label(label=ch)
+    lbl.add_css_class("ks-letter")
+    attrs = Pango.AttrList()
+    attrs.insert(Pango.attr_size_new_absolute(int(size * 0.8 * Pango.SCALE)))
+    attrs.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+    lbl.set_attributes(attrs)
+    lbl.set_size_request(size, size)
+    lbl.ks_letter = True
+    return lbl
+
+
+def icon_image(gicon, size, name=""):
+    """The app's icon at `size`: the theme in use, else breeze, Adwaita or hicolor, else a lettered tile (never GTK's placeholder)."""
+    if gicon is None:
+        return letter_tile(name, size)
+    theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+    img = None
+    if theme.has_gicon(gicon):
+        img = Gtk.Image.new_from_gicon(gicon)
+    else:
+        # an icon the theme in use lacks (KDE's apps under GNOME's or GTK's default theme, GTK's under KDE's...)
+        for tn in ("breeze", "Adwaita", "hicolor"):
+            t = fallback_theme(tn)
+            if t is not None and t.has_gicon(gicon):
+                # at the display's scale (a 64 px texture upscaled on a 2x display looks soft)
+                img = Gtk.Image.new_from_paintable(t.lookup_by_gicon(gicon, size, display_scale(), Gtk.TextDirection.NONE, 0))
+                break
+    if img is None:
+        return letter_tile(name, size)
+    img.set_pixel_size(size)
+    return img
+
+
+def tile(app_info, size, in_card=False, fallback_name=None):
+    """An app's icon on a rounded tile."""
+    box = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+    box.add_css_class("tile")
+    box.add_css_class(f"tile-{size}")
+    if in_card:
+        box.add_css_class("in-card")
+    box.set_size_request(size, size)
+    box.set_hexpand(False)
+    box.set_vexpand(False)
+    img = icon_image(app_info.get_icon() if app_info else None, round(size * 0.62),
+                     app_info.get_display_name() if app_info else (fallback_name or ""))
+    if getattr(img, "ks_letter", False):
+        box.add_css_class("tint%d" % tint_of(app_info.get_id() if app_info else fallback_name))
+    img.set_halign(Gtk.Align.CENTER)
+    img.set_valign(Gtk.Align.CENTER)
+    img.set_hexpand(True)
+    img.set_vexpand(True)
+    box.append(img)
+    return box
+
+
+def label(text, *classes, xalign=0.5, **kw):
+    lbl = Gtk.Label(label=text, xalign=xalign, **kw)
+    for c in classes:
+        lbl.add_css_class(c)
+    return lbl
+
+
+def button(child, *classes, action=None):
+    b = Gtk.Button(focus_on_click=False)
+    b.add_css_class("ks-btn")
+    for c in classes:
+        b.add_css_class(c)
+    b.set_child(child)
+    if action:
+        b.connect("clicked", lambda _b: action())
+    return b
+
+
+def os_install_hint():
+    """The terminal command that installs an app, for the no-match message."""
+    try:
+        ids = ""
+        for line in open("/etc/os-release"):
+            if line.startswith(("ID=", "ID_LIKE=")):
+                ids += " " + line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        ids = ""
+    if "arch" in ids:
+        return "sudo pacman -S …"
+    if "fedora" in ids or "rhel" in ids:
+        return "sudo dnf install …"
+    return "sudo apt install …"
+
+
+def age_text(ts, now):
+    d = max(0, now - ts)
+    if d < 120:
+        return "now"
+    if d < 3600:
+        return f"{int(d // 60)} min ago"
+    if d < 86400:
+        return f"{int(d // 3600)} h ago"
+    if d < 2 * 86400:
+        return "Yesterday"
+    return f"{int(d // 86400)} days ago"
+
+
+def layer_window(app, layer, anchors, css_classes, exclusive=None, keyboard=False):
+    w = Gtk.Window(application=app)
+    w.add_css_class("ks-win")
+    for c in css_classes:
+        w.add_css_class(c)
+    Layer.init_for_window(w)
+    Layer.set_layer(w, layer)
+    Layer.set_namespace(w, "kestrel-shell")
+    for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+        Layer.set_anchor(w, edge, edge in anchors)
+    if exclusive is not None:
+        Layer.set_exclusive_zone(w, exclusive)
+    # keyboard: False (none), True (on demand) or "exclusive" (the compositor gives the window the keyboard while it is up)
+    mode = Layer.KeyboardMode.EXCLUSIVE if keyboard == "exclusive" else (Layer.KeyboardMode.ON_DEMAND if keyboard else Layer.KeyboardMode.NONE)
+    Layer.set_keyboard_mode(w, mode)
+    return w
+
+
+ALL_EDGES = (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT)
+RECENT_FILE = os.path.join(GLib.get_user_state_dir(), "kestrel-shell", "recent.json")
+IME_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel"), "ime")
+# the app ticks (a haptic) when this file is written: a swipe took Home or Apps
+TICK_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel"), "tick")
+
+# the bars' heights (logical px) per style: "home" (no app in front) and "app"; the phone has no
+# status bar at Home, and folds the bottom bar into the status bar with the keyboard up
+BARS = {"home": (44, 85), "app": (40, 60)}
+FOLDED = 52
+REVEAL_MS = 4000  # full screen: how long the bars stay after an edge swipe
+EDGE_TAP_PX = CLAIM_PX  # full screen: a touch that travels more than this on the strip is a swipe, not the reveal tap
+EDGE_PX = 24  # full screen: the strip along the bottom edge that takes the swipe up or a tap (24 dp tall: a finger can hit it)
+# no strip along the top edge: a swipe down from there is Android's own status-bar gesture (and the DeX caption's)
+PAN_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel"), "pan")
+# "top bottom": the bars' heights (logical px) as shown now; the Kestrel app keeps its performance overlay clear of them
+BARS_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel"), "bars")
+PAN_BAR = 3  # px high (3 dp at Kestrel's logical scale)
+PAN_HIDE_MS = 1000  # the pan position bar stays this long after the last move
+CAPTURE_GAP = 2.0  # seconds between two captures of one app
+CAPTURE_TIMEOUT_MS = 1500
+
+
+class Shell(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.kestrel.Shell", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.connect("activate", self.start)
+
+    def start(self, _app):
+        self.css = Gtk.CssProvider()
+        self.css.load_from_data(build_css())
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        settings = Gtk.Settings.get_default()
+        settings.set_property("gtk-application-prefer-dark-theme", THEME == "dark")
+        # as the launcher of KDE apps: KDE's icons (no settings daemon tells GTK a theme there, and
+        # GTK 4's default has no icons for Konsole, System Settings...)
+        if "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":") and os.path.isdir("/usr/share/icons/breeze"):
+            settings.set_property("gtk-icon-theme-name", "breeze")
+        try:
+            self.tok = tokens()
+            self.system = os.environ.get("KESTREL_SYSTEM_NAME") or self.os_name()
+            self.hint = os_install_hint()
+            self.apps = app_list()
+            self.cat = "all"
+            self.switcher = None
+            self.previews = {}  # toplevel id -> Gdk.Texture
+            self.capture_busy = False
+            self.last_capture = {}  # toplevel id -> monotonic time of its last capture
+            self.capture_timer = 0
+            self.seen = {}  # toplevel id -> desktop id (Recent)
+            self.known_ids = set()
+            self.recent = self.load_recent()
+            self.recent_has = False
+            self.recent_box = None
+            self.recent_section = None
+            self.hdr_title = self.hdr_time = self.status_time = self.clock = self.date = None
+            self.badges = []
+            self.cards = {}
+            self.ime = False
+            self.fs = False  # full screen: both bars hidden
+            self.revealed = False  # ... shown for a moment by an edge swipe
+            self.reveal_timer = 0
+            self.edges = []
+            self.pan_w = None
+            self.pan_timer = 0
+            self.bar_key = None
+            self.geometry = None
+            self.status_w = self.nav_w = self.home_w = None
+            self.tops = Toplevels(self.changed)
+            self.measure()
+            self.make_windows()
+            self.monitor = Gio.AppInfoMonitor.get()
+            self.monitor.connect("changed", lambda *_: self.apps_changed())
+            mons = Gdk.Display.get_default().get_monitors()
+            for i in range(mons.get_n_items()):
+                mons.get_item(i).connect("notify::geometry", lambda *_: GLib.timeout_add(300, self.geometry_changed))
+            GLib.timeout_add_seconds(1, self.tick)
+            self.watch_ime()
+            try:
+                # the app writes the file by renaming a new one into place: any event reads it again
+                self.ime_monitor = Gio.File.new_for_path(IME_FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
+                self.ime_monitor.connect("changed", lambda *_: self.watch_ime())
+            except GLib.Error as e:
+                print(f"kestrel-shell: no file monitor for the keyboard state: {e.message}", file=sys.stderr)
+            try:
+                self.pan_monitor = Gio.File.new_for_path(PAN_FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
+                self.pan_monitor.connect("changed", lambda *_: self.watch_pan())
+            except GLib.Error as e:
+                print(f"kestrel-shell: no file monitor for the pan position: {e.message}", file=sys.stderr)
+            self.tick()
+        except Exception as e:
+            print(f"kestrel-shell: cannot start: {e!r}", file=sys.stderr)
+            sys.exit(1)
+        self.hold()
+
+    @staticmethod
+    def os_name():
+        try:
+            for line in open("/etc/os-release"):
+                if line.startswith("NAME="):
+                    return line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            pass
+        return "Linux"
+
+    # ---- sizes: a phone is narrower than 600 logical px, or a tall narrow screen under 900 (a
+    # phone at a small display scale: 720 px wide at scale 2 is still a phone, and the tablet
+    # layout, a clock beside a 520 px search box and cells wider than 180 px, overflows it).
+    # A tablet in portrait is about 1.6 tall, a phone more than 1.9.
+    def is_phone(self):
+        return self.W < 600 or (self.W < 900 and self.H >= 1.9 * self.W)
+
+    def measure(self):
+        mons = Gdk.Display.get_default().get_monitors()
+        g = mons.get_item(0).get_geometry() if mons.get_n_items() else None
+        self.W, self.H = (g.width, g.height) if g else (1280, 800)
+        self.phone = self.is_phone()
+        self.geometry = (self.W, self.phone, self.cols())
+
+    def cols(self):
+        return 4 if self.phone else max(4, min(10, int((self.W - 96) / 137)))
+
+    def geometry_changed(self):
+        old = self.geometry
+        self.measure()
+        if self.geometry != old:  # the window was resized to another layout
+            self.build_home()
+            self.bar_key = None
+            self.refresh()
+            if self.switcher:
+                self.fill_switcher()
+        return False
+
+    # ---- state: recent apps ----
+    def load_recent(self):
+        # whatever the file holds, the shell starts: anything unreadable or not as written is ignored
+        try:
+            with open(RECENT_FILE) as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                return {}
+            ok = {k: float(v) for k, v in d.items()
+                  if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+            newest = sorted(ok, key=ok.get, reverse=True)[:30]
+            return {k: ok[k] for k in newest}
+        except Exception:
+            return {}
+
+    def used(self, app_id):
+        if not app_id:
+            return
+        self.recent[app_id] = time.time()
+        # the newest 30 only
+        if len(self.recent) > 30:
+            for k in sorted(self.recent, key=self.recent.get)[:len(self.recent) - 30]:
+                del self.recent[k]
+        try:
+            os.makedirs(os.path.dirname(RECENT_FILE), exist_ok=True)
+            tmp = f"{RECENT_FILE}.{os.getpid()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.recent, f)
+            os.replace(tmp, RECENT_FILE)
+        except OSError as e:
+            print(f"kestrel-shell: recent apps are not saved: {e}", file=sys.stderr)
+        if self.recent_box is not None:
+            self.fill_recent()
+
+    def running_ids(self):
+        ids = set()
+        for t in self.tops.visible():
+            i = info_for(t.app_id)
+            if i:
+                ids.add(i.get_id())
+        return ids
+
+    # ---- windows ----
+    def make_windows(self):
+        self.recent_box = None
+        self.home_w = layer_window(self, Layer.Layer.BACKGROUND, ALL_EDGES, ["ks-home"], exclusive=-1, keyboard=True)
+        self.status_w = layer_window(self, Layer.Layer.TOP, (Layer.Edge.TOP, Layer.Edge.LEFT, Layer.Edge.RIGHT), ["ks-bar"])
+        Layer.auto_exclusive_zone_enable(self.status_w)
+        self.nav_w = layer_window(self, Layer.Layer.TOP, (Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT), ["ks-bar"])
+        Layer.auto_exclusive_zone_enable(self.nav_w)
+        self.attach_swipe(self.nav_w, capture=True)  # before the buttons: it takes the touch only once it has travelled
+        self.build_home()
+        self.home_w.present()
+        self.refresh()
+
+    # ================= Home =================
+    def build_home(self):
+        t = self.tok
+        phone = self.phone
+        self.cols_n = self.cols()
+        self.query = ""
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18 if phone else 22)
+        root.add_css_class("phone" if phone else "tablet")
+        # nothing is focused until the search is tapped: this first focusable widget takes the window's
+        # initial focus, and is where focus goes to leave the entry (a non-editable widget ends text input)
+        self.sink = Gtk.Box(focusable=True, can_target=False)
+        self.sink.set_size_request(0, 0)
+        root.append(self.sink)
+        if phone:
+            root.set_margin_start(16)
+            root.set_margin_end(16)
+            root.set_margin_top(24)
+        else:
+            root.set_margin_start(48)
+            root.set_margin_end(48)
+            root.set_margin_top(18)
+
+        # clock and date, search
+        clockbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.END)
+        self.clock = label("", "ks-clock", xalign=0)
+        if phone:
+            self.clock.add_css_class("phone-clock")
+        self.date = label("", "ks-date", xalign=0, ellipsize=3)
+        clockbox.append(self.clock)
+        clockbox.append(self.date)
+        self.entry = Gtk.Entry(placeholder_text="Search apps", hexpand=True, valign=Gtk.Align.CENTER)
+        self.entry.add_css_class("ks-entry")
+        self.entry.connect("changed", lambda e: self.query_changed(e.get_text()))
+        self.entry.connect("activate", lambda _e: self.launch_first())
+        # the x clears the search and leaves it; Esc leaves it too
+        self.entry.connect("notify::text", lambda e, _p: self.entry.set_icon_from_icon_name(
+            Gtk.EntryIconPosition.SECONDARY, "edit-clear-symbolic" if e.get_text() else None))
+        self.entry.connect("icon-press", lambda e, _pos: (e.set_text(""), self.unfocus()))
+        esc = Gtk.EventControllerKey()
+        esc.connect("key-pressed", lambda _c, kv, _kc, _st: (self.unfocus(), True)[1] if kv == Gdk.KEY_Escape else False)
+        self.entry.add_controller(esc)
+        sbox = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER)
+        sbox.add_css_class("ks-search")
+        sbox.set_size_request(-1 if phone else 520, 52)
+        sbox.append(glyph("search", 20, t["muted"]))
+        sbox.append(self.entry)
+        if phone:
+            root.append(clockbox)
+            root.append(sbox)
+        else:
+            row = Gtk.Box(spacing=32)
+            clockbox.set_hexpand(True)
+            sbox.set_halign(Gtk.Align.END)
+            sbox.set_hexpand(False)
+            row.append(clockbox)
+            row.append(sbox)
+            root.append(row)
+
+        # Recent
+        self.recent_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.recent_section.append(label("RECENT", "ks-section", xalign=0))
+        n = self.cols_n if phone else min(5, max(2, int((self.W - 96) / 226)))
+        self.recent_n = n
+        self.recent_box = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, valign=Gtk.Align.START,
+                                      min_children_per_line=n, max_children_per_line=n,
+                                      row_spacing=8 if phone else 14, column_spacing=8 if phone else 14)
+        self.recent_section.append(self.recent_box)
+        root.append(self.recent_section)
+
+        # All apps
+        self.nomatch = label("", "muted", xalign=0, wrap=True)
+        self.nomatch.set_visible(False)
+        self.grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, valign=Gtk.Align.START,
+                                min_children_per_line=self.cols_n, max_children_per_line=self.cols_n,
+                                row_spacing=14 if phone else 18, column_spacing=6 if phone else 12)
+        self.grid.set_filter_func(self.match_child)
+        # the KDE and GNOME looks: the desktop's own apps first, the rest under "Other apps"
+        self.grid2 = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, valign=Gtk.Align.START,
+                                 min_children_per_line=self.cols_n, max_children_per_line=self.cols_n,
+                                 row_spacing=14 if phone else 18, column_spacing=6 if phone else 12)
+        self.grid2.set_filter_func(self.match_child)
+        self.other_label = label("OTHER APPS", "ks-section", xalign=0, margin_top=8)
+        self.other_label.set_visible(False)
+        self.grid2.set_visible(False)
+        groups = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10 if phone else 12)
+        groups.append(self.grid)
+        groups.append(self.other_label)
+        groups.append(self.grid2)
+        allbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10 if phone else 12, vexpand=not phone)
+        head = Gtk.Box(spacing=8)
+        head.append(label("ALL APPS", "ks-section", xalign=0, valign=Gtk.Align.CENTER))
+        self.chips = {}
+        if not phone:
+            chips = Gtk.Box(spacing=8, margin_start=12)
+            for cid, name in CHIPS:
+                b = button(Gtk.Label(label=name), "ks-chip", action=lambda c=cid: self.pick(c))
+                self.chips[cid] = b
+                chips.append(b)
+            head.append(chips)
+        allbox.append(head)
+        if phone:
+            allbox.append(self.nomatch)
+            allbox.append(groups)
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            root.set_margin_bottom(16)
+            allbox.set_margin_bottom(4)
+            root.append(allbox)
+            scroll.set_child(root)
+            self.home_w.set_child(scroll)
+            self.tap_outside(scroll)
+        else:
+            sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            sc.set_child(groups)
+            allbox.append(self.nomatch)
+            allbox.append(sc)
+            root.append(allbox)
+            self.home_w.set_child(root)
+            self.tap_outside(root)
+        self.pick("all", build=False)
+        self.fill_grid()
+        self.fill_recent()
+        self.tick()
+
+    def unfocus(self):
+        """Leave the search: focus moves to a non-editable widget, so text input ends and the Android keyboard closes."""
+        w = getattr(self, "home_w", None)
+        if w is not None and getattr(self, "sink", None) is not None:
+            w.set_focus(self.sink)
+
+    def tap_outside(self, widget):
+        """A tap that is not on the search entry (grid gaps, clock, empty space) leaves the search."""
+        g = Gtk.GestureClick()
+        def released(_g, _n, x, y):
+            hit = widget.pick(x, y, Gtk.PickFlags.DEFAULT)
+            while hit is not None and hit is not widget:
+                if hit is self.entry:
+                    return
+                hit = hit.get_parent()
+            self.unfocus()
+        g.connect("released", released)
+        widget.add_controller(g)
+
+    def pick(self, cid, build=True):
+        self.cat = cid
+        for k, b in self.chips.items():
+            (b.add_css_class if k == cid else b.remove_css_class)("on")
+        if build:
+            self.filter_changed()
+
+    def query_changed(self, text):
+        self.query = text
+        self.filter_changed()
+
+    def filter_changed(self):
+        self.grid.invalidate_filter()
+        self.grid2.invalidate_filter()
+        shown = [a for a in self.apps if self.matches(a)]
+        other = [a for a in shown if not is_own(a)]
+        self.other_label.set_visible(bool(other))
+        self.grid2.set_visible(bool(other))
+        self.grid.set_visible(len(other) < len(shown))
+        # a category keeps the top as it is (Recent stays); only a search hides it
+        self.recent_section.set_visible(not self.query.strip() and self.recent_has)
+        if shown:
+            self.nomatch.set_visible(False)
+        else:
+            q = self.query.strip()
+            if q:
+                msg = (f"No apps match “{q}”" + (" in this category." if self.cat != "all" else ".")
+                       + f" More apps: install them in the terminal ({self.hint}).")
+            else:
+                msg = "No apps in this category yet."
+            self.nomatch.set_text(msg)
+            self.nomatch.set_visible(True)
+
+    def matches(self, a):
+        if self.cat != "all" and self.cat not in categories_of(a):
+            return False
+        q = self.query.strip().casefold()
+        if not q:
+            return True
+        generic = a.get_generic_name() if isinstance(a, Gio.DesktopAppInfo) else ""
+        exe = os.path.basename(a.get_executable() or "")
+        return q in " ".join(filter(None, [a.get_display_name(), generic, exe])).casefold()
+
+    def match_child(self, child):
+        return self.matches(child.get_child().app)
+
+    def apps_changed(self):
+        # installs send a burst of changes: one rebuild after they settle
+        if getattr(self, "apps_timer", 0):
+            GLib.source_remove(self.apps_timer)
+        self.apps_timer = GLib.timeout_add(500, self.rebuild_apps)
+
+    def rebuild_apps(self):
+        self.apps_timer = 0
+        _info_cache.clear()
+        self.apps = app_list()
+        self.fill_grid()
+        self.fill_recent()
+        return False
+
+    def fill_grid(self):
+        for g in (self.grid, self.grid2):
+            while (c := g.get_first_child()) is not None:
+                g.remove(c)
+        phone = self.phone
+        for a in self.apps:
+            v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6 if phone else 8, halign=Gtk.Align.CENTER)
+            v.append(tile(a, 56 if phone else 64))
+            lbl = label(a.get_display_name(), "ks-appname", wrap=True, justify=Gtk.Justification.CENTER, lines=2,
+                        ellipsize=3, max_width_chars=12, width_chars=1 if phone else 9)
+            v.append(lbl)
+            b = button(v, "ks-app", action=lambda a=a: self.launch(a))
+            b.set_size_request(-1, 92 if phone else 104)
+            b.app = a
+            (self.grid if is_own(a) else self.grid2).append(b)
+        self.filter_changed()
+
+    def fill_recent(self):
+        box = self.recent_box
+        while (c := box.get_first_child()) is not None:
+            box.remove(c)
+        now = time.time()
+        running = self.running_ids()
+        by_id = {a.get_id(): a for a in self.apps}
+        ids = [i for i in by_id if i in running or i in self.recent]
+        ids.sort(key=lambda i: now if i in running else self.recent[i], reverse=True)
+        self.recent_has = bool(ids)
+        for i in ids[:self.recent_n]:
+            a = by_id[i]
+            run = i in running
+            state = "Running" if run else age_text(self.recent[i], now)
+            if self.phone:
+                v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.CENTER)
+                v.append(tile(a, 44, in_card=True))
+                v.append(label(a.get_display_name(), "ks-appname", wrap=True, justify=Gtk.Justification.CENTER, lines=2,
+                               ellipsize=3, max_width_chars=9, width_chars=1))
+                b = button(v, "ks-rcard-p", action=lambda a=a: self.launch(a))
+            else:
+                h = Gtk.Box(spacing=12)
+                h.append(tile(a, 48, in_card=True))
+                tx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER, hexpand=True)
+                tx.append(label(a.get_display_name(), "ks-name", xalign=0, ellipsize=3))
+                tx.append(label(state, "ks-sub", xalign=0))
+                h.append(tx)
+                b = button(h, "ks-rcard", action=lambda a=a: self.launch(a))
+            if run:
+                b.add_css_class("running")
+            box.append(b)
+        if getattr(self, "recent_section", None) is not None:
+            self.recent_section.set_visible(self.recent_has and not self.query.strip())
+
+    def launch(self, a):
+        self.entry.set_text("")
+        self.unfocus()
+        self.used(a.get_id())
+        self.leaving(lambda: self.start_app(a))
+
+    def start_app(self, a):
+        # an app already open comes back instead of a second copy starting
+        for t in self.tops.visible():
+            info = info_for(t.app_id)
+            if info and info.get_id() == a.get_id():
+                self.tops.activate(t)
+                return
+        try:
+            a.launch([], Gdk.Display.get_default().get_app_launch_context())
+        except GLib.Error as e:
+            print(f"kestrel-shell: {a.get_id()}: {e.message}", file=sys.stderr)
+
+    def launch_first(self):
+        for g in (self.grid, self.grid2):
+            c = g.get_first_child()
+            while c is not None:
+                if c.get_child_visible() and self.match_child(c):
+                    self.launch(c.get_child().app)
+                    return
+                c = c.get_next_sibling()
+
+    # ================= bars =================
+    def style_now(self):
+        return "app" if self.tops.front() else "home"
+
+    def sizes(self, style, folded):
+        """(status bar, bottom bar) heights; 0: not shown."""
+        top, bottom = BARS[style]
+        # full screen: the app has the whole screen, until an edge swipe shows the bars for a moment
+        if self.fs and style == "app" and not self.revealed:
+            return 0, 0
+        if self.phone:
+            if folded:
+                return FOLDED, 0
+            if style == "home":
+                top = 0
+        return top, bottom
+
+    def refresh(self):
+        """Brings the bars, the Home margins and the screens in line with the apps."""
+        front = self.tops.front()
+        if front is None and (self.fs or self.revealed):
+            self.end_fullscreen()  # the app is gone: Home has its bars
+        style = "app" if front else "home"
+        mode = "switcher" if self.switcher else ("app" if front else "home")
+        folded = self.phone and mode == "app" and self.ime
+        key = (mode, style, folded, self.phone, front.id if front else None, self.W, self.H, self.fs, self.revealed)
+        top, bottom = self.sizes(style, folded)
+        self.publish_bars(top, bottom)
+        if key != self.bar_key:
+            self.bar_key = key
+            self.badges = []
+            self.build_status(mode, style, folded, front, top)
+            self.build_nav(mode, style, folded, front, bottom)
+            for w in (self.status_w, self.nav_w):
+                if self.revealed:
+                    Layer.set_exclusive_zone(w, 0)  # shown over the app, which keeps its size
+                else:
+                    Layer.auto_exclusive_zone_enable(w)
+            Layer.set_margin(self.home_w, Layer.Edge.TOP, top)
+            Layer.set_margin(self.home_w, Layer.Edge.BOTTOM, bottom)
+        self.sync_edges(front is not None and self.fs and not self.revealed and not self.switcher)
+        self.update_dynamic(front)
+
+    def publish_bars(self, top, bottom):
+        if (top, bottom) == getattr(self, "bars_published", None):
+            return
+        self.bars_published = (top, bottom)
+        try:
+            tmp = BARS_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(f"{top} {bottom}\n")
+            os.replace(tmp, BARS_FILE)
+        except OSError:
+            pass
+
+    def update_dynamic(self, front):
+        n = str(len(self.tops.visible()))
+        for b in self.badges:
+            if b.get_text() != n:
+                b.set_text(n)
+            b.set_visible(n != "0")
+        if front is not None and getattr(self, "hdr_title", None) is not None:
+            self.hdr_title.set_text(front.title)
+
+    def set_bar(self, w, height, classes, child):
+        for c in [c for c in w.get_css_classes() if c.startswith(("m-", "nav-"))]:
+            w.remove_css_class(c)
+        for c in classes:
+            w.add_css_class(c)
+        if height <= 0:
+            w.set_visible(False)
+            return
+        # the bar is `height` high with the child's own margins inside it (not on top of it: the phone's
+        # Home bar had 113 for 85, a blank strip under its icons)
+        child.set_size_request(-1, max(1, height - child.get_margin_top() - child.get_margin_bottom()))
+        w.set_child(child)
+        w.set_default_size(-1, height)
+        if not w.get_visible():
+            w.present()
+
+    @staticmethod
+    def centered(w):
+        w.set_halign(Gtk.Align.CENTER)
+        w.set_valign(Gtk.Align.CENTER)
+        return w
+
+    def build_status(self, mode, style, folded, front, height):
+        t = self.tok
+        self.hdr_title = None
+        self.hdr_time = None
+        self.status_time = None
+        if height <= 0:
+            self.set_bar(self.status_w, 0, [], None)
+            return
+        box = Gtk.Box(valign=Gtk.Align.CENTER)
+        if folded:
+            # the phone's bottom bar, folded in: the app, then Home, Apps (count), Close
+            box.set_margin_start(12)
+            box.set_margin_end(4)
+            box.set_spacing(2)
+            info = info_for(front.app_id)
+            box.append(tile(info, 26, in_card=True, fallback_name=front.app_id))
+            tx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER, margin_start=8)
+            tx.append(label(info.get_display_name() if info else (front.app_id or "App"), "ks-hdrname", xalign=0, ellipsize=3))
+            sub = Gtk.Box()
+            self.hdr_title = label(front.title, "ks-sub", xalign=0, ellipsize=3)
+            self.hdr_time = label("", "ks-sub", xalign=0)
+            sub.append(self.hdr_title)
+            sub.append(label(" · ", "ks-sub"))
+            sub.append(self.hdr_time)
+            tx.append(sub)
+            box.append(tx)
+            for name, fn in (("unfullscreen" if self.fs else "fullscreen", self.toggle_fullscreen), ("home", self.go_home),
+                             ("apps", self.toggle_switcher), ("close", self.close_front)):
+                ov = Gtk.Overlay()
+                ov.set_child(self.centered(glyph(name, 20, t["text"])))
+                if name == "apps":
+                    bd = label(str(len(self.tops.visible())), "ks-tabbadge", halign=Gtk.Align.END, valign=Gtk.Align.START)
+                    bd.set_margin_top(6)
+                    bd.set_margin_end(4)
+                    self.badges.append(bd)
+                    ov.add_overlay(bd)
+                b = button(ov, "ks-round", action=fn)
+                b.set_valign(Gtk.Align.CENTER)
+                box.append(b)
+        elif mode == "app":
+            box.set_margin_start(16)
+            box.set_margin_end(16)
+            box.set_spacing(10)
+            info = info_for(front.app_id)
+            box.append(tile(info, 24, in_card=True, fallback_name=front.app_id))
+            box.append(label(info.get_display_name() if info else (front.app_id or "App"), "ks-hdrname"))
+            self.hdr_title = label(front.title, "ks-hdrtitle", ellipsize=3, xalign=0)
+            box.append(self.hdr_title)
+            self.hdr_time = label("", "ks-hdrtitle", hexpand=True, xalign=1)
+            box.append(self.hdr_time)
+            fsb = button(self.centered(glyph("unfullscreen" if self.fs else "fullscreen", 18, t["text"])), "ks-round-s", action=self.toggle_fullscreen)
+            fsb.set_valign(Gtk.Align.CENTER)
+            box.append(fsb)
+        else:
+            box.set_margin_start(20)
+            box.set_margin_end(20)
+            box.append(label(self.system_label(), "ks-status", xalign=0, hexpand=True, ellipsize=3))
+            self.status_time = label("", "ks-status")
+            box.append(self.status_time)
+        self.set_bar(self.status_w, height, ["m-" + mode], box)
+        self.tick()
+
+    def system_label(self):
+        return self.system + {"kestrel": " · Kestrel", "kde": " · KDE apps", "gnome": " · GNOME apps"}[LOOK]
+
+    def build_nav(self, mode, style, folded, front, height):
+        t = self.tok
+        if height <= 0:
+            self.set_bar(self.nav_w, 0, [], None)
+            return
+        big = style == "home"
+        on = {"home": "home", "switcher": "apps"}.get(mode)
+        items = (("home", "Home", self.go_home), ("apps", "Apps", self.toggle_switcher), ("close", "Close", self.close_front))
+        if self.phone and big:
+            box = Gtk.Box(homogeneous=True, margin_start=12, margin_end=12, margin_top=8, margin_bottom=20)
+            for name, text, fn in items:
+                off = name == "close" and front is None
+                pill = Gtk.Overlay(halign=Gtk.Align.CENTER)
+                pill.add_css_class("ks-tabpill")
+                pill.add_css_class("off" if off else ("on" if on == name else "flat"))
+                pill.set_size_request(64, 32)
+                pill.set_child(self.centered(glyph(name, 20 if name == "close" else 22, t["disabled"] if off else t["text"])))
+                if name == "apps":
+                    bd = label(str(len(self.tops.visible())), "ks-tabbadge")
+                    bd.set_halign(Gtk.Align.END)
+                    bd.set_valign(Gtk.Align.START)
+                    bd.set_margin_end(4)
+                    bd.set_margin_top(-4)
+                    self.badges.append(bd)
+                    pill.add_overlay(bd)
+                v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, halign=Gtk.Align.CENTER)
+                v.append(pill)
+                v.append(label(text, "tab"))
+                b = button(v, "ks-tab", "off" if off else "flat", action=None if off else fn)
+                if off:
+                    b.set_sensitive(False)
+                box.append(b)
+        else:
+            box = Gtk.Box(halign=Gtk.Align.CENTER, spacing=12 if big else 8, valign=Gtk.Align.CENTER)
+            cls = "ks-dock" if big else "ks-dock-s"
+            sz = 22 if big else 20
+            for name, text, fn in items:
+                off = name == "close" and front is None
+                h = Gtk.Box(spacing=10 if big else 8, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+                h.append(glyph(name, sz, t["disabled"] if off else t["text"]))
+                h.append(Gtk.Label(label=text))
+                if name == "apps":
+                    bd = label(str(len(self.tops.visible())), "ks-badge" if big else "ks-badge-s")
+                    self.badges.append(bd)
+                    h.append(bd)
+                b = button(h, cls, action=None if off else fn)
+                # centred in the bar: its background has equal space above and below, clear of the divider
+                b.set_valign(Gtk.Align.CENTER)
+                if off:
+                    b.add_css_class("off")
+                elif on == name:
+                    b.add_css_class("on")
+                elif not big and name == "close":
+                    b.add_css_class("on")  # Close with an app in front: a filled button
+                if off:
+                    b.set_sensitive(False)
+                box.append(b)
+            if self.phone:
+                box.add_css_class("phone-nav")
+        self.set_bar(self.nav_w, height, [f"nav-{mode if mode == 'switcher' and big else style}"], box)
+
+    # ---- navigation ----
+    def leaving(self, then):
+        """The shell is about to change what is on screen: the app in front is captured first (not from the switcher, which covers it)."""
+        if self.switcher:
+            self.hide_switcher()
+            then()
+        else:
+            self.capture_front(then)
+
+    def go_home(self):
+        self.unfocus()
+        def go():
+            for t in list(self.tops.handles.values()):
+                if ST_MINIMIZED not in t.states:
+                    self.tops.minimize(t)
+        self.leaving(go)
+
+    def close_front(self):
+        self.hide_switcher()
+        t = self.tops.front()
+        if t:
+            self.tops.close(t)
+
+    def bring(self, t):
+        self.leaving(lambda: self.tops.activate(t))
+
+    # ================= full screen =================
+    def toggle_fullscreen(self):
+        """The status bar's button: both bars away (the app fills the screen); again, from an edge swipe's reveal, for good."""
+        if self.reveal_timer:
+            GLib.source_remove(self.reveal_timer)
+            self.reveal_timer = 0
+        self.fs = not self.fs
+        self.revealed = False
+        self.bar_key = None
+        self.refresh()
+
+    def end_fullscreen(self):
+        if self.reveal_timer:
+            GLib.source_remove(self.reveal_timer)
+            self.reveal_timer = 0
+        self.fs = self.revealed = False
+        self.bar_key = None
+
+    def reveal(self):
+        """A swipe up from the bottom edge, or a tap on it: the bars, over the app, for REVEAL_MS."""
+        if not self.fs or self.revealed:
+            return
+        self.revealed = True
+        self.bar_key = None
+        self.refresh()
+        self.reveal_timer = GLib.timeout_add(REVEAL_MS, self.unreveal)
+
+    def unreveal(self):
+        self.reveal_timer = 0
+        if self.fs and self.revealed:
+            self.revealed = False
+            self.bar_key = None
+            self.refresh()
+        return False
+
+    def sync_edges(self, want):
+        """The strip along the bottom edge that takes the reveal swipe up or tap (only while the bars are away)."""
+        if want and not self.edges:
+            w = layer_window(self, Layer.Layer.OVERLAY, (Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT), ["ks-edge"], exclusive=-1)
+            box = Gtk.Box()
+            box.set_size_request(-1, EDGE_PX)
+            w.set_default_size(-1, EDGE_PX)
+            w.set_child(box)
+            self.attach_swipe(box)
+            tap = Gtk.GestureClick()
+            down = [0.0, 0.0]
+            tap.connect("pressed", lambda _g, _n, x, y: down.__setitem__(slice(0, 2), [x, y]))
+            # a swipe that ends on the strip (30 px changes nothing) is not a tap
+            tap.connect("released", lambda _g, _n, x, y: abs(x - down[0]) + abs(y - down[1]) <= EDGE_TAP_PX and GLib.idle_add(lambda: (self.reveal(), False)[1]))
+            box.add_controller(tap)
+            w.present()
+            self.edges.append(w)
+        elif not want and self.edges:
+            for w in self.edges:
+                w.destroy()
+            self.edges = []
+
+    def attach_swipe(self, widget, capture=False):
+        """The bottom-edge swipe on `widget` (the bar, or the full-screen edge strip): Home, or Apps after a rest."""
+        swipe = EdgeSwipe()
+        g = Gtk.GestureDrag()
+        g.set_touch_only(True)
+        if capture:
+            g.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        timer = [0]
+
+        def now():
+            return GLib.get_monotonic_time() // 1000
+
+        def disarm():
+            if timer[0]:
+                GLib.source_remove(timer[0])
+                timer[0] = 0
+
+        def rest():
+            timer[0] = 0
+            if swipe.poll(now()) == "apps":
+                self.swipe_to("apps")
+            return False
+
+        def update(_g, _dx, dy):
+            for ev in swipe.update(dy, now()):
+                if ev == "claim":
+                    g.set_state(Gtk.EventSequenceState.CLAIMED)
+                elif ev == "arm":
+                    disarm()
+                    timer[0] = GLib.timeout_add(REST_MS, rest)
+                elif ev == "disarm":
+                    disarm()
+
+        def end(_g, _dx, dy):
+            disarm()
+            if swipe.end(dy, now()) == "home":
+                self.swipe_to("home")
+
+        g.connect("drag-begin", lambda *_: swipe.begin(not self.ime))
+        g.connect("drag-update", update)
+        g.connect("drag-end", end)
+        g.connect("cancel", lambda *_: (disarm(), swipe.cancel()))
+        widget.add_controller(g)
+
+    def swipe_to(self, where):
+        """Home or Apps from a swipe, then the tick. Run from an idle: the swipe may be on a window this destroys."""
+        def run():
+            if where == "home":
+                if not self.switcher and self.tops.front() is None:
+                    return False  # at Home: nothing
+                self.go_home()
+            else:
+                if self.switcher:
+                    return False
+                self.toggle_switcher()
+            try:
+                with open(TICK_FILE, "w") as f:
+                    f.write(str(int(time.monotonic() * 1000)))
+            except OSError:
+                pass
+            return False
+        GLib.idle_add(run)
+
+    # ================= pan position =================
+    def watch_pan(self):
+        """The compositor pans an app wider than the screen (phone width) and writes "x total view" (logical px) when it moves."""
+        try:
+            with open(PAN_FILE) as f:
+                x, total, view = (int(v) for v in f.read(64).split()[:3])
+        except (OSError, ValueError):
+            return False
+        if view <= 0 or total <= view:
+            self.hide_pan()
+            return False
+        if self.pan_w is None:
+            self.pan_w = layer_window(self, Layer.Layer.OVERLAY, (Layer.Edge.BOTTOM, Layer.Edge.LEFT), ["ks-pan"], exclusive=-1)
+            self.pan_bar = Gtk.Box()
+            self.pan_bar.add_css_class("ks-panbar")
+            self.pan_w.set_child(self.pan_bar)
+        scale = self.W / total
+        width, left = max(24, round(view * scale)), round(max(0, min(x, total - view)) * scale)
+        left = min(left, self.W - width)
+        _top, bottom = self.sizes(self.style_now(), self.phone and self.ime and self.style_now() == "app")
+        bottom = bottom if not (self.fs and not self.revealed) else 0
+        self.pan_bar.set_size_request(width, PAN_BAR)
+        self.pan_w.set_default_size(width, PAN_BAR)
+        Layer.set_margin(self.pan_w, Layer.Edge.LEFT, left)
+        Layer.set_margin(self.pan_w, Layer.Edge.BOTTOM, bottom)
+        self.pan_w.present()
+        if self.pan_timer:
+            GLib.source_remove(self.pan_timer)
+        self.pan_timer = GLib.timeout_add(PAN_HIDE_MS, self.hide_pan)
+        return False
+
+    def hide_pan(self):
+        self.pan_timer = 0
+        if self.pan_w is not None:
+            self.pan_w.set_visible(False)
+        return False
+
+    # ================= clock =================
+    def tick(self):
+        if self.phone and self.tops.front() is not None:
+            self.watch_ime()  # a phone with an app in front: the monitor's safety net, once a second
+        now = time.localtime()
+        hm = time.strftime("%H:%M", now)
+        if getattr(self, "clock", None) is not None and self.clock.get_text() != hm:
+            self.clock.set_text(hm)
+            self.fill_recent()  # the ages move on
+        if getattr(self, "date", None) is not None:
+            d = time.strftime("%A, %-d %B", now)
+            self.date.set_text(d + (" · " + self.system if self.phone else ""))
+        if getattr(self, "status_time", None) is not None:
+            self.status_time.set_text(time.strftime("%a %-d %b · %H:%M", now))
+        if getattr(self, "hdr_time", None) is not None:
+            self.hdr_time.set_text(hm)
+        return True
+
+    # ================= keyboard (phone) =================
+    def watch_ime(self):
+        shown = False
+        try:
+            with open(IME_FILE) as f:  # the app resets it at every session start
+                shown = f.read(8).strip() == "1"
+        except OSError:
+            pass
+        if shown != self.ime:
+            self.ime = shown
+            self.refresh()
+        return False
+
+    # ================= Apps (the switcher) =================
+    def toggle_switcher(self):
+        if self.switcher:
+            self.hide_switcher()
+            return
+        if self.opening:
+            return
+        front = self.tops.front()
+        if front and self.tops.can_capture():
+            # the front app's last frame, before the screen covers it
+            self.opening = True
+            self.capture_front(lambda: self.show_switcher(), front)
+            GLib.timeout_add(600, self.open_late)
+        else:
+            self.show_switcher()
+
+    opening = False
+
+    def open_late(self):
+        if self.opening:
+            self.show_switcher()
+        return False
+
+    def show_switcher(self):
+        self.opening = False
+        if self.switcher:
+            return
+        # exclusive: the compositor gives it the keyboard when it maps, so Back reaches it
+        w = layer_window(self, Layer.Layer.OVERLAY, ALL_EDGES, ["ks-switcher"], keyboard="exclusive")
+        back = Gtk.EventControllerKey()
+        back.connect("key-pressed", lambda _c, kv, _kc, _st: (GLib.idle_add(lambda: (self.hide_switcher(), False)[1]), True)[1] if kv in (Gdk.KEY_Back, Gdk.KEY_Escape) else False)
+        w.add_controller(back)
+        self.switcher = w
+        self.bar_key = None
+        self.refresh()
+        self.fill_switcher()
+        w.present()
+
+    def hide_switcher(self):
+        self.opening = False
+        if self.switcher:
+            self.switcher.destroy()
+            self.switcher = None
+            self.switcher_sig = None
+            self.cards = {}
+            self.refresh()
+
+    def app_area(self):
+        style = self.style_now()
+        top, bottom = self.sizes(style, self.phone and self.ime and style == "app")  # the folded phone bar is the status bar only
+        return 0, top, self.W, max(1, self.H - top - bottom)
+
+    def capture_front(self, then, front=None):
+        """Captures the app in front (what the compositor draws between the bars) as its preview, then calls `then`.
+        At most one capture at a time, one per app every CAPTURE_GAP seconds, and a capture that never answers is given up."""
+        front = front or self.tops.front()
+        now = time.monotonic()
+        if (front is None or self.capture_busy or not self.tops.can_capture() or self.switcher
+                or now - self.last_capture.get(front.id, -CAPTURE_GAP) < CAPTURE_GAP):
+            if then:
+                then()
+            return
+        self.capture_busy = True
+        self.last_capture[front.id] = now
+        tid = front.id
+        x, y, w, h = self.app_area()
+        state = {"over": False, "timer": 0}
+
+        def finish(tex):
+            if state["over"]:
+                return  # the timeout came first, or the answer did
+            state["over"] = True
+            if state["timer"]:
+                GLib.source_remove(state["timer"])
+            self.capture_busy = False
+            cur = self.tops.front()
+            if tex is not None and cur is not None and cur.id == tid and tid in self.tops.handles:
+                self.previews[tid] = self.shrink(tex)
+            if then:
+                then()
+
+        def timed_out():
+            state["timer"] = 0
+            print("kestrel-shell: a capture did not answer: given up", file=sys.stderr)
+            finish(None)
+            return False
+        state["timer"] = GLib.timeout_add(CAPTURE_TIMEOUT_MS, timed_out)
+        self.tops.capture(x, y, w, h, finish)
+
+    def shrink(self, tex):
+        """The capture at card size (it is the whole screen: tens of MB kept per app otherwise)."""
+        width = 720
+        if tex.get_width() <= width:
+            return tex
+        try:
+            height = max(1, round(tex.get_height() * width / tex.get_width()))
+            snap = Gtk.Snapshot()
+            snap.append_scaled_texture(tex, Gsk.ScalingFilter.TRILINEAR, Graphene.Rect().init(0, 0, width, height))
+            node = snap.to_node()
+            renderer = self.home_w.get_native().get_renderer()
+            return renderer.render_texture(node, Graphene.Rect().init(0, 0, width, height)) or tex
+        except Exception as e:
+            print(f"kestrel-shell: preview not scaled: {e!r}", file=sys.stderr)
+            return tex
+
+    def schedule_capture(self, delay):
+        """A preview of the app in front once it has settled."""
+        if self.capture_timer:
+            GLib.source_remove(self.capture_timer)
+        self.capture_timer = GLib.timeout_add(delay, self.capture_timeout)
+
+    def capture_timeout(self):
+        self.capture_timer = 0
+        if not self.switcher and not self.opening:
+            self.capture_front(None)
+        return False
+
+    def preview_widget(self, t, info, width, height):
+        tex = self.previews.get(t.id)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.add_css_class("ks-preview")
+        box.set_overflow(Gtk.Overflow.HIDDEN)
+        box.set_size_request(width, height)
+        box.set_vexpand(False)
+        box.set_valign(Gtk.Align.START)
+        if tex is not None:
+            # the card's size comes from an empty box; the picture is an overlay over it, outside the size
+            # negotiation (its own size, the capture's, must not widen the card), and covers it
+            pic = Gtk.Picture(paintable=tex, can_shrink=True, content_fit=Gtk.ContentFit.COVER,
+                              hexpand=True, vexpand=True, halign=Gtk.Align.FILL, valign=Gtk.Align.FILL)
+            sizer = Gtk.Box(hexpand=True, vexpand=True)
+            sizer.set_size_request(width, height)
+            ov = Gtk.Overlay(hexpand=True, vexpand=True)
+            ov.set_overflow(Gtk.Overflow.HIDDEN)
+            ov.set_child(sizer)
+            ov.add_overlay(pic)
+            box.append(ov)
+        else:
+            # no capture yet (or the compositor offers none): the app's icon on a tinted card
+            bar = Gtk.Box()
+            bar.add_css_class("ks-pbar")
+            bar.set_size_request(-1, 26)
+            box.append(bar)
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER,
+                           vexpand=True, hexpand=True)
+            body.append(icon_image(info.get_icon() if info else None, 64, info.get_display_name() if info else t.app_id))
+            body.append(label(t.title, "ks-ptitle", ellipsize=3, max_width_chars=28))
+            fb = Gtk.Box(vexpand=True, hexpand=True)
+            fb.add_css_class("tint%d" % tint_of(info.get_id() if info else t.app_id))
+            fb.append(body)
+            box.append(fb)
+        return box
+
+    def fill_switcher(self):
+        tops = self.tops.visible()
+        front = self.tops.front()
+        phone = self.phone
+        # drawn again only when a card would look different: a rebuild under the finger loses that tap (the first tap on a card)
+        sig = (self.W, self.H, phone, front.id if front else None, tuple((x.id, x.title, x.id in self.previews) for x in tops))
+        if self.switcher is not None and sig == getattr(self, "switcher_sig", None) and self.switcher.get_child() is not None:
+            return
+        self.switcher_sig = sig
+        self.cards = {}
+        t = self.tok
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        head = Gtk.Box(margin_start=16 if phone else 48, margin_end=16 if phone else 48,
+                       margin_top=24 if phone else 22, margin_bottom=12 if phone else 8)
+        h1 = Gtk.Label(xalign=0, hexpand=True)
+        h1.add_css_class("ks-h1")
+        h1.set_markup(f'Open apps <span foreground="{t["muted"]}" weight="500">· {len(tops)}</span>')
+        if phone:
+            h1.add_css_class("phone-h1")
+        head.append(h1)
+        ca = Gtk.Button(label="Close all", focus_on_click=False, sensitive=bool(tops))
+        ca.add_css_class("ks-btn")
+        ca.add_css_class("ks-closeall")
+        ca.connect("clicked", lambda _b: [self.tops.close(x) for x in list(self.tops.all())])
+        head.append(ca)
+        root.append(head)
+        if not tops:
+            e = label("No apps open. Start one from Home.", "ks-empty", vexpand=True, wrap=True)
+            g = Gtk.GestureClick()
+            g.connect("released", lambda *_: self.go_home())
+            e.add_controller(g)
+            if phone:
+                e.set_valign(Gtk.Align.START)
+                e.set_margin_top(80)
+            root.append(e)
+            self.switcher.set_child(root)
+            return
+        if phone:
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=16, margin_end=16, margin_top=4, margin_bottom=8)
+            for x in tops:
+                col.append(self.card(x, front, True))
+            sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            sc.set_child(col)
+        else:
+            row = Gtk.Box(spacing=28, margin_start=48, margin_end=48, valign=Gtk.Align.CENTER)
+            for x in tops:
+                row.append(self.card(x, front, False))
+            sc = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            sc.set_child(row)
+        root.append(sc)
+        self.switcher.set_child(root)
+
+    def card(self, x, front, phone):
+        info = info_for(x.app_id)
+        name = info.get_display_name() if info else (x.app_id or "App")
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12 if not phone else 0)
+        if phone:
+            outer.add_css_class("ks-card")
+            outer.set_overflow(Gtk.Overflow.HIDDEN)
+        else:
+            outer.set_size_request(340, -1)
+            outer.set_valign(Gtk.Align.CENTER)
+            outer.set_halign(Gtk.Align.START)
+            outer.set_hexpand(False)
+        head = Gtk.Box(spacing=10)
+        if phone:
+            head.set_margin_start(12)
+            head.set_margin_end(8)
+            head.set_margin_top(8)
+            head.set_margin_bottom(8)
+        head.append(tile(info, 32 if phone else 36, in_card=True, fallback_name=x.app_id))
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        nm = Gtk.Box(spacing=8)
+        nm.append(label(name, "ks-name", xalign=0, ellipsize=3))
+        if front is not None and x.id == front.id:
+            nm.append(label("In front", "ks-pill"))
+        text.append(nm)
+        sub = label(x.title, "ks-sub", xalign=0, ellipsize=3)
+        text.append(sub)
+        self.cards[x.id] = sub
+        head.append(text)
+        cl = button(self.centered(glyph("close", 18, self.tok["text"], 2)), "ks-round", "filled", action=lambda x=x: self.tops.close(x))
+        cl.set_valign(Gtk.Align.CENTER)
+        head.append(cl)
+        outer.append(head)
+        ph = 150 if phone else self.preview_height()
+        pw = (self.W - 34) if phone else 340
+        pv = self.preview_widget(x, info, pw, ph)
+        if phone:
+            pv.add_css_class("p")
+        pb = button(pv, "ks-pv", action=lambda x=x: self.bring(x))
+        pb.set_vexpand(False)
+        pb.set_valign(Gtk.Align.START)
+        pb.add_css_class("ks-btn")
+        outer.append(pb)
+        return outer
+
+    def preview_height(self):
+        # the shape of the screen between the bars, within the 420 px card
+        _, _, w, h = self.app_area()
+        return max(200, min(420, round(340 * h / max(w, 1))))
+
+    # ================= events =================
+    def changed(self, set_changed=True):
+        front = self.tops.front()
+        opened = False
+        # Recent: an app is used when it opens and when it closes
+        if set_changed:
+            ids = {t.id for t in self.tops.visible()}
+            opened = bool(ids - self.known_ids)
+            self.known_ids = ids
+            now_seen = {}
+            for t in self.tops.visible():
+                i = info_for(t.app_id)
+                if i:
+                    now_seen[t.id] = i.get_id()
+            for tid, aid in now_seen.items():
+                if tid not in self.seen:
+                    self.used(aid)
+            for tid, aid in self.seen.items():
+                if tid not in now_seen and tid not in self.tops.handles:
+                    self.used(aid)
+                    self.previews.pop(tid, None)
+            self.seen = now_seen
+            for tid in [k for k in list(self.previews) + list(self.last_capture) if k not in self.tops.handles]:
+                self.previews.pop(tid, None)
+                self.last_capture.pop(tid, None)
+            self.fill_recent()
+        # previews are taken when the shell changes the screen (Apps, Home, bring, launch) and once after
+        # an app opens (a changing title or a window coming to the front causes no capture)
+        if opened:
+            self.schedule_capture(900)
+        if self.switcher and set_changed:
+            self.fill_switcher()
+        elif self.switcher:
+            # titles only: updated in place (rebuilding would lose a tap in progress)
+            for h in self.tops.visible():
+                lbl = self.cards.get(h.id)
+                if lbl is not None and lbl.get_text() != h.title:
+                    lbl.set_text(h.title)
+        self.refresh()
+
+
+
+def wait_for_compositor(seconds=45):
+    """The session's compositor socket can be missing, or not yet connectable, for a while after the
+    session starts (a slow start). Failing at once spends kestrel-init's budget (5 failures in a minute,
+    then no shell for the whole session: no bars and nothing taking touch); so wait here instead."""
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel"), os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(path)
+            s.close()
+            return
+        except OSError as e:
+            s.close()
+            if time.monotonic() >= end:
+                print(f"kestrel-shell: no compositor at {path} after {seconds} s: {e}", file=sys.stderr)
+                return
+            time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    wait_for_compositor()
+    sys.exit(Shell().run([]))

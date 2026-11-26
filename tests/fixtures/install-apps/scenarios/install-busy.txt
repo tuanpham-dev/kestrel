@@ -1,0 +1,20 @@
+# The installer is busy with something the window never saw: the request is refused before it starts and the child's
+# sentence shows once, in one dialog.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on install gimp
+  rc 1
+  err Firefox is being removed. Wait until it is done.
+@wait-idle
+@click gimp Install
+@expect-dialog Firefox is being removed. Wait until it is done.
+@expect-dialog-button Close
+@snapshot busy
+@click-dialog Close
+@expect-no-dialog
+@sleep 1800
+@expect-no-dialog
+@expect-row gimp install

@@ -1,0 +1,8 @@
+distro	debian	Debian
+caps	multi
+catalog	@CATALOG@
+done	multi:gimp,krita
+multi	failed	single
+app	gimp	installed	
+app	krita	failed	A package could not be found.
+all	Krita could not be installed.

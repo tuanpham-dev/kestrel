@@ -1,0 +1,66 @@
+# Keyboard: Tab order, Enter starts an install, Space ticks a row, Escape leaves Select mode and closes a dialog,
+# Tab moves between a dialog's buttons. The keys are driven as the focus chain and the focused widget's own action.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp
+  out 640000000 900000000 exact
+@wait-idle
+@expect-focus chip-All
+@key Tab
+@expect-focus chip-Internet
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@expect-focus chip-Development
+@key Tab
+@expect-focus select
+@key Tab
+@expect-focus btn-firefox
+@key Tab
+@expect-focus btn-chromium
+@key Tab
+@expect-focus btn-google-chrome
+@key ISO_Left_Tab
+@expect-focus btn-chromium
+# Select mode: rows take the focus, Space ticks, Escape leaves
+@focus select
+@click-select
+@key Tab
+@expect-focus check-google-chrome
+@key Tab
+@expect-focus check-thunderbird
+@key space
+@expect-selected thunderbird
+@key Tab
+@key space
+@expect-selected thunderbird,qbittorrent
+@expect-bar Install 2 apps · Checking the size
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@key Tab
+@expect-focus bar-button
+@key Return
+@expect-dialog Install 2 apps?
+@expect-focus dlg-Cancel
+@key Tab
+@expect-focus dlg-Install
+@key Tab
+@expect-focus dlg-Cancel
+@key Escape
+@expect-no-dialog
+@expect-selected thunderbird,qbittorrent
+@key Escape
+@expect-select-mode false
+@expect-selected

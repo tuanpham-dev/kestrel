@@ -1,0 +1,1819 @@
+#!/bin/sh
+# Installs a full desktop for the app's Settings (Settings → Desktop): reads one request per line
+# from $XDG_RUNTIME_DIR/desktop-request, a FIFO only the app's own uid can reach:
+#   install plasma | install gnome | install touch                       (v1)
+#   v2 install TARGET | v2 cancel TARGET | v2 status TARGET               (v2)
+#   v2 size TARGET: what is still to download (dry run), as "TARGET DOWNLOAD INSTALLED" in $run/desktop-size
+#   v2 install|status|size|cancel app:ID: an app of Kestrel's list (kestrel-app list; share/apps) instead of a desktop
+#   v2 remove app:ID | v2 patch app:ID | v2 plan-remove app:ID: the app's removal, Kestrel's options for it, and
+#     what its removal would remove, as "app:ID ok N" | "app:ID refused PKG..." | "app:ID failed" in $run/app-plan
+# A request about an app may end with a TOKEN (1 to 32 letters and digits): v2 install|remove|patch|plan-remove|size|status|cancel
+# app:ID TOKEN. Every answer to it names the target as app:ID#TOKEN (the status lines, "v2 state", the app-plan and
+# desktop-size answers), so a client that waits for its own request is never taken in by another one's line; a request without
+# a token is answered with the plain app:ID. "v2 status app:ID" answers "v2 state TARGET STATE" (installed, unpatched, missing or
+# unavailable), apart from the results of installs; desktops keep done/idle.
+# Every request that names an app of the list is answered (a refusal is "v2 failed app:ID 0 SENTENCE"; only a
+# request that is malformed or names no app is logged without an answer), a request while another one runs
+# excepted: the running line is written again.
+# Several apps (protocol v2, announced by the line "v2 multi" in $run/desktop-caps, written when this program starts):
+#   v2 install multi:ID1,ID2[,ID...] TOKEN   2 to 15 ids of the list, no duplicates, TOKEN required: one install operation
+#   v2 cancel multi:ID1,ID2 [TOKEN]          as for an app: only in a download phase
+#   v2 size multi:ID1[,ID...] TOKEN          1 to 15 ids: "multi:IDS#TOKEN DOWNLOAD INSTALLED APPROX" | "multi:IDS#TOKEN failed" in
+#                                            $run/desktop-size (DOWNLOAD and INSTALLED are the dry run of the apps whose source is on
+#                                            the system, APPROX the catalog's approximate size of the others, 0 = exact)
+#   v2 running multi:IDS#TOKEN PHASE PERCENT DONE TOTAL TEXT[<TAB>ACTIVITY] | v2 done multi:IDS#TOKEN |
+#   v2 failed multi:IDS#TOKEN DONE SENTENCE  (a whole-selection failure, or "Cancelled"); each app's result is in $run/multi-record:
+#     v2 multi TOKEN STATE MODE              STATE running|done|failed|cancelled, MODE combined|single
+#     app ID STATUS[ SENTENCE]               waiting|downloading|installing|installed|failed|none, in request order (none: no result)
+#     all SENTENCE                           only with STATE failed
+#   The record is replaced as a whole at every change, deleted when this program starts and when any other operation starts;
+#   at the end of an operation the final record comes first, then the final status line, then the phase file goes. A request of
+#   the right shape (multi:[a-z0-9,-]+, a valid token) with an unknown or repeated id or a count out of range is answered
+#   ("v2 failed multi:LIST#TOKEN 0 The apps could not be installed together: the request was not understood." / "multi:LIST#TOKEN failed").
+#   One download and one install run for the whole set; when the package manager cannot find a package, the apps go one by one
+#   (MODE single). Test switches (KESTREL_DESKTOPD_TEST=1 only): $work/test-break-app (ids: their packages get a package that does
+#   not exist), $work/test-unreachable-source (an id: its source check cannot reach the vendor), $work/test-fail-deb (apt: a
+#   root-owned .deb in $work that is part of the combined run).
+# TARGET is xfce, plasma, gnome or touch, with ":full" after a desktop for its Full app set (Minimal
+# is the default), or apps:full: the Full set for the system's installed desktop (the desktop in
+# /etc/kestrel/desktop when it is installed, else the first of xfce, plasma, gnome that is).
+# It runs the system's package manager for that desktop's packages (a fixed list per distribution,
+# desktop and app set: share/desktop-sets.tsv, next to this program's directory; nothing else is
+# accepted): apt-get (Debian, Ubuntu), dnf (Fedora), pacman (Arch Linux ARM).
+# "kestrel-desktopd check [TARGET]" prints what is installed (see below); "kestrel-desktopd size TARGET"
+# prints the download and installed bytes of a target's dry run (the numbers tools/image-index.py lists).
+# Before anything is installed its size is checked against the free space.
+# Progress goes to /run/kestrel/desktop-status, one line, replaced as it changes. A v1 request is
+# answered in v1 lines:
+#   running NAME PERCENT TEXT | done NAME | failed NAME TEXT
+# a v2 request in v2 lines (the leading "v2" tells the app which format it reads):
+#   v2 running NAME PHASE PERCENT DONE_BYTES TOTAL_BYTES TEXT[<TAB>ACTIVITY] | v2 done NAME | v2 failed NAME DONE_BYTES TEXT
+# ACTIVITY (optional, after one TAB inside the TEXT field) is the package manager's latest meaningful
+# line ("Unpacking libgtk-4-1 (4.18.6)...", "Setting up gnome-shell (50.1)..."): printable ASCII, at most
+# 200 characters, refreshed with the progress line (once a second). An app that does not know it shows
+# it after the text; a v1 line never carries it. It lives in the status line only: no extra file in $run.
+# PHASE is download (packages are fetched; cancel works) or install (the package manager installs;
+# cancel is refused).
+# DONE_BYTES/TOTAL_BYTES count every package the install needs (apt-get --print-uris against an
+# empty archive directory; dnf's "Total size of inbound packages"; pacman -Sp's sizes), so packages
+# kept from an earlier try count as done: Try again starts at the MB reached). v2 status NAME rewrites the line (done when installed, idle otherwise).
+# A request while an install runs is not started: the running install's own progress line is
+# written again (it names the running install; the app compares the name with its request).
+# A failure text is a sentence ("No internet connection: the download stopped at N MB.", "A package
+# could not be found.", "Not enough space ...") with the log path, never a raw log line.
+# The app chooses the desktop itself (/etc/kestrel/desktop) once it is installed; the new desktop
+# starts with the next session. A desktop's apps (Konsole, Dolphin, Files...) also work in XFCE.
+# every program here is parsed by its English text (progress lines, failure causes): the guest's
+# LANG (Android's language, kestrel-init passes it on) must not change them
+export LC_ALL=C LANGUAGE=C
+# the package manager of this distribution
+if command -v apt-get >/dev/null 2>&1; then PM=apt
+elif command -v dnf5 >/dev/null 2>&1 || command -v dnf >/dev/null 2>&1; then PM=dnf
+elif command -v pacman >/dev/null 2>&1; then PM=pacman
+else PM=; fi
+DNF=$(command -v dnf5 || command -v dnf)
+# pacman 7 downloads as an unprivileged user inside a Landlock sandbox, which Android's kernel and
+# Kestrel's runtime do not offer ("restricting filesystem access failed"): off where pacman knows it
+# (an image's pacman.conf may already say DisableSandbox)
+PACMAN_OPTS=
+[ "$PM" = pacman ] && pacman -S --help 2>&1 | grep -q -- --disable-sandbox && PACMAN_OPTS=--disable-sandbox
+
+# the distribution, as desktop-sets.tsv names it: debian, ubuntu, fedora, arch
+distro_key() {
+    ( . /etc/os-release 2>/dev/null
+      case " $ID $ID_LIKE " in
+          *" ubuntu "*) echo ubuntu ;;
+          *" debian "*) echo debian ;;
+          *" fedora "*) echo fedora ;;
+          *" arch "*|*" archarm "*) echo arch ;;
+          *) case "$PM" in apt) echo debian ;; dnf) echo fedora ;; pacman) echo arch ;; esac ;;
+      esac )
+}
+DISTRO=$(distro_key)
+
+# Kestrel's app list program (the bundle's bin/kestrel-app): Ubuntu's Mozilla repository and snapd pin are its
+# `__setup`, and the app names of desktop-sets.tsv ("@firefox") are its `__pkgs`
+apptool() {
+    for t in /opt/kestrel/tools/bin/kestrel-app "$(dirname "$0")/../bin/kestrel-app" /usr/bin/kestrel-app; do
+        [ -x "$t" ] && { echo "$t"; return 0; }
+    done
+    return 1
+}
+# Ubuntu: Mozilla's apt repository and the firefox and snapd pins (Minimal's Firefox comes from it), the same code
+# as `sudo apt install firefox` relies on; before any install or size dry run, files only
+prepare_repos() {
+    [ "$DISTRO" = ubuntu ] && [ "$PM" = apt ] || return 0
+    t=$(apptool) && { "$t" __setup >/dev/null 2>&1 || true; }
+    return 0
+}
+
+# --- catalog pin: the catalog of one request
+# share/apps of the tools bundle is a link to the catalog the app chose (it can be switched while this program runs). Each
+# request resolves it once to its physical folder and exports that as KESTREL_APP_CATALOG, so every kestrel-app run of the
+# request (the size helper and the background steps are forked from this shell after that) reads one catalog, whatever the
+# app switches in between. Tools without apps-builtin (older bundles) resolve to a folder kestrel-app ignores: it reads its own.
+catlink=/opt/kestrel/tools/share/apps
+catbuiltin=/opt/kestrel/tools/share/apps-builtin
+CATPIN=
+pin_catalog() {
+    pc_d=$(cd "$catlink" 2>/dev/null && pwd -P) || pc_d=
+    { [ -n "$pc_d" ] && [ -f "$pc_d/ORDER" ]; } || pc_d=$catbuiltin
+    # another folder than the one the list was read from: ask again (app_fill)
+    [ "$pc_d" = "$CATPIN" ] || { CATPIN=$pc_d; ALC=; }
+    KESTREL_APP_CATALOG=$CATPIN
+    export KESTREL_APP_CATALOG
+}
+# --- end catalog pin
+
+# --- the apps of Kestrel's list (kestrel-app list: ID, state, name)
+# (the ids and names are the catalog's of the request, read-only: asked again only when the catalog changed, because each call of
+# the program takes a moment)
+ALC=
+# filled in the main shell (a call inside a pipeline or $( ) would lose it), at start and by valid_app
+app_fill() { [ -n "$ALC" ] || { at=$(apptool) && ALC=$("$at" list 2>/dev/null); }; }
+# AID = the id of an app target, without its token
+aid() { AID=${1#app:}; AID=${AID%%#*}; }
+# MIDS = the ids of a multi:IDS[#TOKEN] name, as words
+mids() { MIDS=${1#multi:}; MIDS=${MIDS%%#*}; MIDS=$(printf '%s' "$MIDS" | tr ',' ' '); }
+valid_app() { # ID: an id of the list (never a path)
+    case $1 in ''|*[!a-z0-9-]*) return 1 ;; esac
+    app_fill
+    printf '%s\n' "$ALC" | awk -F '\t' -v i="$1" '$1 == i { f = 1 } END { exit !f }' && return 0
+    # a miss may be a cached list that is out of date (list hides a retired app until it is installed): ask once more
+    ALC=; app_fill
+    printf '%s\n' "$ALC" | awk -F '\t' -v i="$1" '$1 == i { f = 1 } END { exit !f }'
+}
+app_name() { printf '%s\n' "$ALC" | awk -F '\t' -v i="$1" '$1 == i { print $3 }'; }
+# unavailable | missing | unpatched | installed
+app_state() { at=$(apptool) && { "$at" check "$1" 2>/dev/null || true; }; }
+distro_name() { case "$DISTRO" in debian) echo Debian ;; ubuntu) echo Ubuntu ;; fedora) echo Fedora ;; arch) echo "Arch Linux" ;; *) echo "this system" ;; esac; }
+# the apt entry or dnf repository file Kestrel wrote for the app's vendor repository (its record, root's own)
+app_entry() { # ID
+    sed -n '\#^/etc/apt/sources\.list\.d/[A-Za-z0-9._-]*\.\(sources\|list\)$#p;\#^/etc/yum\.repos\.d/[A-Za-z0-9._-]*\.repo$#p' "/var/lib/kestrel/apps/$1.repo" 2>/dev/null | head -n 1
+}
+# the app an install, removal or patch is about: set by install_desktop, remove_app and patch_app (empty for a desktop)
+APP= APPNAME= OP=install PLAN_N=0
+# the app's repository entry goes when the app is not installed: after a failed or cancelled install
+app_cleanup() {
+    [ -n "$APP" ] && [ "$OP" = install ] || return 0
+    [ "$(app_state "$APP")" = missing ] || return 0
+    at=$(apptool) && "$at" __repo-remove "$APP" >>"$LOG" 2>&1
+    return 0
+}
+
+# the package lists: one line per distribution, desktop and set, fields separated by tabs
+#   DISTRO  DESKTOP (all|xfce|plasma|gnome|touch)  SET (minimal|full)  PACKAGES
+# "all" is what every desktop of the distribution adds; "touch" is the Touch shell's libraries,
+# which every desktop adds. A "full" line lists what Full adds to Minimal. A package ending in "-" is
+# removed from the transaction (apt).
+SETS=
+for f in "$(dirname "$0")/../share/desktop-sets.tsv" /opt/kestrel/tools/share/desktop-sets.tsv /usr/share/kestrel/desktop-sets.tsv; do
+    [ -r "$f" ] && { SETS=$f; break; }
+done
+# a token "@ID" is an app of Kestrel's list: its packages come from the program (the one definition of the
+# names). When the program is missing or fails the token stays as "@!" and packages() fails (status 2):
+# never a silent empty expansion
+row() { # DESKTOP SET: the packages of that line for this distribution
+    [ -n "$SETS" ] || return 0
+    for t in $(awk -F '\t' -v d="$DISTRO" -v k="$1" -v s="$2" '$1 == d && $2 == k && $3 == s { print $4 }' "$SETS"); do
+        case $t in
+            @*) if tool=$(apptool) && p=$("$tool" __pkgs "${t#@}" 2>/dev/null) && [ -n "$p" ]; then printf '%s ' "$p"; else printf '@! '; fi ;;
+            *) printf '%s ' "$t" ;;
+        esac
+    done
+}
+
+# TARGET = DESKTOP[:full] | apps:full -> its parts (target_desktop, target_full)
+target_desktop() { # TARGET: the desktop it is about; empty (status 1) for apps:full with no desktop installed
+    case "$1" in
+        apps:full)
+            d=$(sed -n '1{s/ .*//;p;}' /etc/kestrel/desktop 2>/dev/null)
+            case "$d" in plasma-apps) d=plasma ;; gnome-apps) d=gnome ;; touch) d=xfce ;; esac
+            for c in "$d" xfce plasma gnome; do
+                case "$c" in xfce|plasma|gnome) [ "$(packages_missing "$c")" = 0 ] && { echo "$c"; return 0; } ;; esac
+            done
+            return 1 ;;
+        *) echo "${1%%:*}" ;;
+    esac
+}
+target_full() { case "$1" in *:full) return 0 ;; *) return 1 ;; esac; }
+
+# 0 when Mutter's development kit window program (GNOME Shell 51's --devkit viewer) is installed
+devkit_viewer() {
+    for f in /usr/libexec/mutter-devkit /usr/lib/mutter-devkit /usr/lib64/mutter-devkit /usr/lib/*-linux-gnu/mutter-devkit; do
+        [ -x "$f" ] && return 0
+    done
+    return 1
+}
+
+# 0 when the desktop's own start program is there (the touch shell: its program and every library
+# it loads, whichever distribution's paths they are in)
+packages_missing() {
+    case "$1" in
+        # what the session starts: the settings daemon, and the panel and the desktop only with the
+        # Touch shell off (KESTREL_TOUCH_SHELL from the session; unset counts as off)
+        xfce)
+            if [ -x /usr/bin/xfsettingsd ] && { [ "$KESTREL_TOUCH_SHELL" = on ] || { [ -x /usr/bin/xfce4-panel ] && [ -x /usr/bin/xfdesktop ]; }; }; then echo 0; else echo 1; fi ;;
+        plasma) [ -x /usr/bin/startplasma-wayland ] && echo 0 || echo 1 ;;
+        # GNOME Shell 51 and newer (no --nested) need Mutter's development kit window
+        gnome) [ -x /usr/bin/gnome-shell ] && { devkit_viewer || gnome-shell --help 2>&1 | grep -q -- --nested; } && echo 0 || echo 1 ;;
+        touch)
+            # the shell's own start check (python3 -I, GTK 4, layer-shell, Gsk and Graphene), bounded in time
+            sh=/opt/kestrel/tools/libexec/kestrel-shell
+            [ -x "$sh" ] || sh=/usr/libexec/kestrel/kestrel-shell
+            [ -x "$sh" ] && timeout 20 python3 -I "$sh" --check >/dev/null 2>&1 && echo 0 || echo 1 ;;
+        *) echo 1 ;;
+    esac
+}
+
+# 0 when the Full set of desktop NAME is installed (every package of its "full" lines, and "all"'s)
+full_installed() { # NAME
+    list=$(row "$1" full; row all full)
+    [ -n "$(echo $list)" ] || return 0
+    case $list in *@*) return 1 ;; esac
+    list=$(for p in $list; do case "$p" in *-) ;; *) echo "$p" ;; esac; done)
+    case "$PM" in
+        apt) for p in $list; do [ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null)" = "ii " ] || return 1; done ;;
+        dnf) rpm -q $list >/dev/null 2>&1 ;;
+        pacman) pacman -Q $list >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+# 0 when TARGET's install is complete: a desktop's start program (and its Full set when asked), an app's files
+target_ok() { # TARGET [DESKTOP]
+    case "$1" in
+        app:*) aid "$1"; case "$(app_state "$AID")" in installed|unpatched) return 0 ;; esac; return 1 ;;
+        # the internal target of a multi operation: the apps in $LEFT
+        set:*) for tk in $LEFT; do case "$(app_state "$tk")" in installed|unpatched) ;; *) return 1 ;; esac; done; return 0 ;;
+    esac
+    d=${2:-$(target_desktop "$1")} || return 1
+    [ "$(packages_missing "$d")" = 0 ] && { ! target_full "$1" || full_installed "$d"; }
+}
+
+# "kestrel-desktopd check [TARGET]": prints a line per desktop (xfce, plasma, gnome, touch):
+#   NAME installed minimal|full    (full when its Full app set is installed too; the Touch shell has none)
+#   NAME missing
+# and exits 0 when TARGET (NAME, NAME:full, apps:full) is installed, 1 when not (the session's init
+# asks before it starts a desktop or the shell). Without a TARGET it lists every desktop and exits 0.
+if [ "$1" = check ]; then
+    for d in xfce plasma gnome touch; do
+        case "$2" in ''|"$d"|"$d":*|apps:*) ;; *) continue ;; esac
+        if [ "$(packages_missing "$d")" = 0 ]; then
+            if [ "$d" != touch ] && full_installed "$d"; then echo "$d installed full"; else echo "$d installed minimal"; fi
+        else echo "$d missing"; fi
+    done
+    [ -z "$2" ] && exit 0
+    d=$(target_desktop "$2") || exit 1
+    [ "$(packages_missing "$d")" = 0 ] || exit 1
+    target_full "$2" && { full_installed "$d" && exit 0; exit 1; }
+    exit 0
+fi
+
+run=/run/kestrel
+# working files (pids, flags, the package list, measures) in a directory only root can reach: $run
+# belongs to the desktop user, and a file there must not steer what runs as root
+work=/run/kestrel-desktopd
+mkdir -p "$work" && chown 0:0 "$work" && chmod 700 "$work" || { echo "kestrel-desktopd: cannot make $work" >&2; exit 1; }
+fifo="$run/desktop-request"
+status="$run/desktop-status"
+# the app writes requests and reads the status: in root mode it is the desktop user (the run
+# directory's owner), not root
+owner=$(stat -c %u:%g "$run")
+SELF=$0
+
+# test switch: a package that does not exist is added whenever one of the ids named in $work/test-break-app is part of the answer
+break_pkgs() { # ID...
+    [ "$KESTREL_DESKTOPD_TEST" = 1 ] && [ -r "$work/test-break-app" ] || return 0
+    for bi in "$@"; do
+        for bj in $(cat "$work/test-break-app"); do [ "$bi" = "$bj" ] && { printf ' kestrel-test-no-such-package'; return 0; }; done
+    done
+    return 0
+}
+packages() { # TARGET: the packages of the install, from desktop-sets.tsv (an app: its packages on this system)
+    case "$1" in
+        app:*) pk_t=$(apptool) || return 2; aid "$1"; pk_p=$("$pk_t" __pkgs "$AID" 2>/dev/null) || return 1; printf '%s%s\n' "$pk_p" "$(break_pkgs "$AID")"; return ;;
+        # the ids in $LEFT: the union of their packages (the combined run of a multi operation also holds the test switch's .deb)
+        set:*)
+            pk_t=$(apptool) || return 2
+            pk_l=
+            for pk_i in $LEFT; do pk_p=$("$pk_t" __pkgs "$pk_i" 2>/dev/null) || return 1; pk_l="$pk_l $pk_p"; done
+            pk_l="$pk_l$(break_pkgs $LEFT)"
+            if [ "$MODE" = combined ] && [ "$KESTREL_DESKTOPD_TEST" = 1 ] && [ "$PM" = apt ] && [ -r "$work/test-fail-deb" ]; then
+                pk_d=$(cat "$work/test-fail-deb")
+                case $pk_d in "$work"/*.deb) [ -f "$pk_d" ] && pk_l="$pk_l $pk_d" ;; esac
+            fi
+            echo $(printf '%s\n' "$pk_l" | tr ' ' '\n' | awk 'NF && !s[$0]++')
+            return ;;
+    esac
+    d=$(target_desktop "$1") || return 1
+    all=all
+    [ "$d" = touch ] && all=none   # the "all" lines are for the desktops, not the shell alone
+    if [ "$1" = apps:full ]; then
+        # the Full apps on top of the installed desktop: only what Full adds
+        list="$(row "$d" full) $(row $all full)"
+    else
+        list="$(row "$d" minimal) $(row $all minimal)"
+        # NAME:full is the desktop with its Full apps in one install
+        target_full "$1" && list="$list $(row "$d" full) $(row $all full)"
+        # the Touch shell's libraries come with every desktop (KDE apps and GNOME apps use the shell as their launcher)
+        [ "$d" != touch ] && list="$list $(row touch minimal)"
+        # GNOME Shell 51 and newer run in Mutter's development kit window (kestrel-gnome), where the
+        # distribution packages it separately on Debian and Ubuntu: added when the archive has it
+        if [ "$d" = gnome ] && [ "$PM" = apt ]; then
+            apt-cache policy mutter-devkit 2>/dev/null | grep -q 'Candidate: [0-9]' && list="$list mutter-devkit"
+        fi
+    fi
+    case $list in *@*) return 2 ;; esac
+    echo $list
+}
+
+LOG=/var/log/kestrel/desktop-install.log
+# a lost network must fail fast: one retry, 20 s without an answer
+APT_NET="-o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
+# dnf: RPM cannot set file capabilities under Kestrel's runtime (the install fails on them), so
+# they are left out; weak dependencies are not installed (as apt's --no-install-recommends)
+DNF_OPTS="-y --setopt=install_weak_deps=False --setopt=tsflags=nocaps --setopt=timeout=20 --setopt=minrate=1000 --setopt=retries=1"
+PACMAN_DB=/var/lib/pacman
+# Kestrel's own test hook, only when root asks for it with KESTREL_DESKTOPD_TEST=1 in this program's environment:
+# a file $work/test-unreachable sends the package managers to a proxy that is not there (no internet connection)
+test_proxy() {
+    [ "$KESTREL_DESKTOPD_TEST" = 1 ] && [ -e "$work/test-unreachable" ] || return 0
+    export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9
+}
+V=1          # the format of the current install's status lines
+done_b=0 total_b=0
+
+# a file in $run (the desktop user's directory) is written in one go: the temp file is created exclusively (no existing file or
+# link is ever opened) with mode 644 from umask 022, in the same directory, and renamed over the answer. Nothing here
+# changes a file's mode or owner by its path: a link put there cannot send root anywhere.
+put_run() { # DEST TEXT
+    pr_n=0
+    while :; do
+        pr_t=$run/.tmp.$$.$pr_n
+        if ( umask 022; set -C; printf '%s\n' "$2" > "$pr_t" ) 2>/dev/null; then mv -f "$pr_t" "$1"; return; fi
+        pr_n=$((pr_n + 1))
+        [ "$pr_n" -le 200 ] || return 1
+    done
+}
+say() { put_run "$status" "$*"; }
+
+# the status line of a running install: emit V NAME PHASE PERCENT DONE TOTAL TEXT
+emit() {
+    if [ "$1" = 2 ]; then say "v2 running $2 $3 $4 $5 $6 $7"
+    else say "running $2 $4 ${7%%"$TAB"*}"; fi
+}
+
+TAB=$(printf '\t')
+# --- activity filter (tools/test-desktopd-activity.sh extracts this block) ---
+# stdin: the tail of the package manager's output; prints the last meaningful line, or nothing.
+# Kept: apt Get:/Unpacking/Setting up/Removing/Processing triggers, dnf Downloading/Installing/Upgrading/Removing/Running
+# scriptlet (dnf5's "[ 7/45] " and dnf4's "Installing : " forms), pacman downloading/installing/upgrading
+# ("(3/10) " prefix; dnf5's download meter "[3/29] NAME-0:1.2-3 100% | ..." shows as "Downloading NAME-0:1.2-3"); a trailing meter ("100% | 1.2 MiB/s | ...", "[####] 100%") is cut off. Skipped: blanks, progress meters (percent, speed, bars), warnings, table headers and "Installing 29 packages". Carriage-return
+# redraws split into lines; control characters go; the line is cut at 200 characters.
+pm_activity() {
+    tr '\r' '\n' | sed -e "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g" | tr -d '\000-\010\013\014\016-\037\177' | sed -e 's/^[[:space:]]*//' -e 's/^\[ *[0-9]*\/ *[0-9]*\] *\([^ ]*-[0-9]*:[^ ]*\)  *[0-9.]*%.*$/Downloading \1/' -e 's/^\[ *[0-9]*\/ *[0-9]*\] *//' -e 's/^([0-9]*\/[0-9]*) *//' -e 's/^\(Installing\|Upgrading\|Reinstalling\|Removing\|Erasing\|Running scriptlet\|Downloading\) *: */\1 /' -e 's/[[:space:]]*\[[#=. -]\{3,\}\][[:space:]]*[0-9]*%*[[:space:]]*$//' -e 's/[[:space:]]\+[0-9.]\+%[[:space:]]*|.*$//' |
+        grep -aiE '^(Get:|Unpacking |Setting up |Processing triggers |Downloading |Installing |Upgrading |Reinstalling |Removing |Erasing |Running scriptlet|downloading |installing |upgrading |reinstalling |removing )' |
+        grep -aviE '([0-9.]+%|[0-9.]+ *[KMG]i?B/s|\[[#=. -]{5,}\]|warning|:$|^(Installing|Upgrading|Reinstalling|Removing|Erasing|Downloading|Running scriptlet) *$|^[A-Za-z]+ [0-9]+ packages?)' |
+        tail -n 1 | tr -cd '[:print:]' | tr -s ' ' | cut -c1-200
+}
+# --- end activity filter ---
+
+# progress line: progress NAME PHASE PERCENT TEXT (bytes in $done_b / $total_b); the fields are
+# kept in $work/.desktop-line so a request that finds the install busy can answer with them
+progress() {
+    # every line of a multi operation names the operation (SNAME), whatever the step passes
+    pg_n=${SNAME:-$1} pg_p=$3
+    # a download that starts with its bytes in the cache already (an earlier, cancelled run) shows its percentage, not 0
+    if [ "$2" = download ] && [ "$3" = 0 ] && [ "${total_b:-0}" -gt 0 ] 2>/dev/null && [ "${done_b:-0}" -gt 0 ] 2>/dev/null; then
+        pg_p=$((done_b * 100 / total_b)); [ "$pg_p" -le 100 ] || pg_p=100
+    fi
+    printf '%s\n' "$pg_n $2 $pg_p $done_b $total_b $4" > "$work/.desktop-line.tmp" && mv -f "$work/.desktop-line.tmp" "$work/.desktop-line"
+    emit "$V" "$pg_n" "$2" "$pg_p" "$done_b" "$total_b" "$4"
+}
+
+finish() { # finish ok|fail NAME TEXT
+    [ "$1" = ok ] || app_cleanup
+    if [ "$V" = 2 ]; then
+        if [ "$1" = ok ]; then say "v2 done $2"; else say "v2 failed $2 $done_b $3"; fi
+    else
+        if [ "$1" = ok ]; then say "done $2"; else say "failed $2 $3"; fi
+    fi
+    rm -f "$work/.desktop-line"
+}
+
+# bytes of the wanted packages ($work/.desktop-uris: "file size" lines) now in the archive cache
+cached_bytes() {
+    case "$PM" in
+    dnf)
+        # the wanted rpms (or parts of them) in dnf's package caches; others there (an earlier
+        # install's, other repositories') do not count
+        find /var/cache/libdnf5 /var/cache/dnf -path '*/packages/*' -type f -name '*.rpm*' -printf '%f %s\n' 2>/dev/null | awk '
+            NR == FNR { want[$1] = $2; next }
+            { n = $1; sub(/\.part$/, "", n)
+              if (n in want) { v = $2 > want[n] ? want[n] : $2; if (v > have[n]) have[n] = v } }
+            END { s = 0; for (n in have) s += have[n]; print s }' "$work/.desktop-uris" -
+        return ;;
+    pacman)
+        # "name.part" files wait in the cache or in the download user's directory inside it
+        find /var/cache/pacman/pkg -type f -name '*.pkg.tar*' ! -name '*.sig' -printf '%f %s\n' 2>/dev/null | awk '
+            NR == FNR { want[$1] = $2; next }
+            { n = $1; sub(/\.part$/, "", n)
+              if (n in want) { v = $2 > want[n] ? want[n] : $2; if (v > have[n]) have[n] = v } }
+            END { s = 0; for (n in have) s += have[n]; print s }' "$work/.desktop-uris" -
+        return ;;
+    esac
+    (cd /var/cache/apt/archives && stat -c '%n %s' ./*.deb partial/* 2>/dev/null) | awk '
+        NR == FNR { want[$1] = $2; next }
+        { n = $1; sub(/^\.\//, "", n); sub(/^partial\//, "", n)
+          if (n in want) { v = $2 > want[n] ? want[n] : $2; if (v > have[n]) have[n] = v } }
+        END { s = 0; for (n in have) s += have[n]; print s }' "$work/.desktop-uris" -
+}
+
+# stops the package manager the install started (TERM to its process group, which holds it and its
+# fetch helpers and nothing else; KILL if the group stays). A pacman that is not ours is never signalled.
+kill_apt() { # PID (the group's leader, from apt_phase)
+    : > "$work/.desktop-killed"
+    kill -TERM "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null
+    (sleep 3; kill -0 "-$1" 2>/dev/null && kill -KILL "-$1" 2>/dev/null) 3<&- >/dev/null 2>&1 &
+}
+
+# pacman leaves its lock behind when it is killed: removed once the killed group is gone and no
+# pacman runs (a pacman of the user's own keeps its lock)
+unlock_pacman() {
+    [ "$PM" = pacman ] || return 0
+    for i in 1 2 3 4 5 6 7 8; do pgrep -x pacman >/dev/null 2>&1 || break; sleep 1; done
+    pgrep -x pacman >/dev/null 2>&1 || rm -f "$PACMAN_DB/db.lck"
+}
+
+# bytes that show a fetch is alive: $METRIC cache (the wanted archives) or lists (apt-get update)
+alive_bytes() {
+    case "$METRIC" in
+        cache) cached_bytes ;;
+        lists) du -sb /var/lib/apt/lists /var/cache/libdnf5 /var/cache/dnf "$PACMAN_DB/sync" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }' ;;
+    esac
+}
+
+# runs a command in the background (its pid in $work/.desktop-apt-pid so a cancel can stop it) and
+# reports progress every second until it ends; returns its exit status. A cancel (the flag file)
+# ends it at once; with $METRIC set, no new byte for $STALL seconds ends it too ($stalled = 1).
+#   apt_phase PHASE NAME cmd...
+apt_phase() {
+    phase=$1 name=$2; shift 2
+    [ -e "$work/.desktop-cancel" ] && return 130
+    : > "$work/.desktop-apt-status"
+    # setsid: the command leads its own process group (pid = group id), which is all a cancel signals
+    case "$1" in pm_*) set -- "$SELF" __run "$@" ;; esac
+    rm -f "$work/.desktop-killed"
+    if [ "$PM" = apt ]; then
+        DEBIAN_FRONTEND=noninteractive setsid "$@" -o APT::Status-Fd=4 4>"$work/.desktop-apt-status" >>"$LOG" 2>&1 3<&- &
+    else
+        setsid "$@" >>"$LOG" 2>&1 3<&- &
+    fi
+    pid=$!
+    echo "$pid" > "$work/.desktop-apt-pid"
+    last_b=$(alive_bytes) last_t=$(date +%s) last_pct= began_s=$(date +%s)
+    # only this phase's output counts for the activity line (the log keeps earlier phases)
+    log_off=$(wc -c < "$LOG" 2>/dev/null) last_act=
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ -e "$work/.desktop-cancel" ] && [ "$phase" = download ]; then
+            kill_apt "$pid"
+            break
+        fi
+        sleep 1
+        pct= text=
+        if [ "$phase" = download ]; then
+            done_b=$(cached_bytes)
+            done_b=${done_b:-0}
+            if [ "$total_b" -gt 0 ]; then
+                [ "$done_b" -gt "$total_b" ] && done_b=$total_b
+                pct=$((done_b * 100 / total_b))
+            fi
+            text=Downloading
+        else
+            case "$PM" in
+            apt)
+                # "pmstatus:PACKAGE:PERCENT:TEXT"
+                l=$(grep '^pmstatus:' "$work/.desktop-apt-status" | tail -n 1)
+                l=${l#*:}; l=${l#*:}
+                pct=${l%%:*}; text=${l#*:}
+                pct=${pct%%.*} ;;
+            dnf)
+                # "[N/M] Installing PACKAGE ..." (N counts the verify and prepare steps too; dnf5 pads
+                # N to the width of M: "[ 7/45]")
+                l=$(grep -aE '^\[ *[0-9]+/ *[0-9]+\] +(Installing|Upgrading|Reinstalling|Downgrading|Removing|Erasing) ' "$LOG" | tail -n 1)
+                l=${l#\[}; n=${l%%/*}; m=${l#*/}; m=${m%%\]*}
+                n=$(printf %s "$n" | tr -d ' '); m=$(printf %s "$m" | tr -d ' ')
+                case "$n$m" in ''|*[!0-9]*) ;; *) [ "$m" -gt 0 ] && pct=$((n * 100 / m)) ;; esac
+                text=Installing ;;
+            pacman)
+                # "Packages (M) ..." names the count; one "installing PACKAGE..." line follows each
+                # package (pacman writes no counter when its output is not a terminal)
+                m=$(grep -aE '^Packages \([0-9]+\)' "$LOG" | tail -n 1 | sed 's/^Packages (\([0-9]*\)).*/\1/')
+                n=$(grep -acE '^(installing|upgrading|reinstalling|downgrading) ' "$LOG")
+                # a removal counts its "removing" lines over the planned packages
+                [ "$phase" = remove ] && { m=$PLAN_N; n=$(grep -acE '^removing ' "$LOG"); }
+                case "$n$m" in ''|*[!0-9]*) ;; *) [ "${m:-0}" -gt 0 ] && pct=$((n * 100 / m)) ;; esac
+                text=Installing ;;
+            esac
+            [ "$phase" = remove ] && text=Removing
+            case "$pct" in ''|*[!0-9]*) pct= ;; esac
+            [ -n "$pct" ] && [ "$pct" -gt 100 ] && pct=100
+            done_b=$total_b
+            # a line that changes each second shows the install is alive (the app gives up on one
+            # that stays the same for ten minutes), also while the percent is not known yet
+            [ -n "$pct" ] && last_pct=$pct
+            pct=${last_pct:-0}
+            text="$text ($(($(date +%s) - began_s)) s)"
+        fi
+        # the latest meaningful line of the package manager; the loop runs once a second (at most 2 updates a second)
+        act=$(tail -c +"$((${log_off:-0} + 1))" "$LOG" 2>/dev/null | tail -c 16384 | pm_activity)
+        [ -n "$act" ] && last_act=$act
+        [ -n "$pct" ] && progress "$name" "$phase" "$pct" "${text:-Installing}${last_act:+$TAB$last_act}"
+        if [ -n "$METRIC" ]; then
+            b=$(alive_bytes) now=$(date +%s)
+            if [ "$b" != "$last_b" ]; then last_b=$b last_t=$now
+            elif [ $((now - last_t)) -ge "$STALL" ]; then
+                stalled=1
+                echo "kestrel-desktopd: no byte for $STALL s, stopping the fetch" >> "$LOG"
+                kill_apt "$pid"
+                break
+            fi
+        fi
+    done
+    wait "$pid"
+    rc=$?
+    step_rc=$rc
+    rm -f "$work/.desktop-apt-pid"
+    if [ -e "$work/.desktop-killed" ]; then
+        # our own kill: members of the group may still be going down
+        for i in 1 2 3 4 5 6 7 8; do kill -0 "-$pid" 2>/dev/null || break; sleep 1; done
+        rm -f "$work/.desktop-killed"
+        unlock_pacman
+    fi
+    return $rc
+}
+
+# the package manager's last error line (printable, one line, cut short)
+last_error() { # [FILE]: the log (or the segment seg_file made)
+    le_f=${1:-$LOG}
+    l=$(grep -aiE '^(E:|error|fatal)|failed' "$le_f" | tail -n 1 | tr -cd '[:print:]' | cut -c1-200)
+    [ -n "$l" ] || l=$(grep -av '^[[:space:]]*$' "$le_f" | tail -n 1 | tr -cd '[:print:]' | cut -c1-200)
+    printf '%s' "$l"
+}
+# the log text a failure sentence reads: all of $LOG, or from byte $LOGOFF on when it is set (a multi operation judges each step by
+# the text that step added; the log also holds the earlier steps' errors)
+seg_file() {
+    if [ -n "${LOGOFF:-}" ]; then
+        tail -c +$((LOGOFF + 1)) "$LOG" > "$work/.desktop-seg" 2>/dev/null
+        echo "$work/.desktop-seg"
+    else echo "$LOG"; fi
+}
+
+# the failure as a sentence: what failed is the phase that ended with a bad exit status ($step and
+# $step_rc: updating, listing, measuring, downloading, installing); the causes apt, dnf and pacman
+# are known to log (space, network, a missing package) say more, and the package manager's last
+# error line follows
+failure_text() {
+    fl=$(seg_file)
+    mb=$((done_b / 1048576))
+    case "$step" in
+        updating) what="The package lists could not be updated" ;;
+        listing) what="The packages could not be listed" ;;
+        measuring) what="The space the install needs could not be checked" ;;
+        downloading) what="The download did not finish" ;;
+        installing) what="The install did not finish" ;;
+        removing) what="The removal did not finish" ;;
+        *) what="The install did not finish" ;;
+    esac
+    [ "$OP" = removal ] && what="The removal did not finish"
+    case "$step_rc" in
+        0|'') ;;
+        1[3-9][0-9]) what="$what (stopped by signal $((step_rc - 128)))" ;;
+        *) what="$what (exit status $step_rc)" ;;
+    esac
+    t="$what."
+    if [ "${step_rc:-0}" = 0 ] && [ "$stalled" != 1 ]; then
+        # the package manager finished, the desktop's start program is still missing
+        if [ -z "$APP" ]; then t="The package manager finished, but the desktop is not complete."
+        elif [ "$OP" = removal ]; then t="The package manager finished, but $APPNAME is still installed."
+        else t="The package manager finished, but $APPNAME is not complete."; fi
+    elif grep -qiE 'no space left|not enough free space|enough free space|disk full|failed to write|write error|more space needed|insufficient space|too full|not enough free disk space' "$fl"; then
+        t="Not enough space: free some storage and try again."
+    elif grep -qiE 'NO_PUBKEY|BADSIG|EXPKEYSIG|is not signed|GPG check FAILED|signature.*(invalid|verif)' "$fl"; then
+        t="The source's signature could not be checked."
+    elif [ "$stalled" = 1 ] || grep -qiE 'could not resolve|temporary failure|connection (failed|timed out|refused|reset)|could not connect|unable to connect|network is unreachable|no route to host|cannot initiate the connection|timed out|Err:.*(resolv|connect)|failed retrieving file|curl error|cannot download|failed to synchronize|failed to update' "$fl"; then
+        t="No internet connection: the download stopped at $mb MB."
+    elif grep -qiE 'some files failed to download|failed to fetch|failed to download|hash sum mismatch' "$fl"; then
+        # the network answered but the package manager could not fetch every file (a mirror that is out of
+        # step, a file that changed, a proxy): not a missing connection
+        t="The download failed ($mb MB arrived)."
+    elif grep -qiE 'unable to locate package|no installation candidate|404 +not found|unable to correct|held broken|was not found|no match for argument|target not found|failed to resolve the transaction|unable to find a match' "$fl"; then
+        if [ "$update_rc" != 0 ]; then t="No internet connection: the download stopped at $mb MB."
+        else t="A package could not be found."; fi
+    fi
+    e=$(last_error "$fl"); e=${e%.}
+    [ -n "$e" ] && t="$t Last message: $e."
+    echo "$t Details: $LOG"
+}
+
+cancelled() { # ends the install with the Cancelled line when a cancel arrived
+    [ -e "$work/.desktop-cancel" ] || return 1
+    rm -f "$work/.desktop-cancel"
+    done_b=$(cached_bytes)
+    finish fail "${SNAME:-$1}" "Cancelled"
+    rm -f "$work/.desktop-phase"
+    return 0
+}
+# the pipeline's variant: only consumes the cancel and says so in FIN (the caller writes the last line)
+cancel_seen() {
+    [ -e "$work/.desktop-cancel" ] || return 1
+    rm -f "$work/.desktop-cancel"
+    done_b=$(cached_bytes)
+    FIN=cancel FIN_STEP=cancel
+    return 0
+}
+
+# one line in the log before each package-manager command (a test reads which commands ran and with which packages)
+runlog() { echo "kestrel-desktopd: run: $*" >> "$LOG"; }
+# the package manager's own commands (a fixed set; $pkgs is the fixed list of the desktop)
+pm_update() {
+    case "$PM" in
+        apt) runlog apt-get update -q $APT_NET "$@"; apt-get update -q $APT_NET "$@" ;;
+        dnf) runlog $DNF makecache; $DNF makecache --setopt=timeout=20 --setopt=minrate=1000 --setopt=retries=1 ;;
+        pacman) runlog pacman -Sy; pacman -Sy $PACMAN_OPTS --noconfirm --noprogressbar ;;
+    esac
+}
+# writes "file size" lines of every package the install needs ($work/.desktop-uris), and the total
+pm_uris() { # NAME
+    case "$PM" in
+        apt)
+            # every package, also those already in the archive cache (an empty archive directory
+            # makes apt list them all): "'url' file size hash" lines, any scheme
+            mkdir -p "$work/.desktop-noarchives/partial"
+            runlog apt-get --print-uris install $pkgs
+            METRIC= apt_phase download "$1" sh -c 'exec apt-get --print-uris -y -q --no-install-recommends -o Dir::Cache::archives="$1" -o Debug::NoLocking=1 install '"$pkgs"' > "$2"' sh "$work/.desktop-noarchives" "$work/.desktop-uris.raw"
+            cancel_seen && return 1
+            awk '/^.[a-z]+:/ { print $2, $3 }' "$work/.desktop-uris.raw" > "$work/.desktop-uris"
+            total_b=$(awk '{ s += $2 } END { print s + 0 }' "$work/.desktop-uris") ;;
+        dnf)
+            # dnf resolves without installing (it exits 1: "Operation aborted by the user") and
+            # prints "Total size of inbound packages is 285 MiB."
+            runlog $DNF install --assumeno $pkgs
+            METRIC= apt_phase download "$1" sh -c 'exec "$1" install --assumeno --setopt=install_weak_deps=False --setopt=tsflags=nocaps --setopt=timeout=20 --setopt=minrate=1000 --setopt=retries=1 '"$pkgs"' > "$2" 2>&1' sh "$DNF" "$work/.desktop-uris.raw"
+            cancel_seen && return 1
+            cat "$work/.desktop-uris.raw" >> "$LOG"
+            # "file size" per package of the transaction's table (" name arch epoch:version-release repo size
+            # unit"): the rpm in the cache is named NAME-VERSION-RELEASE.ARCH.rpm, without the epoch
+            awk '
+                /^[A-Za-z].*:$/ { skip = ($0 ~ /^(Replacing|Removing)/); next }
+                skip || NF < 6 || $2 !~ /^(noarch|aarch64|armv7hl|x86_64|i686|src)$/ || $3 !~ /^[0-9]+:/ { next }
+                {
+                    v = $3; sub(/^[0-9]+:/, "", v)
+                    m = 1; u = $NF
+                    if (u == "KiB") m = 1024; else if (u == "MiB") m = 1048576; else if (u == "GiB") m = 1073741824
+                    printf "%s-%s.%s.rpm %d\n", $1, v, $2, $(NF - 1) * m
+                }' "$work/.desktop-uris.raw" > "$work/.desktop-uris"
+            total_b=$(awk '/^Total size of inbound packages is / {
+                    v = $7; u = $8; sub(/\.$/, "", u)
+                    m = 1; if (u == "KiB") m = 1024; else if (u == "MiB") m = 1048576; else if (u == "GiB") m = 1073741824
+                    printf "%d\n", v * m; exit }' "$work/.desktop-uris.raw")
+            total_b=${total_b:-0} ;;
+        pacman)
+            # "URL SIZE" per package to fetch; the cache holds each as the URL's last part. Arch does not
+            # support installing on a database that is newer than the system: the install is a full
+            # upgrade (-u) with the desktop's packages, here and in the download and install below
+            runlog pacman -Sup --needed $pkgs
+            METRIC= apt_phase download "$1" sh -c 'exec pacman -Sup --needed $PACMAN_OPTS --print-format "%l %s" '"$pkgs"' > "$1"' sh "$work/.desktop-uris.raw"
+            cancel_seen && return 1
+            # (a package already in the cache is a file:// URL of size 0 and stays 0: it is not part of what is still to
+            # be downloaded, so the progress total is the size pm_measure tells the person before the install)
+            while read -r u z; do
+                case "$u" in file://*) z=0 ;; esac
+                echo "${u##*/} ${z:-0}"
+            done < "$work/.desktop-uris.raw" > "$work/.desktop-uris"
+            total_b=$(awk '{ s += $2 } END { print s + 0 }' "$work/.desktop-uris") ;;
+    esac
+    rm -f "$work/.desktop-uris.raw"
+    return 0
+}
+# bytes of "NUMBER UNIT" (apt: kB MB GB, powers of 1000, with thousands commas; dnf and pacman: KiB MiB GiB)
+to_bytes() {
+    awk -v v="$1" -v u="$2" 'BEGIN {
+        gsub(",", "", v); m = 1
+        if (u == "kB" || u == "KB") m = 1000; else if (u == "MB") m = 1000000; else if (u == "GB") m = 1000000000
+        else if (u == "KiB") m = 1024; else if (u == "MiB") m = 1048576; else if (u == "GiB") m = 1073741824
+        printf "%d\n", v * m }'
+}
+# the transaction's totals without installing anything: prints "DOWNLOAD_BYTES INSTALLED_BYTES" for $pkgs,
+# every package counted (an empty archive directory for apt) whatever is in the caches
+pm_measure() {
+    case "$PM" in
+        apt)
+            # what the install fetches (an empty archive directory counts every package) and the
+            # installed size of every package it would unpack (apt -s prints no totals)
+            na=${NOARCH:-$work/.desktop-noarchives}
+            mkdir -p "$na/partial"
+            runlog apt-get --print-uris install $pkgs
+            uris=$(apt-get --print-uris -y -q --no-install-recommends -o Dir::Cache::archives="$na" -o Debug::NoLocking=1 install $pkgs 2>>"$LOG") || return 1
+            dlb=$(printf '%s\n' "$uris" | awk '/^.[a-z]+:/ { s += $3 } END { printf "%d", s }')
+            runlog apt-get -s install $pkgs
+            names=$(apt-get -s -y -q --no-install-recommends -o Debug::NoLocking=1 install $pkgs 2>>"$LOG" | awk '$1 == "Inst" { print $2 }')
+            instb=0
+            [ -n "$names" ] && instb=$(apt-cache show --no-all-versions $names 2>>"$LOG" | awk '/^Installed-Size:/ { s += $2 } END { printf "%d", s * 1024 }')
+            echo "${dlb:-0} ${instb:-0}"
+            return ;;
+        dnf)
+            runlog $DNF install --assumeno $pkgs
+            out=$("$DNF" install --assumeno --setopt=install_weak_deps=False --setopt=tsflags=nocaps --setopt=timeout=20 --setopt=minrate=1000 --setopt=retries=1 $pkgs 2>&1)
+            printf '%s\n' "$out" >> "$LOG"
+            printf '%s\n' "$out" | grep -qiE 'no match for argument|failed to resolve|unable to find a match' && return 1
+            dl=$(printf '%s\n' "$out" | sed -n 's/^Total size of inbound packages is \([0-9.,]*\) \([KMG]iB\|B\).*/\1 \2/p' | head -n 1)
+            inst=$(printf '%s\n' "$out" | sed -n 's/^After this operation, [0-9.,]* [KMG]\?i\?B extra will be used (install \([0-9.,]*\) \([KMG]iB\|B\),.*/\1 \2/p' | head -n 1)
+            ;;
+        pacman)
+            # the packages the upgrade-and-install fetches ("repo/name size"), then the space they add:
+            # their new installed sizes minus what the installed ones (upgrades) have now. A list that is
+            # empty (everything is installed and up to date) adds nothing: "pacman -Si" and "-Qi" with no
+            # name would list every package there is.
+            runlog pacman -Sup --needed $pkgs
+            list=$(pacman -Sup --needed $PACMAN_OPTS ${PMDB:+--dbpath "$PMDB"} --print-format '%r/%n %s' $pkgs 2>>"$LOG") || return 1
+            dlb=$(printf '%s\n' "$list" | awk '{ s += $2 } END { printf "%d", s }')
+            names=$(printf '%s\n' "$list" | awk 'NF { print $1 }')
+            instb=0
+            if [ -n "$names" ]; then
+                psize='/^Installed Size/ { m = 1; if ($5 == "KiB") m = 1024; else if ($5 == "MiB") m = 1048576; else if ($5 == "GiB") m = 1073741824; s += $4 * m } END { printf "%d", s }'
+                newb=$(pacman -Si ${PMDB:+--dbpath "$PMDB"} $names 2>>"$LOG" | awk "$psize")
+                have=$(printf '%s\n' "$names" | sed 's#^[^/]*/##' | xargs pacman -Qq ${PMDB:+--dbpath "$PMDB"} 2>/dev/null)
+                oldb=0
+                [ -n "$have" ] && oldb=$(pacman -Qi ${PMDB:+--dbpath "$PMDB"} $have 2>>"$LOG" | awk "$psize")
+                instb=$(( ${newb:-0} - ${oldb:-0} ))
+                [ "$instb" -lt 0 ] && instb=0
+            fi
+            echo "${dlb:-0} ${instb:-0}"
+            return ;;
+    esac
+    # a transaction with nothing to download or install says so by printing no total: 0
+    [ -n "$dl" ] || dl="0 B"; [ -n "$inst" ] || inst="0 B"
+    echo "$(to_bytes $dl) $(to_bytes $inst)"
+}
+# bytes free for the install (Kestrel's own test hook, only when root asks for it with
+# KESTREL_DESKTOPD_TEST=1 in this program's environment: a number in $work/test-free-bytes replaces it)
+free_bytes() {
+    if [ "$KESTREL_DESKTOPD_TEST" = 1 ] && [ -r "$work/test-free-bytes" ]; then cat "$work/test-free-bytes"; return; fi
+    df -B1 --output=avail / 2>/dev/null | tail -n 1 | tr -d ' '
+}
+
+# measurement support: an epoch-stamped line that bounds a figure, and the switches in /etc/kestrel/measure
+# (absent on every user's system): stop-after-download, no-update, times
+mark() { echo "kestrel-desktopd: mark $1 $(date +%s) ${2:-}" >> "$LOG"; }
+measure_has() { [ -r /etc/kestrel/measure ] && grep -qw -- "$1" /etc/kestrel/measure; }
+
+# Shorter installs: before a desktop's packages are installed, (a) the icon-cache programs are
+# diverted to kestrel-icon-cache, which builds a cache only for the themes of the installed desktops (one of the
+# hidpi variants alone took 10 minutes under the runtime), (b) the manual index is left for a postponed job (the
+# service 70-kestrel-postponed runs it after the next start). Every step logs one line and a failure is ignored.
+# To undo it on a system (root): rm -f /etc/kestrel/icon-cache-themes /var/lib/kestrel/postponed/mandb.todo;
+#   for n in gtk-update-icon-cache gtk4-update-icon-cache; do rm -f /usr/bin/$n; dpkg-divert --local --rename --remove /usr/bin/$n; done;
+#   rm -f /usr/local/libexec/kestrel-icon-cache-stub; echo 'man-db man-db/auto-update boolean true' | debconf-set-selections
+#   (then `mandb -q` and `: > /var/lib/man-db/auto-update`, or reinstall man-db, to bring the index and its flag back).
+speed_theme() { # DESKTOP: the icon themes it uses (what it names is cached; hicolor and what they inherit always)
+    case "$1" in
+        xfce) echo elementary-xfce ;;
+        plasma) echo breeze; echo breeze-dark ;;
+        gnome) echo Adwaita; if [ "$DISTRO" = ubuntu ]; then echo Yaru; fi ;;
+        touch) ;;
+        *) return 1 ;;
+    esac
+}
+SP_DEBCONF=
+speed_setup() { # DESKTOP: the one about to be installed
+    sp_ic=$(dirname "$SELF")/kestrel-icon-cache
+    [ -x "$sp_ic" ] || return 0
+    # (a) the list: the themes of every desktop installed on the system and of this one; a desktop not in the
+    # table makes the whole system pass through (no list)
+    sp_themes=
+    sp_known=1
+    for sp_d in xfce plasma gnome touch; do
+        if [ "$sp_d" = "$1" ] || [ "$(packages_missing "$sp_d")" = 0 ]; then
+            sp_t=$(speed_theme "$sp_d") || { sp_known=0; break; }
+            sp_themes="$sp_themes$sp_t
+"
+        fi
+    done
+    mkdir -p /etc/kestrel 2>/dev/null
+    sp_list=$(printf '%s' "$sp_themes" | sed '/^$/d' | sort -u)
+    if [ "$sp_known" = 1 ] && printf '# icon themes whose caches are built (kestrel-desktopd); hicolor and what they inherit always\n%s\n' "$sp_list" > /etc/kestrel/icon-cache-themes.new && mv -f /etc/kestrel/icon-cache-themes.new /etc/kestrel/icon-cache-themes; then
+        echo "kestrel-desktopd: speed: icon-cache-themes: $(echo $sp_list)" >> "$LOG"
+    else
+        rm -f /etc/kestrel/icon-cache-themes /etc/kestrel/icon-cache-themes.new
+        echo "kestrel-desktopd: speed: icon-cache-themes: none (every cache is built)" >> "$LOG"
+    fi
+    # (b) the stub, and the diversion of both programs (the explicit name: the default is .distrib)
+    sp_stub=/usr/local/libexec/kestrel-icon-cache-stub
+    if mkdir -p /usr/local/libexec && cat > "$sp_stub.new" <<'STUB' && chmod 755 "$sp_stub.new" && mv -f "$sp_stub.new" "$sp_stub"; then
+#!/bin/sh
+# Kestrel: stands in for gtk-update-icon-cache and gtk4-update-icon-cache (diverted to NAME.real)
+# reached through NAME.real too (Debian 13: gtk-update-icon-cache.real links to gtk4-update-icon-cache, i.e. this stub)
+n=$(basename "$0"); n=${n%.real}
+for w in /opt/kestrel/tools/libexec/kestrel-icon-cache /usr/libexec/kestrel/kestrel-icon-cache; do
+    [ -x "$w" ] && KESTREL_ICON_CACHE_NAME=$n exec "$w" "$@"
+done
+# no wrapper: run the real program, never a path that leads back here
+me=$(readlink -f "$0")
+for r in "/usr/bin/$n.real" /usr/bin/gtk4-update-icon-cache.real /usr/bin/gtk-update-icon-cache.real; do
+    [ -x "$r" ] && [ "$(readlink -f "$r")" != "$me" ] && exec "$r" "$@"
+done
+echo "$n: the real program is missing" >&2; exit 1
+STUB
+        for sp_n in gtk-update-icon-cache gtk4-update-icon-cache; do
+            if [ "$(dpkg-divert --listpackage /usr/bin/$sp_n 2>/dev/null)" = LOCAL ] || dpkg-divert --local --rename --divert "/usr/bin/$sp_n.real" --add "/usr/bin/$sp_n" >/dev/null 2>&1; then
+                ln -sf "$sp_stub" "/usr/bin/$sp_n" && echo "kestrel-desktopd: speed: diverted $sp_n" >> "$LOG" ||
+                    echo "kestrel-desktopd: speed: could not link $sp_n" >> "$LOG"
+            else
+                echo "kestrel-desktopd: speed: could not divert $sp_n" >> "$LOG"
+            fi
+        done
+    else
+        echo "kestrel-desktopd: speed: could not write the icon-cache stub" >> "$LOG"
+    fi
+    # (c) no manual index in the install: man-db's own switch off (set back right after the install: speed_restore),
+    # and the job after the start
+    rm -f /var/lib/man-db/auto-update
+    if echo 'man-db man-db/auto-update boolean false' | debconf-set-selections 2>/dev/null; then
+        SP_DEBCONF=1
+        echo "kestrel-desktopd: speed: man-db auto-update off" >> "$LOG"
+    else
+        echo "kestrel-desktopd: speed: could not set man-db/auto-update" >> "$LOG"
+    fi
+    # (d) the postponed job
+    if mkdir -p /var/lib/kestrel/postponed 2>/dev/null; then
+        # every run of (c) leaves the index out of date again: a finished job is asked for once more
+        rm -f /var/lib/kestrel/postponed/mandb.done
+        echo mandb > /var/lib/kestrel/postponed/mandb.todo
+        echo "kestrel-desktopd: speed: manual index postponed" >> "$LOG"
+    else
+        echo "kestrel-desktopd: speed: could not make the postponed folder" >> "$LOG"
+    fi
+    return 0
+}
+# right after pm_install (which held the package lock): man-db's own switch back on, so a later upgrade of the package
+# does not remove the flag file; the postponed job only creates the flag file
+speed_restore() {
+    [ "$SP_DEBCONF" = 1 ] || return 0
+    SP_DEBCONF=
+    if echo 'man-db man-db/auto-update boolean true' | debconf-set-selections 2>/dev/null; then
+        echo "kestrel-desktopd: speed: man-db auto-update on again" >> "$LOG"
+    else
+        echo "kestrel-desktopd: speed: could not set man-db/auto-update back" >> "$LOG"
+    fi
+}
+
+pm_download() {
+    case "$PM" in
+        apt) runlog apt-get install --download-only $pkgs "$@"; apt-get install --download-only -y -q --no-install-recommends $APT_NET $pkgs "$@" ;;
+        dnf) runlog $DNF install --downloadonly $pkgs; $DNF install --downloadonly $DNF_OPTS $pkgs ;;
+        pacman) runlog pacman -Suw --needed $pkgs; pacman -Suw $PACMAN_OPTS --needed --noconfirm --noprogressbar $pkgs ;;
+    esac
+}
+pm_install() {
+    case "$PM" in
+        apt) runlog apt-get install $pkgs "$@"; apt-get install -y -q --no-install-recommends $pkgs "$@" ;;
+        dnf) runlog $DNF install $pkgs; $DNF install $DNF_OPTS $pkgs ;;
+        pacman) runlog pacman -Su --needed $pkgs; pacman -Su $PACMAN_OPTS --needed --noconfirm --noprogressbar $pkgs ;;
+    esac
+}
+# the removal of exactly $pkgs (the names kestrel-app __plan-remove planned): nothing else goes with them
+pm_remove() {
+    case "$PM" in
+        apt) runlog apt-get remove $pkgs; apt-get remove -y -q -o APT::Get::AutomaticRemove=0 "$@" -- $pkgs ;;
+        dnf) runlog $DNF remove $pkgs; $DNF remove -y --setopt=clean_requirements_on_remove=False -- $pkgs ;;
+        pacman) runlog pacman -R $pkgs; pacman -R --noconfirm --noprogressbar -- $pkgs ;;
+    esac
+}
+# the vendor repository's check: refreshes only the app's entry, in error mode; 0 when it lists and verifies
+app_source_check() { # NAME
+    f=$(app_entry "$APP")
+    [ -n "$f" ] || return 0
+    progress "$1" download 0 "${SRC_TEXT:-Checking the source}"
+    case "$PM:$f" in
+        apt:/etc/apt/*)
+            runlog apt-get update "-o Dir::Etc::sourcelist=$f"
+            METRIC=lists STALL=60 apt_phase download "$1" apt-get update -q $APT_NET -o "Dir::Etc::sourcelist=$f" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any ;;
+        dnf:/etc/yum.repos.d/*)
+            rid=$(sed -n 's/^\[\(.*\)\]$/\1/p' "$f" | head -n 1)
+            case "$rid" in ''|*[!A-Za-z0-9._-]*|-*) return 0 ;; esac
+            runlog $DNF makecache "--repo=$rid"
+            METRIC=lists STALL=60 apt_phase download "$1" "$DNF" makecache --repo="$rid" --setopt="$rid.skip_if_unavailable=0" --setopt=timeout=20 --setopt=minrate=1000 --setopt=retries=1 ;;
+        *) return 0 ;;
+    esac
+}
+# --- pm repair (tools/test-desktopd-multi.sh extracts this block) ---
+# 0 when the package manager has no half-finished work. dpkg --configure -a finishes what was unpacked; a package left
+# half-installed (its unpack failed: a kestrel-mesa upgrade under the app's read-only Mesa did, before kestrel-app __mesa-dpkg)
+# needs apt's own repair, which unpacks it again: without it every later apt run tries it first and fails.
+pm_repair() {
+    case "$PM" in
+        apt)
+            [ -z "$(dpkg --audit 2>/dev/null)" ] && return 0
+            # dpkg's exclusion of the app's Mesa first, so the repair of a kestrel-mesa upgrade can succeed
+            t=$(apptool) && { "$t" __mesa-dpkg >>"$LOG" 2>&1 || true; }
+            runlog dpkg --configure -a
+            DEBIAN_FRONTEND=noninteractive dpkg --configure -a >>"$LOG" 2>&1
+            [ -z "$(dpkg --audit 2>/dev/null)" ] && return 0
+            # (a newer candidate is unpacked by -f install; one left half-installed at the version it has needs --reinstall)
+            runlog apt-get -f install
+            DEBIAN_FRONTEND=noninteractive apt-get -f install -y -q --no-install-recommends $APT_NET -o Dpkg::Options::=--force-confold >>"$LOG" 2>&1 || return 1
+            [ -z "$(dpkg --audit 2>/dev/null)" ] && return 0
+            # the packages dpkg wants reinstalled: half-installed (H) or reinstall-required (R) in the status abbreviation
+            rp=$(dpkg-query -W -f='${db:Status-Abbrev}|${binary:Package}\n' 2>/dev/null | awk -F '|' 'substr($1, 2, 1) == "H" || substr($1, 3, 1) == "R" { print $2 }')
+            [ -n "$rp" ] || return 1
+            runlog apt-get install --reinstall $rp
+            DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -q --no-install-recommends $APT_NET -o Dpkg::Options::=--force-confold $rp >>"$LOG" 2>&1 || return 1
+            [ -z "$(dpkg --audit 2>/dev/null)" ] ;;
+        pacman) unlock_pacman ;;
+    esac
+}
+# --- end pm repair
+
+# --- the pipeline: what an install does from the package lists to the end of the install (install_desktop and install_multi)
+# Sets FIN (ok, fail or cancel), FIN_TEXT (the failure sentence), FIN_STEP (where it failed: updating, listing, measuring, freespace,
+# space, applist, downloading, installing; "cancel" for FIN=cancel), FIN_RC (the package manager's status of that step) and FIN_END=1
+# when it ran to the end of the install. It never writes a final status line and never removes $work/.desktop-phase.
+# PL_UPDATE=1 updates the package lists first. SEGLOG=1: a failure sentence reads only the log text of the failing step.
+pl_fail() { # STEP [TEXT]
+    FIN=fail FIN_STEP=$1 FIN_RC=${step_rc:-}
+    [ "$SEGLOG" = 1 ] && LOGOFF=$log_off
+    if [ -n "${2:-}" ]; then FIN_TEXT=$2; else FIN_TEXT=$(failure_text); fi
+    LOGOFF=
+}
+# the log file of the failing step's text: a segment (SEGLOG=1: from the byte where the last package-manager step began) or all of it
+seg_cur() { if [ "$SEGLOG" = 1 ]; then LOGOFF=$log_off; fi; seg_file; }
+# the listing step (pm_uris) produced no transaction (a multi operation reads it; a desktop's later steps fail on it anyway)
+listing_bad() {
+    case "$PM" in
+        dnf) [ "${step_rc:-0}" != 0 ] && ! tail -c +$((log_off + 1)) "$LOG" | grep -q '^Transaction Summary:' ;;
+        *) [ "${step_rc:-0}" != 0 ] ;;
+    esac
+}
+pipeline() { # NAME
+    name=$1 FIN= FIN_TEXT= FIN_STEP= FIN_RC= FIN_END=0
+    if [ "$PL_UPDATE" = 1 ] && ! measure_has no-update; then
+        progress "$name" download 0 "Updating package lists"
+        step=updating
+        METRIC=lists STALL=60 apt_phase download "$name" pm_update
+        update_rc=$?
+        if [ "$stalled" = 1 ]; then
+            done_b=$(cached_bytes)
+            pl_fail updating
+            return
+        fi
+        cancel_seen && return
+    fi
+    pkgs=$(packages "$name") || {
+        case "$name" in
+            set:*) pl_fail applist "Kestrel's app list is missing. Update Kestrel and try again." ;;
+            *) pl_fail applist "No desktop is installed yet: install one first." ;;
+        esac
+        return
+    }
+    desk=
+    [ -n "$APP" ] || desk=$(target_desktop "$name")
+    export pkgs PM DNF PACMAN_OPTS DNF_OPTS APT_NET
+    step=listing
+    pm_uris "$name" || return
+    if [ -n "$SNAME" ] && listing_bad; then pl_fail listing; return; fi
+    done_b=$(cached_bytes)
+    # the space the install needs (what is still to download and what it installs) against what is free,
+    # before anything is installed
+    progress "$name" download 0 "Checking the free space"
+    : > "$work/.desktop-measure"
+    step=measuring
+    METRIC= apt_phase download "$name" sh -c 'exec "$1" __run pm_measure > "$2"' sh "$SELF" "$work/.desktop-measure"
+    cancel_seen && return
+    if read -r _dl need_b < "$work/.desktop-measure" 2>/dev/null && [ -n "$need_b" ]; then
+        req=$((need_b + total_b - done_b))
+        free=$(free_bytes)
+        case "$free" in
+        ''|*[!0-9]*)
+            pl_fail freespace "The free space could not be read, so the install was not started. Details: $LOG"
+            rm -f "$work/.desktop-measure"
+            return ;;
+        esac
+        if [ "$free" -lt "$req" ]; then
+            pl_what="this needs"
+            case "$name" in set:*) pl_n=$(echo $LEFT | wc -w); if [ "$pl_n" = 1 ]; then pl_what="this app needs"; else pl_what="these $pl_n apps need"; fi ;; esac
+            pl_fail space "Not enough space: $pl_what about $((req / 1048576)) MB and $((free / 1048576)) MB is free. Free $((($req - free) / 1048576 + 1)) MB more and try again."
+            rm -f "$work/.desktop-measure"
+            return
+        fi
+    else
+        # the measure failed: no guess about the space, the install is not started
+        pl_fl=$(seg_cur)
+        e=$(last_error "$pl_fl"); e=${e%.}
+        if tail -n 40 "$pl_fl" | grep -qiE 'could not resolve|temporary failure|connection (failed|timed out|refused|reset)|could not connect|unable to connect|network is unreachable|no route to host|cannot initiate the connection|timed out|Err:.*(resolv|connect)|failed retrieving file|curl error|cannot download|failed to synchronize|failed to update'; then
+            # the package lists could not be fetched: the network is down, say that (not a space problem)
+            pl_text="No internet connection: the install needs the package lists, so it was not started. Connect and try again.${e:+ Last message: $e.} Details: $LOG"
+        else
+            pl_text="The space the install needs could not be checked, so it was not started.${e:+ Last message: $e.} Details: $LOG"
+        fi
+        pl_fail measuring "$pl_text"
+        rm -f "$work/.desktop-measure"
+        return
+    fi
+    rm -f "$work/.desktop-measure"
+    progress "$name" download 0 Downloading
+    step=downloading
+    mark download-begin
+    METRIC=cache STALL=90 apt_phase download "$name" pm_download
+    rc=$?
+    # a download that failed with the network up (apt's "Some files failed to download") is tried once more:
+    # what arrived stays in the cache, so the second try fetches only what is missing
+    if [ "$rc" != 0 ] && [ "$stalled" != 1 ] && [ ! -e "$work/.desktop-cancel" ] && [ "$rc" -lt 128 ] && grep -qiE 'some files failed to download|failed to fetch|failed to download|hash sum mismatch' "$(seg_cur)"; then
+        echo "kestrel-desktopd: the download failed (exit status $rc), trying once more" >> "$LOG"
+        progress "$name" download 0 "Downloading again"
+        METRIC=cache STALL=90 apt_phase download "$name" pm_download
+        rc=$?
+    fi
+    mark download-end $rc
+    cancel_seen && return
+    done_b=$(cached_bytes)
+    if [ "$rc" = 0 ] && measure_has stop-after-download; then
+        pl_fail downloading "Stopped after the download (measurement)"
+        return
+    fi
+    if [ "$rc" = 0 ]; then
+        # from here on a cancel is refused: the package manager must not be interrupted
+        echo install > "$work/.desktop-phase"
+        [ -z "$SNAME" ] || multi_installing
+        done_b=$total_b
+        progress "$name" install 0 "Installing"
+        # an install cut off earlier would stop apt: repair it first
+        pm_repair
+        step=installing
+        case "$name" in xfce|plasma|gnome|touch|xfce:*|plasma:*|gnome:*|touch:*) [ "$PM" = apt ] && speed_setup "$desk" ;; esac
+        mark install-begin
+        METRIC= apt_phase install "$name" pm_install
+        rc=$?
+        speed_restore
+        mark install-end $rc
+    fi
+    # an app's own options (a patch it has; kestrel-app does nothing for one that has none); the listings of the desktops
+    # follow the package's files by themselves (G5: no reload command is needed)
+    if [ "$rc" = 0 ] && [ -n "$APP" ]; then
+        progress "$name" install 100 "Applying Kestrel's options"
+        "$(apptool)" __patch "$APP" >>"$LOG" 2>&1 || true
+    fi
+    FIN_END=1
+    # the package manager itself succeeded, and the desktop's start program (and its Full set, when asked) or the app is there
+    if [ "$rc" = 0 ] && target_ok "$name" "$desk"; then
+        FIN=ok
+    else
+        step_rc=${step_rc:-$rc}
+        pl_fail "${step:-installing}"
+        FIN_RC=$rc
+    fi
+}
+# --- end pipeline
+
+install_desktop() {
+    name=$1 V=$2 OP=install APP= APPNAME=
+    case "$name" in app:*) aid "$name"; APP=$AID; APPNAME=$(app_name "$APP") ;; esac
+    done_b=0 total_b=0 rc=1 stalled=0 update_rc=0 METRIC= STALL=90 step= step_rc=
+    rm -f "$work/.desktop-cancel"
+    : > "$work/.desktop-uris"
+    : > "$LOG"
+    test_proxy
+    # a cut-off install (dpkg stopped half way) is repaired first; dpkg must not be interrupted
+    # meanwhile, so it counts as the install phase
+    if [ "$PM" = apt ] && [ -n "$(dpkg --audit 2>/dev/null)" ]; then
+        echo install > "$work/.desktop-phase"
+        progress "$name" install 0 "Repairing an earlier install"
+        pm_repair
+        echo download > "$work/.desktop-phase"
+    fi
+    unlock_pacman
+    # the app list is needed for the browser's package names: without it nothing is downloaded
+    packages "$name" >/dev/null 2>&1
+    if [ $? = 2 ]; then
+        finish fail "$name" "Kestrel's app list is missing, so the desktop's browser cannot be installed. Update Kestrel and try again."
+        rm -f "$work/.desktop-phase"
+        return
+    fi
+    prepare_repos
+    if [ -n "$APP" ]; then
+        # the app's vendor repository: its entry is written, then that source alone is checked, so that a bad
+        # key fails this app and nothing else (a failed or cancelled install removes the entry again: finish)
+        step=updating
+        if ! "$(apptool)" __repo-setup "$APP" >>"$LOG" 2>&1; then
+            finish fail "$name" "The source could not be set up. Details: $LOG"
+            rm -f "$work/.desktop-phase"
+            return
+        fi
+        cancelled "$name" && return
+        app_source_check "$name"
+        src_rc=$?
+        cancelled "$name" && return
+        if [ "$src_rc" != 0 ]; then
+            if grep -qiE 'NO_PUBKEY|BADSIG|EXPKEYSIG|is not signed|GPG check FAILED|signature.*(invalid|verif)' "$LOG"; then
+                finish fail "$name" "The source's signature could not be checked. Details: $LOG"
+            else
+                finish fail "$name" "The source could not be reached. Details: $LOG"
+            fi
+            rm -f "$work/.desktop-phase"
+            return
+        fi
+    fi
+    cancelled "$name" && return
+    PL_UPDATE=1 SEGLOG=0 MODE=
+    pipeline "$name"
+    # the phase file goes before the last line when the install ran to its end, after it on every earlier exit (as it always did)
+    [ "$FIN_END" = 1 ] && rm -f "$work/.desktop-phase"
+    case "$FIN" in
+        ok) finish ok "$name" ;;
+        cancel) finish fail "$name" "Cancelled" ;;
+        *) finish fail "$name" "$FIN_TEXT" ;;
+    esac
+    rm -f "$work/.desktop-phase"
+}
+
+# --- multi record (tools/test-desktopd-multi.sh extracts this block) ---
+# $run/multi-record: one text, replaced as a whole at every change (see the header). The state lives in these variables.
+NL='
+'
+REC_TOKEN= REC_STATE=running REC_MODE=combined REC_ALL= REC_APPS=
+rec_text() {
+    printf 'v2 multi %s %s %s\n' "$REC_TOKEN" "$REC_STATE" "$REC_MODE"
+    [ -z "$REC_APPS" ] || printf '%s\n' "$REC_APPS"
+    [ -z "$REC_ALL" ] || printf 'all %s\n' "$REC_ALL"
+}
+rec_write() { put_run "$run/multi-record" "$(rec_text)"; }
+rec_init() { # ID...: every app waiting, in request order
+    REC_APPS=
+    for ri in "$@"; do REC_APPS="${REC_APPS:+$REC_APPS$NL}app $ri waiting"; done
+}
+rec_set() { # ID STATUS [SENTENCE]
+    REC_APPS=$(printf '%s\n' "$REC_APPS" | R_ID=$1 R_ST=$2 R_TX=${3:-} awk '
+        BEGIN { i = ENVIRON["R_ID"]; s = ENVIRON["R_ST"]; t = ENVIRON["R_TX"] }
+        $1 == "app" && $2 == i { print "app " i " " s (t == "" ? "" : " " t); next }
+        { print }')
+    rec_write
+}
+rec_status() { printf '%s\n' "$REC_APPS" | awk -v i="$1" '$1 == "app" && $2 == i { print $3 }'; }
+rec_none_left() { # the apps without a result of their own end as none
+    REC_APPS=$(printf '%s\n' "$REC_APPS" | awk '$1 == "app" && ($3 == "waiting" || $3 == "downloading" || $3 == "installing") { print "app " $2 " none"; next } { print }')
+}
+rec_state() { # STATE MODE
+    REC_STATE=$1 REC_MODE=$2
+    rec_write
+}
+rec_all() { # SENTENCE
+    REC_ALL=$1
+    rec_write
+}
+# --- end multi record ---
+
+# --- multi classify (tools/test-desktopd-multi.sh extracts this block) ---
+# classify STEP STALLED PHASE LOGTEXT: what a failed step of a multi operation means. STEP
+# is the pipeline's FIN_STEP, PHASE the phase file's text when it failed, LOGTEXT only the log text that step added; MODE is combined
+# or single. Prints one word: all (the whole selection fails), single (the combined run goes on one app at a time), notfound (single
+# mode: this app has no package here), judge (the install phase failed: look at each app) or cancel.
+classify() {
+    cl_step=$1 cl_stalled=$2 cl_phase=$3 cl_log=$4
+    [ "$cl_step" = cancel ] && { echo cancel; return; }
+    if [ "$cl_phase" = install ] || [ "$cl_step" = installing ]; then echo judge; return; fi
+    case "$cl_step" in updating|measuring|freespace|space|applist) echo all; return ;; esac
+    [ "$cl_stalled" = 1 ] && { echo all; return; }
+    if printf '%s\n' "$cl_log" | grep -qiE 'no space left|not enough free space|enough free space|disk full|failed to write|write error|more space needed|insufficient space|too full|not enough free disk space|NO_PUBKEY|BADSIG|EXPKEYSIG|is not signed|GPG check FAILED|signature.*(invalid|verif)'; then echo all; return; fi
+    cl_nf=
+    case "$cl_step" in
+        listing)
+            # the network first: a failed fetch of the lists is not a missing package
+            if printf '%s\n' "$cl_log" | grep -qiE 'could not resolve|temporary failure|connection (failed|timed out|refused|reset)|could not connect|unable to connect|network is unreachable|no route to host|cannot initiate the connection|timed out|Err:.*(resolv|connect)|failed retrieving file|curl error|cannot download|failed to synchronize|failed to update'; then echo all; return; fi
+            printf '%s\n' "$cl_log" | grep -qiE 'unable to locate package|no installation candidate|404 +not found|unable to correct|held broken|was not found|no match for argument|target not found|failed to resolve the transaction|unable to find a match' && cl_nf=1 ;;
+        downloading)
+            # a package the mirror lacks (a 404 is also a failed fetch): found before the network patterns
+            printf '%s\n' "$cl_log" | grep -qiE '404 +not found|returned error: 404|status code: 404|no installation candidate|unable to locate package|target not found|no match for argument|unable to find a match|was not found' && cl_nf=1 ;;
+    esac
+    if [ -n "$cl_nf" ]; then
+        if [ "$MODE" = single ]; then echo notfound; else echo single; fi
+        return
+    fi
+    echo all
+}
+# --- end multi classify ---
+
+# --- multi operation (tools/test-desktopd-multi.sh extracts this block) ---
+# the log text the failed step added (a multi operation judges each step by its own text, never the whole log)
+seg_text() { tail -c +$((${log_off:-0} + 1)) "$LOG" 2>/dev/null; }
+
+# the record's apps went from downloading to installing (the pipeline's phase file turned to install)
+multi_installing() { for mi in $LEFT; do rec_set "$mi" installing; done; }
+# 0 and the flag consumed when a cancel arrived
+multi_cancelled() { [ -e "$work/.desktop-cancel" ] || return 1; rm -f "$work/.desktop-cancel"; return 0; }
+# the end of a multi operation, in this order: the entries of sources whose app is not there, the final record, the final status
+# line, the phase file. KIND: done | cancel | fail SENTENCE
+multi_end() {
+    mt=$(apptool) || mt=
+    for me in $MIDS; do
+        [ "$(rec_status "$me")" = installed ] && continue
+        [ -n "$mt" ] && [ "$(app_state "$me")" = missing ] && { "$mt" __repo-remove "$me" >>"$LOG" 2>&1 || true; }
+    done
+    rec_none_left
+    case "$1" in
+        done) rec_state done "$MODE"; say "v2 done $SNAME" ;;
+        cancel) rec_state cancelled "$MODE"; say "v2 failed $SNAME $done_b Cancelled" ;;
+        *) REC_ALL=$2; rec_state failed "$MODE"; say "v2 failed $SNAME $done_b $2" ;;
+    esac
+    rm -f "$work/.desktop-line"
+    rm -f "$work/.desktop-phase"
+}
+# an app of the set after the package manager ran: its options, then what its files say
+multi_judge() { # ID PM_OK(1: the package manager finished)
+    "$(apptool)" __patch "$1" >>"$LOG" 2>&1 || true
+    case "$(app_state "$1")" in
+        installed|unpatched) rec_set "$1" installed ;;
+        *) if [ "$2" = 1 ]; then rec_set "$1" failed "The package manager finished, but $(app_name "$1") is not complete."
+           else rec_set "$1" failed "The install did not finish."; fi ;;
+    esac
+}
+SIG_PATTERN='NO_PUBKEY|BADSIG|EXPKEYSIG|is not signed|GPG check FAILED|signature.*(invalid|verif)'
+# test switch: that app's source check cannot reach the vendor (the proxy of test-unreachable, for this check only)
+src_proxy() { # on|off ID
+    [ "$KESTREL_DESKTOPD_TEST" = 1 ] && [ ! -e "$work/test-unreachable" ] && [ -r "$work/test-unreachable-source" ] || return 0
+    case "$1" in
+        on) [ "$(cat "$work/test-unreachable-source")" = "$2" ] && export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 ;;
+        *) unset http_proxy https_proxy all_proxy ;;
+    esac
+    return 0
+}
+# one at a time, in request order: after a package that cannot be found in the combined run
+multi_single() {
+    MODE=single
+    rec_state running single
+    set -- $LEFT
+    while [ $# -gt 0 ]; do
+        ms_id=$1; shift
+        ms_rest="$*"
+        multi_cancelled && { multi_end cancel; return; }
+        echo download > "$work/.desktop-phase"
+        echo "kestrel-desktopd: single mode: $ms_id" >> "$LOG"
+        for mo in $ms_rest; do rec_set "$mo" waiting; done
+        rec_set "$ms_id" downloading
+        progress "$name" download 0 "Installing the apps one at a time"
+        LEFT=$ms_id done_b=0 total_b=0 stalled=0 step= step_rc= update_rc=0
+        pipeline set:
+        case "$FIN" in
+            ok) multi_judge "$ms_id" 1 ;;
+            cancel) multi_end cancel; return ;;
+            *)
+                case "$(classify "$FIN_STEP" "$stalled" "$(cat "$work/.desktop-phase" 2>/dev/null)" "$(seg_text)")" in
+                    notfound) rec_set "$ms_id" failed "A package could not be found." ;;
+                    judge) if [ "$FIN_RC" = 0 ]; then multi_judge "$ms_id" 1; else multi_judge "$ms_id" 0; fi ;;
+                    cancel) multi_end cancel; return ;;
+                    *) multi_end fail "$FIN_TEXT"; return ;;
+                esac ;;
+        esac
+    done
+    multi_end done
+}
+install_multi() { # NAME = multi:IDS#TOKEN
+    name=$1 V=2 OP=install APP= APPNAME= SNAME=$1 MODE=combined SEGLOG=1 PL_UPDATE=0
+    mids "$name"
+    REC_TOKEN=${name#*#} REC_STATE=running REC_MODE=combined REC_ALL=
+    done_b=0 total_b=0 rc=1 stalled=0 update_rc=0 METRIC= STALL=90 step= step_rc= LEFT= UNREACH= LOGOFF=
+    rm -f "$work/.desktop-cancel"
+    : > "$work/.desktop-uris"
+    : > "$LOG"
+    test_proxy
+    rec_init $MIDS
+    rec_state running combined
+    # a cut-off install (dpkg stopped half way) is repaired first; dpkg must not be interrupted meanwhile
+    if [ "$PM" = apt ] && [ -n "$(dpkg --audit 2>/dev/null)" ]; then
+        echo install > "$work/.desktop-phase"
+        progress "$name" install 0 "Repairing an earlier install"
+        pm_repair
+        echo download > "$work/.desktop-phase"
+    fi
+    unlock_pacman
+    mt=$(apptool) || { multi_end fail "Kestrel's app list is missing. Update Kestrel and try again."; return; }
+    prepare_repos
+    # what each app's files say
+    for id in $MIDS; do
+        case "$(app_state "$id")" in
+            unavailable) rec_set "$id" failed "$(app_name "$id") is not available on $(distro_name)." ;;
+            installed) rec_set "$id" installed ;;
+            unpatched)
+                "$mt" __patch "$id" >>"$LOG" 2>&1 || true
+                if [ "$(app_state "$id")" = installed ]; then rec_set "$id" installed
+                else rec_set "$id" failed "Kestrel's options could not be applied."; fi ;;
+            *) LEFT="$LEFT $id" ;;
+        esac
+    done
+    # each app's vendor source: set up, then that source alone is checked (an unreachable one must not take part in the update below)
+    keep=
+    for id in $LEFT; do
+        multi_cancelled && { multi_end cancel; return; }
+        APP=$id APPNAME=$(app_name "$id")
+        step=updating
+        if ! "$mt" __repo-setup "$id" >>"$LOG" 2>&1; then
+            "$mt" __repo-remove "$id" >>"$LOG" 2>&1 || true
+            rec_set "$id" failed "The source could not be set up."
+            continue
+        fi
+        SRC_TEXT="Checking the source of $APPNAME"
+        sc_off=$(wc -c < "$LOG")
+        src_proxy on "$id"
+        app_source_check "$name"
+        src_rc=$?
+        src_proxy off "$id"
+        SRC_TEXT=
+        stalled=0
+        multi_cancelled && { APP= APPNAME=; multi_end cancel; return; }
+        if [ "$src_rc" != 0 ]; then
+            if tail -c +$((sc_off + 1)) "$LOG" | grep -qiE "$SIG_PATTERN"; then
+                rec_set "$id" failed "The source's signature could not be checked."
+            else UNREACH="$UNREACH $id"; fi
+            "$mt" __repo-remove "$id" >>"$LOG" 2>&1 || true
+            continue
+        fi
+        keep="$keep $id"
+    done
+    APP= APPNAME=
+    LEFT=$keep
+    # the package lists, unless the selection only needed patches (it then works offline)
+    if [ -n "$LEFT$UNREACH" ]; then
+        progress "$name" download 0 "Updating package lists"
+        step=updating
+        METRIC=lists STALL=60 apt_phase download "$name" pm_update -o APT::Update::Error-Mode=any
+        update_rc=$?
+        multi_cancelled && { multi_end cancel; return; }
+        if [ "$stalled" = 1 ] || [ "$update_rc" != 0 ]; then
+            done_b=$(cached_bytes)
+            pl_fail updating
+            multi_end fail "$FIN_TEXT"
+            return
+        fi
+        # the network works: a source that failed its own check is out of reach
+        for id in $UNREACH; do rec_set "$id" failed "The source could not be reached."; done
+    fi
+    [ -n "$LEFT" ] || { multi_end done; return; }
+    for id in $LEFT; do rec_set "$id" downloading; done
+    pipeline set:
+    case "$FIN" in
+        ok) for id in $LEFT; do multi_judge "$id" 1; done ;;
+        cancel) multi_end cancel; return ;;
+        *)
+            case "$(classify "$FIN_STEP" "$stalled" "$(cat "$work/.desktop-phase" 2>/dev/null)" "$(seg_text)")" in
+                single) multi_single; return ;;
+                judge)
+                    pmok=0
+                    if [ "$FIN_RC" = 0 ]; then pmok=1; else pm_repair; fi
+                    for id in $LEFT; do multi_judge "$id" "$pmok"; done ;;
+                cancel) multi_end cancel; return ;;
+                *) multi_end fail "$FIN_TEXT"; return ;;
+            esac ;;
+    esac
+    multi_end done
+}
+# --- end multi operation ---
+
+busy() { [ -e "$work/.desktop-phase" ]; }
+
+start_install() { # NAME VERSION
+    if busy; then
+        echo "refused (busy): $1" >&2
+        # answer with the running install's progress line, which names it
+        busy_answer "$2"
+        return
+    fi
+    case "$1" in
+        app:*) aid "$1"; [ "$(app_state "$AID")" = unavailable ] && { say "v2 failed $1 0 $(app_name "$AID") is not available on $(distro_name)."; return; } ;;
+    esac
+    # claim the slot before the background job starts, so a second request sees it
+    claim_slot download
+    V=$2 done_b=0 total_b=0
+    progress "$1" download 0 "Starting"
+    case "$1" in
+        multi:*) install_multi "$1" 3<&- & ;;
+        *) install_desktop "$1" "$2" 3<&- & ;;
+    esac
+}
+# the slot is taken (the phase file): the record of an earlier multi operation goes, and a size measure of several apps that still
+# runs is stopped (it must not compete with the package manager)
+claim_slot() { # PHASE
+    echo "$1" > "$work/.desktop-phase"
+    rm -f "$run/multi-record"
+    # a size job that is still before its measure (looking up the ids, fetching Arch's lists) must not start it now: it finds no token
+    : > "$work/.multi-size-token"
+    kill_size
+}
+
+# the running install's progress line, written again (a request that finds the installer busy; it names the running target)
+busy_answer() { # VERSION
+    if read -r n p c d t x < "$work/.desktop-line" 2>/dev/null; then emit "$1" "$n" "$p" "$c" "$d" "$t" "$x"; fi
+}
+
+# v2 remove app:ID: removes exactly the packages kestrel-app __plan-remove plans now (the plan is made again here, the
+# system may have changed since the app asked), then drops Kestrel's options and repository entry of the app
+remove_app() { # TARGET
+    name=$1 V=2 OP=removal
+    aid "$1"; APP=$AID
+    APPNAME=$(app_name "$APP")
+    done_b=0 total_b=0 rc=1 stalled=0 update_rc=0 METRIC= STALL=90 step= step_rc=
+    rm -f "$work/.desktop-cancel"
+    : > "$LOG"
+    ktool=$(apptool) || { finish fail "$name" "Kestrel's app list is missing. Update Kestrel and try again."; rm -f "$work/.desktop-phase"; return; }
+    # a cut-off install is repaired first (dpkg must not be interrupted: the slot is the install phase)
+    [ "$PM" = apt ] && [ -n "$(dpkg --audit 2>/dev/null)" ] && { progress "$name" remove 0 "Repairing an earlier install"; pm_repair; }
+    unlock_pacman
+    progress "$name" remove 0 Removing
+    plan=$("$ktool" __plan-remove "$APP" 2>>"$LOG")
+    case "$plan" in
+        "refused "*)
+            finish fail "$name" "$APPNAME was not removed: $(printf %s "${plan#refused }" | tr -cd '[:print:]' | cut -c1-300) would be removed with it."
+            rm -f "$work/.desktop-phase"; return ;;
+        "ok "*) pkgs=${plan#ok } ;;
+        *)
+            finish fail "$name" "The removal could not be checked. Details: $LOG"
+            rm -f "$work/.desktop-phase"; return ;;
+    esac
+    case "$pkgs" in *[!A-Za-z0-9._+:@\ -]*|'')
+        finish fail "$name" "The removal could not be checked. Details: $LOG"
+        rm -f "$work/.desktop-phase"; return ;;
+    esac
+    PLAN_N=$(printf '%s\n' $pkgs | wc -l)
+    echo "kestrel-desktopd: removing $pkgs" >> "$LOG"
+    export pkgs PM DNF PACMAN_OPTS
+    step=removing
+    METRIC= apt_phase remove "$name" pm_remove
+    rc=$?
+    if [ "$rc" = 0 ]; then
+        "$ktool" __unpatch "$APP" >>"$LOG" 2>&1 || true
+        "$ktool" __repo-remove "$APP" >>"$LOG" 2>&1 || true
+    fi
+    rm -f "$work/.desktop-phase"
+    if [ "$rc" = 0 ] && [ "$(app_state "$APP")" = missing ]; then finish ok "$name"; else finish fail "$name" "$(failure_text)"; fi
+}
+start_remove() { # TARGET
+    if busy; then echo "refused (busy): $1" >&2; busy_answer 2; return; fi
+    aid "$1"; id=$AID
+    case "$(app_state "$id")" in
+        installed|unpatched) ;;
+        *) say "v2 failed $1 0 $(app_name "$id") is not installed."; return ;;
+    esac
+    # no cancel: the slot is the install phase
+    claim_slot install
+    V=2 done_b=0 total_b=0
+    progress "$1" remove 0 Removing
+    remove_app "$1" 3<&- &
+}
+
+# v2 patch app:ID: Kestrel's options for an installed app that has none yet (or lost them)
+patch_app() { # TARGET
+    name=$1 V=2 OP=patch
+    aid "$1"; APP=$AID
+    APPNAME=$(app_name "$APP")
+    done_b=0 total_b=0
+    : > "$LOG"
+    "$(apptool)" __patch "$APP" >>"$LOG" 2>&1
+    rm -f "$work/.desktop-phase"
+    if [ "$(app_state "$APP")" = installed ]; then finish ok "$name"
+    else finish fail "$name" "Kestrel's options could not be applied. Details: $LOG"; fi
+}
+start_patch() { # TARGET
+    if busy; then echo "refused (busy): $1" >&2; busy_answer 2; return; fi
+    aid "$1"; id=$AID
+    if [ "$(app_state "$id")" != unpatched ]; then
+        say "v2 failed $1 0 $(app_name "$id") has nothing to patch."
+        return
+    fi
+    claim_slot install
+    V=2 done_b=0 total_b=0
+    progress "$1" patch 0 "Applying Kestrel's options"
+    patch_app "$1" 3<&- &
+}
+
+# "app:ID ok N" | "app:ID refused PKG..." | "app:ID failed" in $run/app-plan: what removing the app would remove (a dry run;
+# N is the package count). TARGET is app:ID, with #TOKEN when the request had one: a client waits for its own.
+plan_answer() { # TARGET TEXT
+    put_run "$run/app-plan" "$1 $2"
+}
+plan_remove_of() { # TARGET
+    if busy; then echo "refused (busy): plan-remove $1" >&2; plan_answer "$1" failed; return; fi
+    (
+        tg=$1
+        aid "$tg"
+        r=$("$(apptool)" __plan-remove "$AID" 2>/dev/null)
+        case "$r" in
+            "ok "*) set -f; set -- ${r#ok }; plan_answer "$tg" "ok $#" ;;
+            "refused "*) plan_answer "$tg" "refused $(printf %s "${r#refused }" | tr -cd '[:print:]' | cut -c1-300)" ;;
+            *) plan_answer "$tg" failed ;;
+        esac
+    ) 3<&- &
+}
+
+# what this system still has to download for TARGET: the package manager's dry run against the lists the system
+# has now (what is installed already is not counted), written as "TARGET DOWNLOAD_BYTES INSTALLED_BYTES" (or
+# "TARGET failed") to $run/desktop-size for the app's Settings → Desktop
+size_of() { # TARGET
+    if busy; then echo "refused (busy): size $1" >&2; put_run "$run/desktop-size" "$1 failed"; return; fi
+    case "$1" in multi:*) size_multi "$1"; return ;; esac
+    (
+        LOG=$work/.desktop-size.log
+        : > "$LOG"
+        test_proxy
+        export PM DNF PACMAN_OPTS run work LOG
+        # no desktop to measure for (apps:full): the app is told, not left waiting
+        if pkgs=$(packages "$1"); then
+            export pkgs
+            # an app on Arch is measured against fresh lists, in a database of its own as checkupdates does
+            # (local is the system's, sync is fetched here): the system's sync database stays as it is. When the
+            # fresh lists cannot be had the answer is "failed", never a number from old lists.
+            PMDB=
+            ok=1
+            if [ "$PM" = pacman ]; then
+                case "$1" in app:*) pmdb_fresh || ok=0 ;; esac
+            fi
+            export PMDB
+            if [ "$ok" = 1 ] && m=$(pm_measure 2>>"$LOG"); then r="$1 $m"; else r="$1 failed"; fi
+        else r="$1 failed"; fi
+        put_run "$run/desktop-size" "$r"
+    ) 3<&- &
+}
+# several apps: the apps whose source is on the system are measured by the package manager's dry run, the others (a source
+# Kestrel adds only at install) count the catalog's approximate size; installed and unavailable apps count nothing. One measure at
+# a time: only the dry run runs as a process group of its own ($work/.multi-size-pid), a newer request and the start of any
+# operation stop it first. Arch's fresh lists (pmdb_fresh) are never stopped: a request that was superseded meanwhile (it compares
+# its token with $work/.multi-size-token, which holds the newest) ends after them without measuring.
+kill_size() {
+    ks_p=$(cat "$work/.multi-size-pid" 2>/dev/null)
+    [ -n "$ks_p" ] || return 0
+    rm -f "$work/.multi-size-pid"
+    kill -0 "-$ks_p" 2>/dev/null || return 0
+    kill -TERM "-$ks_p" 2>/dev/null
+    (sleep 3; kill -0 "-$ks_p" 2>/dev/null && kill -KILL "-$ks_p" 2>/dev/null) 3<&- >/dev/null 2>&1 &
+}
+size_multi() { # NAME = multi:IDS#TOKEN
+    sm_tok=${1#*#}
+    echo "$sm_tok" > "$work/.multi-size-token"
+    kill_size
+    (
+        sm_name=$1
+        LOG=$work/.multi-size.log
+        : > "$LOG"
+        test_proxy
+        mids "$sm_name"
+        sm_t=$(apptool) || { put_run "$run/desktop-size" "$sm_name failed"; exit 0; }
+        # per id: ID STATE PRESENT APPROX_BYTES PKG...
+        sm_info=$("$sm_t" __sizeinfo $MIDS 2>>"$LOG") || { put_run "$run/desktop-size" "$sm_name failed"; exit 0; }
+        sm_pk= sm_ap=0 sm_n=0
+        while read -r sm_id sm_st sm_pr sm_by sm_pl; do
+            [ "$sm_st" = missing ] || continue
+            if [ "$sm_pr" = 1 ]; then sm_pk="$sm_pk $sm_pl"; sm_n=$((sm_n + 1))
+            else sm_ap=$((sm_ap + sm_by)); fi
+        done <<EOF
+$sm_info
+EOF
+        if [ "$sm_n" = 0 ]; then
+            [ "$(cat "$work/.multi-size-token" 2>/dev/null)" = "$sm_tok" ] && put_run "$run/desktop-size" "$sm_name 0 0 $sm_ap"
+            exit 0
+        fi
+        pkgs=$(printf '%s\n' $sm_pk | awk 'NF && !s[$0]++' | tr '\n' ' ')
+        export PM DNF PACMAN_OPTS run work LOG pkgs
+        PMDB=
+        if [ "$PM" = pacman ]; then pmdb_fresh || { [ "$(cat "$work/.multi-size-token" 2>/dev/null)" = "$sm_tok" ] && put_run "$run/desktop-size" "$sm_name failed"; exit 0; }; fi
+        export PMDB
+        # superseded while the lists were fetched (or while the ids were looked up): the newer request answers
+        [ "$(cat "$work/.multi-size-token" 2>/dev/null)" = "$sm_tok" ] || exit 0
+        sm_out=$work/.multi-size.$sm_tok
+        : > "$sm_out"
+        # the dry run in a process group of its own; the program runs it again as __runsize (the log and archive directory of this job)
+        setsid "$SELF" __runsize pm_measure > "$sm_out" 2>>"$LOG" 3<&- &
+        sm_pid=$!
+        echo "$sm_pid" > "$work/.multi-size-pid"
+        # a request that came in before the pid was written finds nothing to stop: stop it here
+        [ "$(cat "$work/.multi-size-token" 2>/dev/null)" = "$sm_tok" ] || kill -TERM "-$sm_pid" 2>/dev/null
+        { wait "$sm_pid"; } 2>/dev/null
+        sm_rc=$?
+        [ "$(cat "$work/.multi-size-pid" 2>/dev/null)" = "$sm_pid" ] && rm -f "$work/.multi-size-pid"
+        if [ "$(cat "$work/.multi-size-token" 2>/dev/null)" = "$sm_tok" ]; then
+            if [ "$sm_rc" = 0 ] && read -r sm_dl sm_in < "$sm_out" 2>/dev/null && [ -n "$sm_in" ]; then
+                put_run "$run/desktop-size" "$sm_name $sm_dl $sm_in $sm_ap"
+            else put_run "$run/desktop-size" "$sm_name failed"; fi
+        fi
+        rm -f "$sm_out"
+    ) 3<&- &
+}
+# Arch: the temporary database for fresh lists, kept for 5 minutes (a page measures several apps one after the other)
+# in a directory of root's own outside $work, where the download user (pacman.conf's DownloadUser) can reach its sync
+# folder; PMDB is set. One refresh at a time (a lock directory).
+PMDIR=/var/lib/kestrel/pmdb
+pmdb_fresh() {
+    mkdir -p /var/lib/kestrel && chmod 755 /var/lib/kestrel 2>/dev/null
+    pf_n=0
+    pf_me=$(sh -c 'echo $PPID')
+    until mkdir "$PMDIR.lock" 2>/dev/null; do
+        pf_n=$((pf_n + 1))
+        # the lock names its owner: it is taken over when that process is gone (a stopped Linux left it), never from a live one;
+        # a lock with no owner yet (just made) or an unreadable one goes only when it is old
+        pf_ow=$(cat "$PMDIR.lock/pid" 2>/dev/null)
+        case "$pf_ow" in
+            ''|*[!0-9]*) [ -n "$(find "$PMDIR.lock" -mmin +2 2>/dev/null)" ] && rm -rf "$PMDIR.lock" ;;
+            *) kill -0 "$pf_ow" 2>/dev/null || rm -rf "$PMDIR.lock" ;;
+        esac
+        [ "$pf_n" -le 150 ] || { echo "kestrel-desktopd: the fresh package lists are being fetched by another request" >> "$LOG"; return 1; }
+        sleep 1
+    done
+    echo "$pf_me" > "$PMDIR.lock/pid"
+    pf_rc=0
+    if [ -d "$PMDIR/sync" ] && [ -n "$(find "$PMDIR/.stamp" -mmin -5 2>/dev/null)" ]; then
+        PMDB=$PMDIR
+    else
+        rm -rf "$PMDIR"
+        pf_du=$(sed -n 's/^DownloadUser *= *\([A-Za-z0-9_-]*\).*/\1/p' /etc/pacman.conf 2>/dev/null | head -n 1)
+        if mkdir -p "$PMDIR/sync" && chmod 755 "$PMDIR" "$PMDIR/sync" && ln -s "$PACMAN_DB/local" "$PMDIR/local"; then
+            [ -z "$pf_du" ] || ! id "$pf_du" >/dev/null 2>&1 || chown "$pf_du" "$PMDIR/sync" 2>/dev/null
+            if pacman -Sy $PACMAN_OPTS --dbpath "$PMDIR" --noconfirm --noprogressbar >>"$LOG" 2>&1; then
+                : > "$PMDIR/.stamp"
+                PMDB=$PMDIR
+            else
+                echo "kestrel-desktopd: the package lists could not be refreshed in $PMDIR (see above), so the size is not given" >> "$LOG"
+                rm -rf "$PMDIR"
+                pf_rc=1
+            fi
+        else
+            echo "kestrel-desktopd: $PMDIR could not be made" >> "$LOG"
+            pf_rc=1
+        fi
+    fi
+    rm -rf "$PMDIR.lock"
+    return $pf_rc
+}
+
+# v2 cancel TARGET: stops the download of that target only. A request that names another target (or the same app without
+# the token of the running one's request), or one that comes after the download, is answered with the running line.
+cancel_install() { # TARGET
+    cn_line=$(cat "$work/.desktop-line" 2>/dev/null)
+    cn_run=${cn_line%% *}
+    cn_ok=0
+    if [ "$cn_run" = "$1" ]; then cn_ok=1
+    else
+        # a cancel without a token names the app, whatever token the running request had
+        case "$1" in *'#'*) ;; *) [ "${cn_run%%'#'*}" = "$1" ] && cn_ok=1 ;; esac
+    fi
+    if [ "$cn_ok" != 1 ] || [ "$(cat "$work/.desktop-phase" 2>/dev/null)" != download ]; then
+        echo "cancel refused (not downloading $1): $1" >&2
+        busy && busy_answer 2
+        return
+    fi
+    : > "$work/.desktop-cancel"
+    pid=$(cat "$work/.desktop-apt-pid" 2>/dev/null)
+    [ -n "$pid" ] && kill_apt "$pid"
+    return 0
+}
+
+status_of() { # TARGET
+    case "$1" in
+        app:*) aid "$1"; say "v2 state $1 $(app_state "$AID")"; return ;;
+    esac
+    busy && return # the install's own lines are coming
+    if target_ok "$1"; then V=2 finish ok "$1"; else say "v2 idle $1"; fi
+}
+
+# --- multi target (tools/test-desktopd-multi.sh extracts this block)
+# multi:ID1,ID2,...: 1 to 15 ids of the list, none repeated (MULTI_N = how many)
+multi_ok() { # LIST
+    mo_l=$1 MULTI_N=0
+    case "$mo_l" in ''|*[!a-z0-9,-]*|,*|*,|*,,*) return 1 ;; esac
+    mo_seen=,
+    mo_oifs=$IFS; IFS=,; set -f; set -- $mo_l; set +f; IFS=$mo_oifs
+    [ $# -le 15 ] || return 1
+    MULTI_N=$#
+    for mo_i in "$@"; do
+        case "$mo_seen" in *",$mo_i,"*) return 1 ;; esac
+        mo_seen=$mo_seen$mo_i,
+        valid_app "$mo_i" || return 1
+    done
+    return 0
+}
+# --- end multi target ---
+# a request's target: a desktop, with :full for its Full set, apps:full (the installed desktop's Full set), app:ID (an app of
+# Kestrel's list) or multi:ID1,ID2 (several of them)
+valid_target() {
+    case "$1" in
+        xfce|xfce:full|plasma|plasma:full|gnome|gnome:full|touch|apps:full) return 0 ;;
+        app:*) aid "$1"; [ "$1" = "app:$AID" ] && valid_app "$AID"; return ;;
+        multi:*) multi_ok "${1#multi:}"; return ;;
+    esac
+    return 1
+}
+
+# "kestrel-desktopd size TARGET": updates the package lists, then prints "TARGET DOWNLOAD_BYTES INSTALLED_BYTES"
+# of the target's dry run (for tools/image-index.py's sizes; run on a system without that desktop)
+if [ "$1" = size ]; then
+    valid_target "$2" || { echo "size: unknown target $2" >&2; exit 2; }
+    case "$2" in multi:*) echo "size: several apps are sized by the installer's v2 size request, size one app (app:ID) here" >&2; exit 2 ;; esac
+    LOG=$work/.desktop-size.log
+    : > "$LOG"
+    prepare_repos
+    pm_update >/dev/null 2>&1
+    pkgs=$(packages "$2") || {
+        if [ $? = 2 ]; then echo "size: Kestrel's app list is missing" >&2; else echo "size: no desktop installed" >&2; fi
+        exit 1
+    }
+    export pkgs PM DNF PACMAN_OPTS run work
+    m=$(pm_measure) || { echo "size: the package manager could not resolve $2:" >&2; tail -n 5 "$LOG" >&2; exit 1; }
+    echo "$2 $m"
+    exit
+fi
+
+# "__run COMMAND...": a package manager command of this script runs as its own process group
+# leader (setsid, see apt_phase), so a cancel can signal that group and nothing else
+if [ "$1" = __run ]; then shift; "$@"; exit; fi
+# "__runsize COMMAND...": the same for the size measure of several apps, which has a log and an archive directory of its own
+if [ "$1" = __runsize ]; then shift; LOG=$work/.multi-size.log NOARCH=$work/.multi-size-noarch; "$@"; exit; fi
+
+# a status line of an earlier session is not this session's (the app reads it as the answer to its next request)
+rm -f "$work/.desktop-phase" "$work/.desktop-cancel" "$work/.desktop-apt-pid" "$work/.desktop-line" "$work/.desktop-killed" "$status" "$work/.multi-size-pid" "$work/.multi-size-token" "$run/multi-record" "$run/desktop-caps"
+put_run "$run/desktop-caps" "v2 multi"
+pin_catalog
+# kept if it is already there: the app may be waiting to write to it
+[ -p "$fifo" ] || { rm -f "$fifo"; mkfifo -m 600 "$fifo"; } || exit 1
+chown "$owner" "$fifo" 2>/dev/null
+exec 3<>"$fifo"
+# a request about several apps: install (2 to 15 ids, token required), cancel (token optional) and size (1 to 15 ids, token required).
+# One of the right shape (letters, digits, commas and hyphens, at most 300 characters; a valid token) that names an unknown or
+# repeated id or a number of apps out of range is answered; any other malformed line is logged and not answered.
+handle_multi() { # VERB TARGET TOKEN
+    hm_list=${2#multi:}
+    case "$1" in install|cancel|size) ;; *) echo "refused: v2 $1 $2" >&2; return ;; esac
+    case "$hm_list" in ''|*[!a-z0-9,-]*) echo "refused: v2 $1 $2" >&2; return ;; esac
+    [ "${#hm_list}" -le 300 ] || { echo "refused: v2 $1 (a list over 300 characters)" >&2; return; }
+    case "$1" in install|size) [ -n "$3" ] || { echo "refused: v2 $1 $2 (no token)" >&2; return; } ;; esac
+    hm_name=$2
+    [ -z "$3" ] || hm_name=$2#$3
+    if multi_ok "$hm_list" && { [ "$1" != install ] || [ "$MULTI_N" -ge 2 ]; }; then
+        case "$1" in
+            install) start_install "$hm_name" 2 ;;
+            cancel) cancel_install "$hm_name" ;;
+            size) size_of "$hm_name" ;;
+        esac
+        return
+    fi
+    case "$1" in
+        # while another operation runs its own line stays: the running line is written again
+        install) if busy; then busy_answer 2; else say "v2 failed $hm_name 0 The apps could not be installed together: the request was not understood."; fi ;;
+        size) put_run "$run/desktop-size" "$hm_name failed" ;;
+        *) echo "refused: v2 $1 $2" >&2 ;;
+    esac
+}
+# one v2 request: "v2 VERB TARGET [TOKEN]" (the token only for an app or multi target)
+handle_v2() { # LINE
+    hv_line=$1
+    set -f; set -- $hv_line; set +f
+    hv_verb=${2:-} hv_tgt=${3:-} hv_tok=${4:-}
+    case "$hv_tok" in *[!A-Za-z0-9]*) echo "refused: $hv_line" >&2; return ;; esac
+    if [ $# -gt 4 ] || [ "${#hv_tok}" -gt 32 ]; then echo "refused: $hv_line" >&2; return; fi
+    case "$hv_tgt" in multi:*) handle_multi "$hv_verb" "$hv_tgt" "$hv_tok"; return ;; esac
+    if ! valid_target "$hv_tgt"; then echo "refused: $hv_line" >&2; return; fi
+    hv_name=$hv_tgt
+    if [ -n "$hv_tok" ]; then
+        case "$hv_tgt" in app:*) hv_name=$hv_tgt#$hv_tok ;; *) echo "refused: $hv_line" >&2; return ;; esac
+    fi
+    case "$hv_verb" in
+        install) start_install "$hv_name" 2 ;;
+        cancel) cancel_install "$hv_name" ;;
+        size) size_of "$hv_name" ;;
+        status) status_of "$hv_name" ;;
+        remove|patch|plan-remove)
+            case "$hv_tgt" in app:*) ;; *) echo "refused: $hv_line" >&2; return ;; esac
+            case "$hv_verb" in remove) start_remove "$hv_name" ;; patch) start_patch "$hv_name" ;; *) plan_remove_of "$hv_name" ;; esac ;;
+        *) echo "refused: $hv_line" >&2 ;;
+    esac
+}
+# apt: dpkg's exclusion of the app's read-only Mesa (kestrel-app __setup writes it too, at the same start), then half-finished
+# package work is repaired before the first request is read: a kestrel-mesa upgrade that failed under the mount (systems from
+# before the exclusion) left every apt run failing, and a removal check (plan-remove, a dry run that changes nothing) cannot
+# repair it itself
+if [ "$PM" = apt ]; then
+    t=$(apptool) && { "$t" __mesa-dpkg >/dev/null 2>&1 || true; }
+    if [ -n "$(dpkg --audit 2>/dev/null)" ]; then
+        echo "kestrel-desktopd: start: repairing an earlier install" >> "$LOG"
+        if pm_repair; then echo "kestrel-desktopd: start: repaired" >> "$LOG"; else echo "kestrel-desktopd: start: the repair did not finish" >> "$LOG"; fi
+    fi
+fi
+app_fill
+# "v2 catalog": this program has read the catalog it starts with (the app waits for it before it switches catalogs)
+put_run "$run/desktop-caps" "v2 multi
+v2 catalog"
+rm -rf "$PMDIR" "$PMDIR.lock" 2>/dev/null
+while IFS= read -r line <&3; do
+    pin_catalog
+    app_fill
+    case "$line" in
+        'install plasma'|'install gnome'|'install touch') start_install "${line#install }" 1 ;;
+        'v2 '*) handle_v2 "$line" ;;
+        *) echo "refused: $line" >&2 ;;
+    esac
+done

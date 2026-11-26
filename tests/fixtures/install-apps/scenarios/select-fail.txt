@@ -1,0 +1,34 @@
+# A whole selection fails: one message with Try again and Dismiss, no row Failed. Try again asks for the same apps.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp inkscape krita
+  out 640000000 900000000 exact
+on install gimp inkscape krita
+  emit 0.2 running\tmulti:gimp,inkscape,krita\tinstall\tdownload\t42\t212000000\t498000000\tDownloading 212 of 498 MB (20 s)\tx
+  emit 0 multi\trunning\tcombined
+  emit 0.5 failed\tmulti:gimp,inkscape,krita\tNo internet connection: the download stopped at 212 MB.
+  emit 0 multi\tfailed\tcombined
+  emit 0 app\tgimp\tnone\t
+  emit 0 app\tinkscape\tnone\t
+  emit 0 app\tkrita\tnone\t
+  emit 0 all\tNo internet connection: the download stopped at 212 MB.
+@wait-idle
+@click-select
+@tick gimp
+@tick inkscape
+@tick krita
+@expect-bar Install 3 apps · 640 MB
+@click-bar
+@click-dialog Install
+@expect-message No internet connection: the download stopped at 212 MB.
+@expect-row gimp install
+@expect-row inkscape install
+@expect-row krita install
+@expect-top
+@snapshot select-failure
+@click-message Dismiss
+@expect-message
+@expect-row gimp install

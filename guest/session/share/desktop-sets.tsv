@@ -1,0 +1,49 @@
+# The packages Kestrel's desktop installer (kestrel-desktopd) installs: one line per distribution,
+# desktop and app set, fields separated by tabs.
+#   DISTRIBUTION  debian | ubuntu | fedora | arch
+#   DESKTOP       xfce | plasma | gnome | touch (the Touch shell's libraries, added to every desktop),
+#                 or all (added to every desktop of the distribution)
+#   SET           minimal: the desktop and the apps the distribution's image shipped before this
+#                 round (terminal, file manager, text editor, settings; Firefox ESR and mpv on Debian,
+#                 mpv on Arch); full: what Full adds to Minimal (web browser, image viewer, media
+#                 player and the desktop's standard apps; no office suite)
+#   PACKAGES      separated by spaces; a name ending in "-" is removed from the transaction (apt)
+#   a token "@ID"  an app of Kestrel's list (guest/tools/share/apps): kestrel-desktopd replaces it with the app's
+#                 packages on this distribution (`kestrel-app __pkgs ID`), so the names live in one place. It
+#                 needs the guest tools bundle (the deb's and the images' own copies of this file are only read
+#                 where the bundle is not mounted, and then the install fails with a message)
+# Minimal has Firefox on every distribution: Debian's Firefox ESR, Mozilla's deb on Ubuntu (apt repository
+# set up by kestrel-app __setup, which kestrel-desktopd runs first; Ubuntu's own is a snap, and there is no
+# snapd here), Fedora's and Arch's firefox (all as @firefox); Full adds no browser. The Plasma and GNOME lines also have the touch helpers' tools: the clipboard tool (wl-clipboard) and the X11 property tool (x11-utils, xprop, xorg-xprop). GNOME on Debian gets mutter-devkit from the program when the archive has it; Ubuntu's viewer is in mutter-dev-bin (universe).
+debian	all	minimal	@firefox mpv dconf-cli
+debian	xfce	minimal	xfce4 xfce4-terminal thunar mousepad librsvg2-common greybird-gtk-theme elementary-xfce-icon-theme xdg-desktop-portal-gtk
+debian	xfce	full	ristretto parole atril xfce4-screenshooter xfce4-taskmanager xarchiver libxfce4ui-utils
+debian	plasma	minimal	plasma-desktop plasma-workspace kwin-wayland breeze konsole dolphin kio-extras systemsettings kde-config-screenlocker- wl-clipboard x11-utils
+debian	plasma	full	gwenview dragonplayer kate okular ark kde-spectacle kcalc plasma-systemmonitor kinfocenter
+debian	gnome	minimal	gnome-shell gnome-session gnome-control-center nautilus gnome-console gnome-text-editor adwaita-icon-theme wl-clipboard x11-utils
+debian	gnome	full	loupe totem papers gnome-calculator file-roller gnome-system-monitor
+debian	touch	minimal	libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 gir1.2-gtk-4.0 python3-gi librsvg2-common
+ubuntu	all	minimal	@firefox dconf-cli
+ubuntu	xfce	minimal	xfce4 xfce4-terminal thunar mousepad librsvg2-common greybird-gtk-theme elementary-xfce-icon-theme xdg-desktop-portal-gtk
+ubuntu	xfce	full	ristretto parole atril xfce4-screenshooter xfce4-taskmanager xarchiver libxfce4ui-utils
+ubuntu	plasma	minimal	plasma-desktop plasma-workspace kwin-wayland breeze konsole dolphin kio-extras systemsettings kde-config-screenlocker- wl-clipboard x11-utils
+ubuntu	plasma	full	gwenview dragonplayer kate okular ark kde-spectacle kcalc plasma-systemmonitor kinfocenter
+ubuntu	gnome	minimal	gnome-shell mutter-dev-bin gnome-session gnome-control-center nautilus gnome-console gnome-text-editor adwaita-icon-theme wl-clipboard x11-utils
+ubuntu	gnome	full	loupe totem papers gnome-calculator file-roller gnome-system-monitor
+ubuntu	touch	minimal	libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 gir1.2-gtk-4.0 python3-gi librsvg2-common
+fedora	all	minimal	@firefox
+fedora	xfce	minimal	xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-settings xfce4-terminal xfce4-appfinder thunar mousepad greybird-dark-theme greybird-light-theme swaybg xdg-desktop-portal-gtk
+fedora	xfce	full	ristretto parole atril xfce4-screenshooter xfce4-taskmanager xarchiver xfce4-about
+fedora	plasma	minimal	plasma-desktop plasma-workspace kwin konsole dolphin kio-extras plasma-systemsettings breeze-icon-theme plasma-workspace-wayland wl-clipboard xprop
+fedora	plasma	full	gwenview dragon kate okular ark spectacle kcalc plasma-systemmonitor kinfocenter
+fedora	gnome	minimal	gnome-shell mutter-devkit gnome-session gnome-session-wayland-session gnome-control-center nautilus gnome-console gnome-text-editor adwaita-icon-theme wl-clipboard xprop
+fedora	gnome	full	loupe totem papers gnome-calculator file-roller gnome-system-monitor
+fedora	touch	minimal	gtk4 gtk4-layer-shell python3-gobject gobject-introspection
+arch	all	minimal	mpv @firefox
+arch	xfce	minimal	xfce4 xfce4-terminal mousepad xdg-desktop-portal-gtk
+arch	xfce	full	ristretto parole atril xfce4-screenshooter xfce4-taskmanager xarchiver libxfce4ui
+arch	plasma	minimal	plasma-desktop plasma-workspace kwin breeze konsole dolphin kio-extras systemsettings wl-clipboard xorg-xprop
+arch	plasma	full	gwenview dragon kate okular ark spectacle kcalc plasma-systemmonitor kinfocenter
+arch	gnome	minimal	gnome-shell mutter-devkit gnome-session gnome-control-center nautilus gnome-console gnome-text-editor adwaita-icon-theme wl-clipboard xorg-xprop
+arch	gnome	full	loupe totem papers gnome-calculator file-roller gnome-system-monitor
+arch	touch	minimal	gtk4 gtk4-layer-shell python-gobject

@@ -1,0 +1,23 @@
+diff --git a/src/xwayland/xserver.rs b/src/xwayland/xserver.rs
+index fe9fd822..93bccc08 100644
+--- a/src/xwayland/xserver.rs
++++ b/src/xwayland/xserver.rs
+@@ -479,6 +479,18 @@ impl ClientData for XWaylandClientData {
+ }
+ 
+ impl XWaylandClientData {
++    /// Client data for an Xwayland the compositor started itself (Kestrel starts it inside a
++    /// guest root filesystem, where [`XWayland::spawn`]'s host sockets and binary do not apply).
++    /// Insert the Xwayland client with it so the `xwayland_shell` global is visible to it.
++    pub fn new(data_map: UserDataMap) -> Self {
++        XWaylandClientData {
++            #[cfg(feature = "wayland_frontend")]
++            compositor_state: CompositorClientState::default(),
++            data_map,
++            child: Mutex::new(None),
++        }
++    }
++
+     /// Access user_data map for a xwayland client
+     pub fn user_data(&self) -> &UserDataMap {
+         &self.data_map

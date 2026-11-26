@@ -1,0 +1,41 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following packages will be REMOVED:
+  figlet kdep-test libqt5core5t64 libqt5dbus5t64 libqt5gui5t64
+  libqt5network5t64 libqt5qml5 libqt5qmlmodels5 libqt5quick5 libqt5svg5
+  libqt5waylandclient5 libqt5waylandcompositor5 libqt5widgets5t64
+  libqt5x11extras5 libvncclient1 libxcb-xinerama0 qt5-gtk-platformtheme
+  qttranslations5-l10n qtwayland5 vlc vlc-bin vlc-l10n vlc-plugin-access-extra
+  vlc-plugin-notify vlc-plugin-qt vlc-plugin-samba vlc-plugin-skins2
+  vlc-plugin-video-splitter vlc-plugin-visualization
+0 upgraded, 0 newly installed, 29 to remove and 1 not upgraded.
+Remv figlet [2.2.5-3+b2]
+Remv kdep-test [1]
+Remv vlc [3.0.24-0+deb13u1]
+Remv vlc-plugin-skins2 [3.0.24-0+deb13u1]
+Remv vlc-plugin-qt [3.0.24-0+deb13u1]
+Remv qtwayland5 [5.15.15-3]
+Remv libqt5x11extras5 [5.15.15-2]
+Remv libqt5waylandcompositor5 [5.15.15-3]
+Remv libqt5core5t64 [5.15.15+dfsg-6+deb13u1] [qt5-gtk-platformtheme:arm64 libqt5qml5:arm64 libqt5quick5:arm64 libqt5gui5t64:arm64 libqt5widgets5t64:arm64 libqt5svg5:arm64 libqt5dbus5t64:arm64 libqt5network5t64:arm64 libqt5qmlmodels5:arm64 libqt5waylandclient5:arm64 ]
+Remv libqt5waylandclient5 [5.15.15-3] [qt5-gtk-platformtheme:arm64 libqt5qml5:arm64 libqt5quick5:arm64 libqt5gui5t64:arm64 libqt5widgets5t64:arm64 libqt5svg5:arm64 libqt5dbus5t64:arm64 libqt5network5t64:arm64 libqt5qmlmodels5:arm64 ]
+Remv qt5-gtk-platformtheme [5.15.15+dfsg-6+deb13u1] [libqt5qml5:arm64 libqt5quick5:arm64 libqt5gui5t64:arm64 libqt5widgets5t64:arm64 libqt5svg5:arm64 libqt5dbus5t64:arm64 libqt5network5t64:arm64 libqt5qmlmodels5:arm64 ]
+Remv libqt5dbus5t64 [5.15.15+dfsg-6+deb13u1] [libqt5qml5:arm64 libqt5quick5:arm64 libqt5gui5t64:arm64 libqt5widgets5t64:arm64 libqt5svg5:arm64 libqt5network5t64:arm64 libqt5qmlmodels5:arm64 ]
+Remv libqt5svg5 [5.15.15-2] [libqt5qml5:arm64 libqt5quick5:arm64 libqt5gui5t64:arm64 libqt5widgets5t64:arm64 libqt5network5t64:arm64 libqt5qmlmodels5:arm64 ]
+Remv libqt5gui5t64 [5.15.15+dfsg-6+deb13u1] [libqt5qml5:arm64 libqt5quick5:arm64 libqt5widgets5t64:arm64 libqt5network5t64:arm64 libqt5qmlmodels5:arm64 ]
+Remv libqt5quick5 [5.15.15+dfsg-3] [libqt5qml5:arm64 libqt5widgets5t64:arm64 libqt5network5t64:arm64 libqt5qmlmodels5:arm64 ]
+Remv libqt5qmlmodels5 [5.15.15+dfsg-3] [libqt5qml5:arm64 libqt5widgets5t64:arm64 libqt5network5t64:arm64 ]
+Remv libqt5qml5 [5.15.15+dfsg-3] [libqt5widgets5t64:arm64 libqt5network5t64:arm64 ]
+Remv libqt5network5t64 [5.15.15+dfsg-6+deb13u1] [libqt5widgets5t64:arm64 ]
+Remv libqt5widgets5t64 [5.15.15+dfsg-6+deb13u1]
+Remv vlc-plugin-access-extra [3.0.24-0+deb13u1]
+Remv libvncclient1 [0.9.15+dfsg-1+deb13u2]
+Remv libxcb-xinerama0 [1.17.0-2+b1]
+Remv qttranslations5-l10n [5.15.15-2]
+Remv vlc-bin [3.0.24-0+deb13u1]
+Remv vlc-l10n [3.0.24-0+deb13u1]
+Remv vlc-plugin-notify [3.0.24-0+deb13u1]
+Remv vlc-plugin-samba [3.0.24-0+deb13u1]
+Remv vlc-plugin-video-splitter [3.0.24-0+deb13u1]
+Remv vlc-plugin-visualization [3.0.24-0+deb13u1]

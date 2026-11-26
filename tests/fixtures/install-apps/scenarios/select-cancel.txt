@@ -1,0 +1,39 @@
+# Cancel during the download of a selection: rows back to Install, no message.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp inkscape krita
+  out 640000000 900000000 exact
+on install gimp inkscape krita
+  emit 0.2 running\tmulti:gimp,inkscape,krita\tinstall\tdownload\t10\t10000000\t498000000\tDownloading 10 of 498 MB (2 s)\tGet:41 x
+  emit 0 multi\trunning\tcombined
+  emit 0 app\tgimp\tdownloading\t
+  emit 0 app\tinkscape\twaiting\t
+  emit 0 app\tkrita\twaiting\t
+on cancel
+  emit 0.2 failed\tmulti:gimp,inkscape,krita\tCancelled
+  emit 0 multi\tcancelled\tcombined
+  emit 0 app\tgimp\tnone\t
+  emit 0 app\tinkscape\tnone\t
+  emit 0 app\tkrita\tnone\t
+@wait-idle
+@click-select
+@tick gimp
+@tick inkscape
+@tick krita
+@expect-bar Install 3 apps · 640 MB
+@click-bar
+@click-dialog Install
+@expect-bar Downloading 10 of 498 MB · 10%
+@click-bar
+@expect-row gimp install
+@expect-row inkscape install
+@expect-row krita install
+@expect-message
+@expect-top
+@expect-bar
+@sleep 1800
+@expect-no-dialog
+@expect-message

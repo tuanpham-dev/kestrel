@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TalkBack's custom actions on the gamepad's selected control (GamePadView) -->
+    <item name="pad_action_larger" type="id" />
+    <item name="pad_action_smaller" type="id" />
+    <item name="pad_action_assign" type="id" />
+    <item name="pad_action_remove" type="id" />
+</resources>

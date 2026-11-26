@@ -1,0 +1,67 @@
+#!/bin/sh
+# kestrel-open: opens web and mail links. The default handler for http, https and
+# mailto in the Linux system. Where links open is the system's setting, which the app writes to
+# /run/kestrel/links: `android` (the default) sends the link to the Kestrel app (FIFO
+# $XDG_RUNTIME_DIR/to-host), which opens it with the Android app the user chose for it; `linux`
+# hands it to the first other handler of the scheme, never to this one, and falls back to
+# Android when there is none. With no link at all (a panel's Web browser favourite) it opens a
+# browser home: Android's default browser (a `browser` line to the app), or the Linux browser with
+# no link.
+url=$1
+case "$url" in
+    http://*|https://*|mailto:*) ;;
+    "") ;;
+    *) echo "kestrel-open: not a web or mail link: $url" >&2; exit 2 ;;
+esac
+# one line: no control characters (tabs included) in the link
+url=$(printf '%s' "$url" | tr -d '\000-\037\177')
+
+# linux_open: launches the first other handler of the link's scheme; fails when there is none
+linux_open() {
+    mime="x-scheme-handler/${url%%:*}"
+    [ -n "$url" ] || mime="x-scheme-handler/https"
+    id=
+    # gio knows the user's default and the registered handlers: the default first, then the others
+    if command -v gio >/dev/null 2>&1; then
+        id=$(timeout 5 gio mime "$mime" 2>/dev/null | sed -n 's/^Default application for .*: //p;s/^[[:space:]]\{1,\}\([^[:space:]]*\.desktop\)$/\1/p' | grep -v '^kestrel-open\.desktop$' | head -n 1)
+    fi
+    file=
+    dirs="${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    oldifs=$IFS; IFS=:
+    for d in $dirs; do
+        [ -d "$d/applications" ] || continue
+        if [ -n "$id" ]; then
+            [ -f "$d/applications/$id" ] && { file="$d/applications/$id"; break; }
+            continue
+        fi
+        for f in "$d"/applications/*.desktop; do
+            [ -f "$f" ] || continue
+            case "${f##*/}" in kestrel-open.desktop) continue ;; esac
+            grep -q '^MimeType=.*'"$mime"';' "$f" 2>/dev/null || grep -q '^MimeType=.*'"$mime"'$' "$f" 2>/dev/null || continue
+            grep -qE '^(NoDisplay|Hidden)=true' "$f" && continue
+            grep -q '^Exec=.*kestrel-open' "$f" && continue
+            file=$f; break
+        done
+        [ -n "$file" ] && break
+    done
+    IFS=$oldifs
+    [ -n "$file" ] || return 1
+    cmd=$(sed -n 's/^Exec=//p' "$file" | head -n 1)
+    [ -n "$cmd" ] || return 1
+    # the Exec line's field codes: the link for %u %U %f %F, nothing for the rest (a quoted link: no shell reads it)
+    if [ -n "$url" ]; then fc='"$1"'; else fc=; fi
+    cmd=$(printf '%s' "$cmd" | sed -e "s/%[uUfF]/$fc/g" -e 's/%[ickdDnNvm]//g' -e 's/%%/%/g')
+    (setsid sh -c "exec $cmd" sh "$url" >/dev/null 2>&1 </dev/null &)
+    return 0
+}
+
+if [ "$(head -n 1 "${XDG_RUNTIME_DIR:-/run/kestrel}/links" 2>/dev/null)" = linux ] && linux_open; then exit 0; fi
+
+fifo="${XDG_RUNTIME_DIR:-/run/kestrel}/to-host"
+# opening a FIFO nobody reads would wait forever: two seconds at most
+if [ -z "$url" ]; then
+    # no link: the app opens Android's default browser
+    if [ -p "$fifo" ] && timeout 2 sh -c 'printf "browser\n" > "$1"' sh "$fifo" 2>/dev/null; then exit 0; fi
+elif [ -p "$fifo" ] && timeout 2 sh -c 'printf "open\t%s\n" "$1" > "$2"' sh "$url" "$fifo" 2>/dev/null; then exit 0; fi
+echo "kestrel-open: Kestrel is not listening" >&2
+exit 1

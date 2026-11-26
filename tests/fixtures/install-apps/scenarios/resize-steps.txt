@@ -1,0 +1,39 @@
+# A wide window shrinks to 720 and to 360 in single steps (the 900 px cap adds nothing to the minimum width),
+# and the right edges of Select, the row buttons and the bar line up with and without the scrollbar.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size google-chrome libreoffice gimp
+  out 640000000 900000000 about
+@wait-idle
+@resize 1600 760
+@wait-idle 200
+@expect-edges
+@resize 720 640
+@wait-idle 200
+@expect-width-le 730
+@expect-edges
+@resize 360 640
+@wait-idle 200
+@expect-width-le 400
+@resize 1600 760
+@wait-idle 200
+@expect-edges
+@resize 360 640
+@wait-idle 200
+@expect-width-le 400
+@resize 720 640
+@wait-idle 200
+@expect-width-le 730
+@click-select
+@tick google-chrome
+@tick libreoffice
+@expect-edges
+@resize 1600 760
+@wait-idle 200
+@expect-edges
+@resize 360 640
+@wait-idle 200
+@expect-width-le 400

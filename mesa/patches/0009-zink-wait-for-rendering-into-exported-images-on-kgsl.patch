@@ -1,0 +1,84 @@
+zink: wait for the GPU after flushing work that wrote an exported image (KGSL)
+
+Turnip on KGSL attaches no fences to dma-bufs, and the kernel on some devices has no
+sync-file import/export ioctls (the tablet's 5.15), so a Wayland compositor reading a
+dma-buf cannot tell when the client's rendering into it is done. KWin, running nested in
+Kestrel's compositor, renders into its own GBM/dma-buf swapchain buffers (not the WSI,
+patches 0001 and 0007) and commits them after glFlush: the compositor then showed buffers
+the GPU was still drawing (half of the frame, black where nothing was written yet).
+
+A flush that submitted a batch which wrote an exportable image now waits for that batch
+to finish on the GPU. Only for Turnip in Kestrel guests (KESTREL_ALLOC_SOCKET set);
+KESTREL_NO_DMABUF_WAIT=1 turns it off.
+
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -4652,6 +4652,11 @@
+    if (bs) {
+       if (!(flags & (PIPE_FLUSH_DEFERRED | PIPE_FLUSH_ASYNC)))
+          sync_flush(ctx, bs);
++      /* a compositor will read the exported image as soon as this returns */
++      if (bs->writes_dmabuf && screen->wait_dmabuf_writes && !deferred && bs->fence.batch_id) {
++         sync_flush(ctx, bs);
++         zink_wait_on_batch(ctx, bs->fence.batch_id);
++      }
+    }
+ }
+ 
+--- a/src/gallium/drivers/zink/zink_resource.h
++++ b/src/gallium/drivers/zink/zink_resource.h
+@@ -190,8 +190,10 @@
+          bool found = he != NULL;
+          if (!found)
+             he = _mesa_hash_table_insert(&bs->dmabuf_exports, res, NULL);
+-         if (write)
++         if (write) {
+             he->data = (void *)(uintptr_t)true;
++            bs->writes_dmabuf = true;
++         }
+          simple_mtx_unlock(&bs->exportable_lock);
+          if (!found) {
+             pipe_resource_reference(&pres, &res->base.b);
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -676,6 +676,8 @@
+    VkDeviceSize resource_size;
+ 
+    bool is_device_lost;
++   /* the batch wrote an image that is exported as a dma-buf (see wait_dmabuf_writes) */
++   bool writes_dmabuf;
+    /* these flags correspond to the matching cmdbufs */
+    bool has_work;
+    bool has_reordered_work;
+@@ -1378,6 +1380,9 @@
+ 
+    bool threaded;
+    bool threaded_submit;
++   /* Turnip on KGSL attaches no fences to dma-bufs, so a consumer (a Wayland compositor) cannot
++    * tell when rendering into an exported image is done: flushes that wrote one wait for the GPU */
++   bool wait_dmabuf_writes;
+    bool is_cpu;
+    bool abort_on_hang;
+    bool frame_marker_emitted;
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -59,6 +59,7 @@
+ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *bs)
+ {
+    MESA_TRACE_FUNC();
++   bs->writes_dmabuf = false;
+    VkResult result = VKSCR(ResetCommandPool)(screen->dev, bs->cmdpool, 0);
+    if (result != VK_SUCCESS)
+       mesa_loge("ZINK: vkResetCommandPool failed (%s)", vk_Result_to_str(result));
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3007,6 +3007,9 @@
+                                                          screen->info.gpl_props.graphicsPipelineLibraryFastLinking ||
+                                                          screen->is_cpu);
+    screen->driver_workarounds.broken_l4a4 = zink_driverid(screen) == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
++   /* Kestrel guests (KESTREL_ALLOC_SOCKET) run Turnip on KGSL */
++   screen->wait_dmabuf_writes = zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP &&
++                                getenv("KESTREL_ALLOC_SOCKET") && !getenv("KESTREL_NO_DMABUF_WAIT");
+    if (zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP) {
+       /* performance */
+       screen->info.border_color_feats.customBorderColorWithoutFormat = VK_FALSE;

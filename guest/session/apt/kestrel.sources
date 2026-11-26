@@ -1,0 +1,4 @@
+Types: deb
+URIs: https://github.com/tuanpham-dev/kestrel-images/releases/download/apt/
+Suites: ./
+Signed-By: /usr/share/keyrings/kestrel-archive.asc

@@ -1,0 +1,16 @@
+# Real input: a press held past the long-press time on a row's Install button installs once and does not enter Select mode.
+#helper real-input-button
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on install gimp
+  emit 0.3 running\tapp:gimp\tinstall\tdownload\t43\t48000000\t112000000\tDownloading 48 of 112 MB (9 s)\tGet:7 gimp
+@wait-idle
+@write-point gimp button
+@wait-sync click-done
+@expect-row gimp working
+@sleep 1500
+@expect-select-mode false
+@expect-selected

@@ -1,0 +1,7 @@
+# Root mode's service manager: the packages' enabled systemd units (sshd, PostgreSQL...).
+# At stop it stops every running unit in turn: up to 20 s before the rest is killed.
+user=root
+restart=no
+stop_timeout=20
+# (Arch and Fedora have no kestrel-units: no systemd units to run there, so nothing, not exit 127)
+exec=[ -x /usr/libexec/kestrel/kestrel-units ] || exit 0; exec /usr/libexec/kestrel/kestrel-units

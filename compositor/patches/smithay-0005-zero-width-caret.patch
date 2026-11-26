@@ -1,0 +1,13 @@
+--- a/src/wayland/text_input/text_input_handle.rs	2026-11-14 10:12:53.640064649 -0500
++++ b/src/wayland/text_input/text_input_handle.rs	2026-11-14 10:12:53.628064987 -0500
+@@ -288,8 +288,9 @@
+                 pending_state.content_type = Some((hint, purpose));
+             }
+             zwp_text_input_v3::Request::SetCursorRectangle { x, y, width, height } => {
++                // (Kestrel) a caret is 0 wide: GTK sends exactly that; it still says where the cursor is
+                 pending_state.cursor_rectangle =
+-                    (width > 0 && height > 0).then(|| Rectangle::new((x, y).into(), (width, height).into()));
++                    (width >= 0 && height > 0).then(|| Rectangle::new((x, y).into(), (width.max(1), height).into()));
+             }
+             zwp_text_input_v3::Request::Commit => {
+                 let mut new_state = mem::take(pending_state);

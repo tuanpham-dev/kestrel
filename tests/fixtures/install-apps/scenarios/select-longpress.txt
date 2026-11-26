@@ -1,0 +1,16 @@
+# A long press on a row enters Select mode and ticks that row; on an installed row it only enters Select mode.
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@long-press firefox
+@expect-select-mode true
+@expect-selected
+@key Escape
+@expect-select-mode false
+@long-press gimp
+@expect-select-mode true
+@expect-selected gimp
+@expect-bar Install 1 app · Checking the size

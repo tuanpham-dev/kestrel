@@ -1,0 +1,23 @@
+# No size in time (shortened for the test): the confirmation opened while it was pending ends with the sentence.
+#env KESTREL_INSTALL_APPS_SIZE_WAIT=1.5
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp inkscape krita
+  delay 30
+  out 640000000 900000000 exact
+@wait-idle
+@click-select
+@tick gimp
+@tick inkscape
+@tick krita
+@expect-bar Install 3 apps · Checking the size
+@click-bar
+@expect-dialog GIMP, Inkscape and Krita. Checking the size
+@expect-dialog-button !Install
+@expect-dialog GIMP, Inkscape and Krita. The size could not be worked out.
+@expect-dialog-button Install
+@click-dialog Cancel
+@expect-bar Install 3 apps

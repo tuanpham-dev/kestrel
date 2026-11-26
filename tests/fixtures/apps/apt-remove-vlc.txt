@@ -1,0 +1,16 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following packages were automatically installed and are no longer required:
+  figlet libqt5core5t64 libqt5dbus5t64 libqt5gui5t64 libqt5network5t64
+  libqt5qml5 libqt5qmlmodels5 libqt5quick5 libqt5svg5 libqt5waylandclient5
+  libqt5waylandcompositor5 libqt5widgets5t64 libqt5x11extras5 libvncclient1
+  libxcb-xinerama0 qt5-gtk-platformtheme qttranslations5-l10n qtwayland5
+  vlc-bin vlc-l10n vlc-plugin-access-extra vlc-plugin-notify vlc-plugin-qt
+  vlc-plugin-samba vlc-plugin-skins2 vlc-plugin-video-splitter
+  vlc-plugin-visualization
+Use 'apt autoremove' to remove them.
+The following packages will be REMOVED:
+  vlc
+0 upgraded, 0 newly installed, 1 to remove and 1 not upgraded.
+Remv vlc [3.0.24-0+deb13u1]

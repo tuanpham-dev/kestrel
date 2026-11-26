@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Kestrel's mark (the bird of the app icon, same orange) on a package, on the app icon's dark tile. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22303C"/>
+      <stop offset="1" stop-color="#0B0F13"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#tile)"/>
+  <!-- the package: a front face, a lid and a strip of tape -->
+  <rect x="22" y="44" width="84" height="64" rx="6" fill="#F4EBDD"/>
+  <rect x="16" y="28" width="96" height="22" rx="6" fill="#D9A867"/>
+  <rect x="56" y="28" width="16" height="22" fill="#F4C98E"/>
+  <rect x="22" y="44" width="84" height="5" fill="#000" opacity="0.12"/>
+  <!-- the bird -->
+  <g transform="translate(18.9 45) scale(0.82)" fill="#F97316">
+    <path d="M53,37 L20,20 L30,38 L46,47 Z"/>
+    <path d="M57,37 L90,20 L80,38 L64,47 Z"/>
+    <path d="M55,26 C60.5,26 63,31.5 62.5,38 L61,51 L55,57 L49,51 L47.5,38 C47,31.5 49.5,26 55,26 Z"/>
+  </g>
+</svg>

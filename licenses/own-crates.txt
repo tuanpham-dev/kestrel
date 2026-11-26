@@ -1,0 +1,3 @@
+# The build's own path crates, by name (tools/gen-notices.py leaves them out of the notices; any other path crate
+# needs a hand-kept row in components.tsv or fails).
+compositor

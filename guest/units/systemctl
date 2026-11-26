@@ -1,0 +1,19 @@
+#!/bin/bash
+# /usr/bin/systemctl (Kestrel). In root mode, the service manager is
+# docker-systemctl-replacement (/usr/libexec/kestrel/systemctl.py), run by kestrel-init: it reads
+# the systemd unit files of installed packages, starts the enabled ones and answers this
+# command. Otherwise (no root mode) systemd's own systemctl, which reports that systemd is not
+# running, as before. Offline operations on unit files (--root: deb-systemd-helper's enable and
+# preset) and user units (--user: kestrel-init runs the session's services) are systemd's own.
+# Called as halt/reboot/poweroff (systemd's links), the name goes on.
+name=${0##*/}
+real() { exec -a "$name" /usr/bin/systemctl.real "$@"; }
+case "$name" in systemctl) ;; *) real "$@" ;; esac
+for a in "$@"; do case "$a" in --root=*|--root|--user|--global) real "$@" ;; esac; done
+if [ "$(head -c 8 /.kestrel-backend 2>/dev/null)" = root ] && [ -d /run/systemd/system ]; then
+    # process 1 here is Android's init, which the replacement would signal: stop Linux from Kestrel
+    for a in "$@"; do case "$a" in halt|poweroff|reboot|kexec|emergency|rescue|default|isolate|suspend|hibernate)
+        echo "systemctl $a: not in Kestrel; stop Linux from Kestrel's notification or quick menu" >&2; exit 1 ;; esac; done
+    exec /usr/bin/python3 -W ignore::SyntaxWarning /usr/libexec/kestrel/systemctl.py "$@"
+fi
+real "$@"

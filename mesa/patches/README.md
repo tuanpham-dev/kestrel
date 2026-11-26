@@ -1,0 +1,22 @@
+# Mesa patch series
+
+Applied in order to the release pinned in `mesa/version.sh` by `mesa/build-deb.sh`.
+
+| Patch | Origin |
+|---|---|
+| 0001–0008 | DroidNux (`guest/mesa/patches/`, commit 2883867, GPL-3.0 project; patches to MIT-licensed Mesa). Changed only `DROIDNUX_AHB_SOCKET` → `KESTREL_ALLOC_SOCKET`. Internal identifiers still say `droidnux`. |
+| 0009 | Kestrel: zink waits for the GPU after a flush that wrote an exported (dma-buf) image, on Turnip in Kestrel guests; KGSL attaches no fences and kernel 5.15 has no sync-file ioctls. `KESTREL_NO_DMABUF_WAIT=1` turns it off. |
+
+What each patch does:
+
+| Patch | Change |
+|---|---|
+| 0001 | The X11 WSI waits for an image's fence before presenting when the driver has no implicit sync (Turnip on KGSL attaches no fences to dma-bufs). |
+| 0002 | Turnip on KGSL no longer fails the instance when `VK_KHR_display` is enabled (the msm backend advertises it and clients such as vkcube enable it). |
+| 0003 | With `KESTREL_ALLOC_SOCKET` set, BGRA swapchain images are imported from buffers the app allocates, with a linear layout, so full-screen frames reach Android's compositor as they are. |
+| 0004 | With `KESTREL_ALLOC_SOCKET` set, linear BGRA GBM buffers come from the app's allocator as dma-bufs, so a nested compositor's frames reach Android's compositor as they are. |
+| 0005 | Zink's Kopper tells a new `wl_surface` from a destroyed one at the same address, so a reshown Qt popup does not present to a dead object id. |
+| 0006 | Turnip on KGSL polls timestamps with a zero timeout instead of waiting for them to retire, so Zink's flush thread no longer blocks each frame. |
+| 0007 | The Wayland WSI waits for an image's fence before presenting when the driver has no implicit sync, as 0001 does for X11. |
+| 0008 | Zink keeps freed buffers 60 s instead of 0.5 s (capped), as KGSL allocations zero and map pages slowly. |
+| 0009 | Zink waits for rendering into exported (dma-buf) images on KGSL (see above). |

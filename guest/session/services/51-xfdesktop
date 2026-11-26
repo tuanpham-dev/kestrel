@@ -1,0 +1,4 @@
+# Desktop background and icons (a wlr-layer-shell background surface).
+desktop=xfce
+shell=off
+exec=exec xfdesktop --disable-wm-check

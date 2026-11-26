@@ -1,0 +1,9 @@
+# normal state, tap to click ON: two-finger tap (DOWN with buttons=2, BUTTON_PRESS/RELEASE secondary)
+# format: <P pointer()|C capturedPointer()> <action> src tool buttons actionButton n xy=x,y[;x,y..] t=eventTime(ms); tablet, Book Cover pad sec_touchpad_pogo
+P ACTION_HOVER_MOVE src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=893.71,141.15 t=388124479
+P ACTION_HOVER_EXIT src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=893.71,141.15 t=388124571
+P ACTION_DOWN src=0x3002 tool=1 buttons=2 actionButton=0 n=1 xy=893.71,141.15 t=388124570
+P ACTION_BUTTON_PRESS src=0x3002 tool=1 buttons=2 actionButton=2 n=1 xy=893.71,141.15 t=388124570
+P ACTION_BUTTON_RELEASE src=0x3002 tool=1 buttons=0 actionButton=2 n=1 xy=893.71,141.15 t=388124571
+P ACTION_UP src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=893.71,141.15 t=388124571
+P ACTION_HOVER_ENTER src=0x3002 tool=1 buttons=0 actionButton=0 n=1 xy=893.71,141.15 t=388124571

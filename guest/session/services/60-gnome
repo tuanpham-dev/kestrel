@@ -1,0 +1,6 @@
+# GNOME (Settings → Desktop): GNOME Shell inside Kestrel's desktop window, nested as an X11 window on
+# Kestrel's Xwayland (older GNOME Shell: Debian) or in Mutter's development kit window (GNOME Shell 51 and newer:
+# Fedora, Arch); its apps get GNOME's own Wayland socket and Xwayland (kestrel-gnome).
+desktop=gnome
+shell=off
+exec=t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-gnome ] || t=/usr/libexec/kestrel; exec $t/kestrel-gnome

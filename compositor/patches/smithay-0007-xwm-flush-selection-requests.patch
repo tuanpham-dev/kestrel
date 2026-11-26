@@ -1,0 +1,22 @@
+diff --git a/src/xwayland/xwm/mod.rs b/src/xwayland/xwm/mod.rs
+index d1184f49..8df02a9f 100644
+--- a/src/xwayland/xwm/mod.rs
++++ b/src/xwayland/xwm/mod.rs
+@@ -1309,6 +1309,8 @@ impl X11Wm {
+             self.conn
+                 .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
+         }
++        // X11 clients must see the new owner before whatever the caller does next (keys)
++        self.conn.flush()?;
+ 
+         Ok(())
+     }
+@@ -1979,6 +1981,8 @@ where
+                 xwm.atoms._WL_SELECTION,
+                 n.timestamp,
+             )?;
++            // nothing else flushes the request: the owner would never be asked for its targets
++            conn.flush()?;
+         }
+         Event::SelectionNotify(n) => {
+             let selection = match n.selection {

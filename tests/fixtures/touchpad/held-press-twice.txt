@@ -1,0 +1,48 @@
+# held state: two physical presses without lifting the finger
+# expected: two left press/release pairs (0x110) from the button events, no tap click
+# format: C (capturedPointer) <action> src tool buttons actionButton n actionId(pointer id of a POINTER_DOWN/UP, else -1) xy=<pointer id>:x,y;.. (raw pad units) t=eventTime ms
+# pad: 110 x 70 mm (user's ruler); event x spans the 70 mm axis (0..15999, 228.6 units/mm), event y the 110 mm axis (0..25599, 232.7 units/mm)
+# contacts (id: landing t, duration ms, max travel from landing mm, net travel mm): 0: 417032985, 2189, 1.8, 1.8
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6641.00,11755.00 t=417032985
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6641.00,11769.00 t=417033002
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6656.00,11769.00 t=417033010
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6656.00,11784.00 t=417033018
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6671.00,11784.00 t=417033027
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6671.00,11798.00 t=417033035
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6686.00,11798.00 t=417033043
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6701.00,11813.00 t=417033060
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6701.00,11827.00 t=417033077
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6716.00,11842.00 t=417033102
+C ACTION_MOVE src=0x100008 tool=1 buttons=1 actionButton=0 n=1 actionId=-1 xy=0:6716.00,11842.00 t=417033584
+C ACTION_BUTTON_PRESS src=0x100008 tool=1 buttons=1 actionButton=1 n=1 actionId=-1 xy=0:6716.00,11842.00 t=417033584
+C ACTION_BUTTON_RELEASE src=0x100008 tool=1 buttons=0 actionButton=1 n=1 actionId=-1 xy=0:6716.00,11842.00 t=417033751
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6716.00,11842.00 t=417033751
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6746.00,11842.00 t=417033917
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6746.00,11827.00 t=417033926
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6761.00,11827.00 t=417033934
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6761.00,11813.00 t=417033951
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6776.00,11813.00 t=417033960
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6805.00,11813.00 t=417033967
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6820.00,11813.00 t=417033976
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6835.00,11813.00 t=417033984
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6850.00,11813.00 t=417033992
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6865.00,11813.00 t=417034001
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6880.00,11813.00 t=417034009
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6895.00,11813.00 t=417034017
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6910.00,11813.00 t=417034051
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6925.00,11813.00 t=417034059
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6940.00,11813.00 t=417034067
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6955.00,11813.00 t=417034076
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6970.00,11813.00 t=417034084
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:6985.00,11813.00 t=417034092
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:7000.00,11813.00 t=417034101
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:7014.00,11813.00 t=417034109
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:7029.00,11813.00 t=417034134
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:7044.00,11813.00 t=417034151
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:7059.00,11813.00 t=417034167
+C ACTION_MOVE src=0x100008 tool=1 buttons=1 actionButton=0 n=1 actionId=-1 xy=0:7059.00,11813.00 t=417034933
+C ACTION_BUTTON_PRESS src=0x100008 tool=1 buttons=1 actionButton=1 n=1 actionId=-1 xy=0:7059.00,11813.00 t=417034933
+C ACTION_MOVE src=0x100008 tool=1 buttons=1 actionButton=0 n=1 actionId=-1 xy=0:7059.00,11813.00 t=417035108
+C ACTION_BUTTON_RELEASE src=0x100008 tool=1 buttons=0 actionButton=1 n=1 actionId=-1 xy=0:7059.00,11813.00 t=417035134
+C ACTION_MOVE src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:7059.00,11813.00 t=417035134
+C ACTION_UP src=0x100008 tool=1 buttons=0 actionButton=0 n=1 actionId=-1 xy=0:7059.00,11813.00 t=417035174

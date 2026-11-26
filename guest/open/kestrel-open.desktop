@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Open in Android
+Comment=Opens web and mail links with the Android app chosen for them
+Exec=/usr/bin/kestrel-open %u
+Icon=internet-web-browser
+NoDisplay=true
+MimeType=x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/mailto;

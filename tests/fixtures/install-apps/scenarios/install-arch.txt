@@ -1,0 +1,25 @@
+# Arch Linux: Install asks first, with the size. Cancel starts nothing; Install starts the install.
+list list-arch.txt
+watch 0 distro\tarch\tArch Linux
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on size gimp
+  delay 0.8
+  out 640000000 900000000 exact
+@wait-idle
+@expect-row google-chrome unavailable
+@expect-extra google-chrome Not available on Arch Linux
+@click gimp Install
+@expect-dialog Install GIMP?
+@expect-dialog Checking the size
+@expect-dialog-button !Install
+@snapshot arch-checking
+@expect-dialog Arch Linux also updates the system with every install: 640 MB to download.
+@expect-dialog-button Install
+@snapshot arch-size
+@click-dialog Cancel
+@expect-no-dialog
+@click gimp Install
+@click-dialog Install
+@expect-no-dialog

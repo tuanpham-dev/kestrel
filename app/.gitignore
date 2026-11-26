@@ -1,0 +1,8 @@
+/build/
+/.gradle/
+/local.properties
+/src/main/jniLibs/
+/src/debug/jniLibs/
+/src/main/assets/image-signing.pub
+/src/main/assets/catalog-keys/
+/src/debug/assets/catalog-keys/

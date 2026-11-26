@@ -1,0 +1,22 @@
+Third-party files among Kestrel's test fixtures (tests/fixtures)
+
+The test fixtures are Kestrel's own files, except the public OpenPGP keys below, which
+the tests use as real-world input. They are copies of the keys their owners publish so
+that anyone can check their packages; they carry no licence header and belong to their
+owners. None of these files is part of the APK.
+
+tests/fixtures/apps/keys/google.asc
+  Owner: Google LLC (Linux Packages Signing Authority)
+  Fingerprint: EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+  Published at: https://dl.google.com/linux/linux_signing_key.pub
+
+tests/fixtures/apps/keys/microsoft.asc
+  Owner: Microsoft Corporation (Release signing)
+  Fingerprint: BC528686B50D79E339D3721CEB3E94ADBE1229CF
+  Published at: https://packages.microsoft.com/keys/microsoft.asc
+
+tests/fixtures/catalog/vendor/keys/github.asc, github.gpg (the same keys, armoured and binary)
+  Owner: GitHub, Inc. (GitHub CLI package signing)
+  Fingerprints: 2C6106201985B60E6C7AC87323F3D4EA75716059
+                7F38BBB59D064DBCB3D84D725612B36462313325
+  Published at: https://cli.github.com/packages/githubcli-archive-keyring.gpg

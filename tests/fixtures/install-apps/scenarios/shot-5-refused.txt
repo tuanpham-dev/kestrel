@@ -1,0 +1,24 @@
+# Screen 5: the refusal dialog.
+# A screenshot scenario: run in Adwaita light and dark, at 720 and 360 pixels wide.
+list list-fedora.txt
+watch 0 distro\tfedora\tFedora
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+on plan-remove firefox
+  rc 1
+  out refused vlc-plugin-pipewire
+@wait-idle
+@click firefox Remove
+@expect-dialog Firefox was not removed
+@expect-dialog vlc-plugin-pipewire would be removed with it. Remove it in a terminal if you want that.
+@snapshot s5-refused-720
+@resize 360 640
+@wait-idle 200
+@snapshot s5-refused-360
+@resize 1600 760
+@wait-idle 200
+@snapshot s5-refused-1600
+@resize 720 640
+@wait-idle 200
+@click-dialog Close
