@@ -7,6 +7,9 @@ desktop in an Android window, and a Mesa build that uses the device's Adreno GPU
 
 ## Screenshots
 
+<p align="center"><img src="screenshots/kestrel-overview.gif" alt="Kestrel: Android's keyboard in a Linux app, WebGL Aquarium in Chrome, SuperTux with the on-screen game layout" width="720"></p>
+<p align="center"><a href="https://github.com/tuanpham-dev/kestrel/releases/download/v0.1.0/kestrel-overview.mp4">Watch the 90-second overview (MP4)</a>: KDE Plasma starting, Android's keyboard popping up in Linux apps, the GPU in fastfetch, Chrome with WebGL Aquarium at about 50 fps with 1,000 fish, and SuperTux with the game layout.</p>
+
 <table>
   <tr>
     <td width="50%"><img src="screenshots/tablet-home.jpg" alt="Kestrel home screen with four Linux systems"></td>
