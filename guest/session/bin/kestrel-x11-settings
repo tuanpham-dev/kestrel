@@ -1,0 +1,12 @@
+#!/bin/sh
+# XFCE's Keyboard and Mouse settings refuse to start on Wayland ("only available on X11"), and the
+# session's GTK apps start on Wayland (GDK_BACKEND in /etc/kestrel/environment): these two run on
+# Kestrel's X display (Xwayland) instead. Installed under each dialog's own name in a folder first in
+# PATH, so the Settings Manager, the menu and a terminal all start it; it runs the system's program of
+# that name.
+name=${0##*/}
+for d in /usr/bin /bin; do
+    [ -x "$d/$name" ] && GDK_BACKEND=x11 exec "$d/$name" "$@"
+done
+echo "$name: not installed" >&2
+exit 127

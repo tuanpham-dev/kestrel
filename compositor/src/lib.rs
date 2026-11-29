@@ -23,6 +23,7 @@ pub mod protocols;
 pub mod scene;
 pub mod screencopy;
 pub mod tablet;
+pub mod user_shortcuts;
 #[cfg(target_os = "android")]
 pub mod video;
 pub mod shell;

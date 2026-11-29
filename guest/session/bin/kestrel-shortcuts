@@ -1,0 +1,64 @@
+#!/bin/sh
+# XFCE's application shortcuts (Settings → Keyboard → Application Shortcuts) on Kestrel's compositor.
+# On X11, xfsettingsd grabs these keys itself; on Wayland it does not, and only the compositor sees
+# the keyboard. This helper tells the compositor which keys are bound and runs the command when one
+# is pressed:
+#
+#   $XDG_RUNTIME_DIR/shortcuts      written atomically whenever the bindings change: a "v1" line, then
+#                                   one GTK accelerator per line (<Super>t, <Primary><Alt>Delete, Print)
+#   $XDG_RUNTIME_DIR/shortcut-run   a FIFO the compositor writes a bound accelerator to, one per line,
+#                                   when its keys are pressed; it writes only while this helper holds it open
+#
+# The bindings are those of the xfce4-keyboard-shortcuts channel that xfsettingsd would use: the
+# person's own (/commands/custom) once XFCE marked them as set (/commands/custom/override), else
+# XFCE's defaults (/commands/default). The command runs as with xfsettingsd: as the desktop user,
+# with the session environment, in a process group of its own.
+run=${XDG_RUNTIME_DIR:-/run/kestrel}
+list="$run/shortcuts"
+fifo="$run/shortcut-run"
+ch=xfce4-keyboard-shortcuts
+command -v xfconf-query >/dev/null 2>&1 || { echo "kestrel-shortcuts: no xfconf-query" >&2; exec sleep infinity; }
+
+# "ACCELERATOR<TAB>COMMAND" lines of the bindings in effect
+table() {
+    base=/commands/default
+    [ "$(xfconf-query -c $ch -p /commands/custom/override 2>/dev/null)" = true ] && base=/commands/custom
+    xfconf-query -c $ch -p /commands -l -v 2>/dev/null | while read -r p v; do
+        case $p in "$base"/*) ;; *) continue ;; esac
+        a=${p#"$base"/}
+        # a binding's own properties (<Super>r/startup-notify) and the marker are not bindings
+        case $a in ''|*/*|override) continue ;; esac
+        [ -n "$v" ] && printf '%s\t%s\n' "$a" "$v"
+    done
+}
+
+publish() {
+    { echo v1; table | cut -f1; } > "$list.tmp" && mv -f "$list.tmp" "$list"
+}
+
+rm -f "$fifo"
+mkfifo -m 600 "$fifo" || exit 1
+# a writer of our own keeps the FIFO open, so reads wait instead of seeing end-of-file
+exec 3<>"$fifo"
+mon=
+trap 'rm -f "$list" "$fifo"; [ -n "$mon" ] && kill "$mon" 2>/dev/null; exit 0' TERM INT HUP
+trap 'rm -f "$list" "$fifo"' EXIT
+publish
+# every change of the channel (a binding added, changed, removed; the defaults restored) publishes again
+# (watched again, and published, should the settings daemon go away and come back)
+( while :; do
+      xfconf-query -c $ch -m 2>/dev/null | while read -r what _; do
+          case $what in set:|reset:) publish ;; esac
+      done
+      sleep 5; publish
+  done ) &
+mon=$!
+
+while read -r accel <&3; do
+    [ -n "$accel" ] || continue
+    cmd=$(table | while IFS="$(printf '\t')" read -r a c; do [ "$a" = "$accel" ] && { printf '%s' "$c"; break; }; done)
+    if [ -z "$cmd" ]; then echo "shortcut $accel: not bound" >&2; continue; fi
+    echo "shortcut $accel: $cmd" >&2
+    # double fork: the command is reparented to kestrel-init, which reaps it
+    ( cd "$HOME" 2>/dev/null; setsid sh -c "exec $cmd" </dev/null >/dev/null 2>&1 & )
+done

@@ -116,6 +116,8 @@ pub struct Kestrel {
     /// Which one: `plasma` or `gnome` (empty: not told), and what its helper says (nested.rs).
     pub(crate) nested_name: String,
     pub(crate) nested_data: std::cell::RefCell<crate::nested::Nested>,
+    /// The desktop's own shortcuts, bound by its helper in the session (user_shortcuts.rs).
+    pub(crate) user_shortcuts: crate::user_shortcuts::UserShortcuts,
     /// The app last reported to the host as having the focus while nested (id, title, kind).
     pub(crate) nested_reported: Option<(String, String, u8)>,
     /// The touch shell's session: apps open maximized, one in front at a time.
@@ -314,6 +316,7 @@ impl Kestrel {
             cursor_logged: None,
             nested_name: String::new(),
             nested_data: Default::default(),
+            user_shortcuts: Default::default(),
             nested_reported: None,
             touch: false,
             dark: false,

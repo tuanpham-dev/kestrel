@@ -6,10 +6,11 @@
 #     sbin/kestrel-init                session supervisor
 #     lib/libkestrel-root.so           root mode's preload
 #     libexec/                         kestrel-launchd, kestrel-desktopd, kestrel-shell, kestrel-plasma, kestrel-gnome,
-#                                      kestrel-icon-cache and kestrel-postponed (the shorter install, kestrel-desktopd's speed_setup),
+#                                      kestrel-icon-cache, kestrel-postponed (the shorter install, kestrel-desktopd's speed_setup), kestrel-shortcuts,
 #                                      kestrel-im, kestrel-xim, kestrel-notifyd, kestrel-nested-recv, kestrel-bwrap and kestrel-bwrap.py (Flatpak's bwrap),
 #                                      kestrel-install-apps (the Install apps window, guest/apps)
 #     bin/                             every program of guest/tools/bin (kestrel-app, kestrel-browser, kestrel-account), kestrel-open
+#     x11/bin/                         xfce4-keyboard-settings, xfce4-mouse-settings: the system's dialogs on Kestrel's X display
 #     handlers/applications/           the link handler's launcher (kestrel-open.desktop) and the Install apps entry
 #     services/                        default services; services/OVERRIDABLE names the ones a system may replace
 #     etc/                             environment, environment.*, desktop-user
@@ -55,7 +56,7 @@ install -D -m 755 runtime/out/kestrel-init "$B/sbin/kestrel-init"
 install -D -m 755 runtime/out/libkestrel-root.so "$B/lib/libkestrel-root.so"
 # GNOME's devkit viewer without its 480x480 minimum size (kestrel-gnome preloads it)
 aarch64-linux-gnu-gcc -O2 -Wall -Werror -shared -fPIC -o "$B/lib/libkestrel-devkit-min.so" guest/gnome/kestrel-devkit-min.c -ldl
-for f in kestrel-launchd kestrel-desktopd kestrel-plasma kestrel-gnome kestrel-icon-cache kestrel-postponed kestrel-bwrap; do install -D -m 755 "guest/session/bin/$f" "$B/libexec/$f"; done
+for f in kestrel-launchd kestrel-desktopd kestrel-plasma kestrel-gnome kestrel-icon-cache kestrel-postponed kestrel-bwrap kestrel-shortcuts; do install -D -m 755 "guest/session/bin/$f" "$B/libexec/$f"; done
 install -D -m 644 guest/session/bin/kestrel-bwrap.py "$B/libexec/kestrel-bwrap.py"   # run by kestrel-bwrap (python3 -I)
 install -D -m 755 guest/shell/kestrel-shell "$B/libexec/kestrel-shell"
 install -D -m 755 runtime/out/kestrel-im "$B/libexec/kestrel-im"
@@ -66,6 +67,8 @@ install -D -m 755 guest/kwin/kestrel-helper/kestrel-nested-recv "$B/libexec/kest
 install -D -m 644 guest/kwin/kestrel-helper/metadata.json "$B/share/kwin/scripts/kestrel-helper/metadata.json"
 install -D -m 644 guest/kwin/kestrel-helper/contents/code/main.js "$B/share/kwin/scripts/kestrel-helper/contents/code/main.js"
 install -D -m 755 guest/open/kestrel-open "$B/bin/kestrel-open"
+# XFCE's X11-only settings dialogs, started on Kestrel's X display (x11/bin is first in the session's PATH)
+for f in xfce4-keyboard-settings xfce4-mouse-settings; do install -D -m 755 guest/session/bin/kestrel-x11-settings "$B/x11/bin/$f"; done
 if [ -d guest/tools/bin ]; then for f in guest/tools/bin/*; do install -D -m 755 "$f" "$B/bin/${f##*/}"; done; fi
 install -d "$B/services"
 install -m 644 guest/session/services/* "$B/services/"

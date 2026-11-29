@@ -1657,3 +1657,47 @@ fn nested_a_cleared_selection_before_the_word_does_not_end_the_wait() {
     f.write(&format!("v1 3\n{}w 0 0 426 266 wayland a.app\npopup 0\nsel {} aGVsbG8=\n", pid_line(), monotonic_ms()));
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("the word's event").3, "hello");
 }
+
+/// A key the desktop's helper bound (XFCE's application shortcuts) goes to the helper, not to the window;
+/// with no helper reading, or another key, the window gets it.
+#[test]
+fn desktop_shortcut_goes_to_its_helper() {
+    let dir = std::env::temp_dir().join(format!("kestrel-input-shortcuts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shortcuts"), "v1\n<Super>t\n").unwrap();
+    let fifo = dir.join("shortcut-run");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let srv = TestServer::start();
+    let d = dir.clone();
+    srv.run(move |k| k.set_user_shortcuts_dir(Some(&d)));
+    let mut c = srv.connect();
+    let _t = c.map_toplevel(100, 100, 0);
+    // Super (125) + T (20), no helper reading: the window gets every key
+    for (code, pressed, time) in [(125, true, 1), (20, true, 2), (20, false, 3), (125, false, 4)] {
+        send(&srv, InputEvent::Key { code, pressed, time });
+    }
+    c.roundtrip();
+    assert_eq!(c.app.keys, vec![(125, true), (20, true), (20, false), (125, false)]);
+    c.app.keys.clear();
+    // the helper reads: T's press (and a repeat of it) and its release are not the window's, one line arrives
+    let fd = unsafe { libc::open(c_fifo.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+    assert!(fd >= 0);
+    for (code, pressed, time) in [(125, true, 5), (20, true, 6), (20, true, 7), (20, false, 8), (125, false, 9)] {
+        send(&srv, InputEvent::Key { code, pressed, time });
+    }
+    c.roundtrip();
+    assert_eq!(c.app.keys, vec![(125, true), (125, false)]);
+    let mut buf = [0u8; 64];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    assert_eq!(&buf[..n.max(0) as usize], b"<Super>t\n");
+    c.app.keys.clear();
+    // T alone is not bound
+    send(&srv, InputEvent::Key { code: 20, pressed: true, time: 10 });
+    send(&srv, InputEvent::Key { code: 20, pressed: false, time: 11 });
+    c.roundtrip();
+    assert_eq!(c.app.keys, vec![(20, true), (20, false)]);
+    unsafe { libc::close(fd) };
+    let _ = std::fs::remove_dir_all(&dir);
+}

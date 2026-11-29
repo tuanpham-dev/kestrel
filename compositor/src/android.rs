@@ -311,6 +311,7 @@ fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::Gue
     let _ = std::fs::remove_file(&nested_file);
     let _ = std::fs::remove_file(nested_file.with_file_name("nested-cmd"));
     server.state.set_nested_path(Some(nested_file));
+    server.state.set_user_shortcuts_dir(Some(std::path::Path::new(&runtime_dir)));
     server.listen("wayland-0")?;
     log::info!("listening on {runtime_dir}/wayland-0");
     if let Some(g) = guest {

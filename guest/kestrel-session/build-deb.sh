@@ -29,6 +29,7 @@ install -D -m 755 guest/session/bin/kestrel-launchd "$S/usr/libexec/kestrel/kest
 install -D -m 755 guest/session/bin/kestrel-desktopd "$S/usr/libexec/kestrel/kestrel-desktopd"
 install -D -m 755 guest/session/bin/kestrel-icon-cache "$S/usr/libexec/kestrel/kestrel-icon-cache"
 install -D -m 755 guest/session/bin/kestrel-postponed "$S/usr/libexec/kestrel/kestrel-postponed"
+install -D -m 755 guest/session/bin/kestrel-shortcuts "$S/usr/libexec/kestrel/kestrel-shortcuts"
 # the X input method (built in the guest: tools/build-xim.sh)
 install -D -m 755 runtime/out/kestrel-xim "$S/usr/libexec/kestrel/kestrel-xim"
 # the input method of nested Wayland desktops (KWin; built on the host: tools/build-im.sh)

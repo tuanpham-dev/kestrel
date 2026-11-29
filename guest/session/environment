@@ -4,8 +4,9 @@
 # system without the package gets it too, and only this one ICD and EGL vendor load. (The libraries are in
 # lib/aarch64-linux-gnu; lib/ is for an Arch system whose package is not shadowed)
 # Kestrel's tools (kestrel-browser) on the session's PATH, and the games folders Debian and Ubuntu install
-# games in (supertux2, supertuxkart, 0ad: their menu entries name the bare command)
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/games:/usr/games:/opt/kestrel/tools/bin
+# games in (supertux2, supertuxkart, 0ad: their menu entries name the bare command). First: the X11-only
+# XFCE settings dialogs (Keyboard, Mouse) under their own names, started on Kestrel's X display
+PATH=/opt/kestrel/tools/x11/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/games:/usr/games:/opt/kestrel/tools/bin
 LD_LIBRARY_PATH=/opt/kestrel/mesa/lib/aarch64-linux-gnu:/opt/kestrel/mesa/lib
 VK_DRIVER_FILES=/opt/kestrel/mesa/share/vulkan/icd.d/freedreno_icd.aarch64.json
 MESA_LOADER_DRIVER_OVERRIDE=zink

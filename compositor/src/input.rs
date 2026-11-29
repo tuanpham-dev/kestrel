@@ -197,7 +197,7 @@ impl Kestrel {
         let Some(kb) = self.seat.get_keyboard() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
         let own = handles_shortcuts(self.nested, self.per_app);
-        let action = kb.input(self, Keycode::new(code + 8), state, SERIAL_COUNTER.next_serial(), InputTime::from_millis(time), |_, mods, sym| {
+        let action = kb.input(self, Keycode::new(code + 8), state, SERIAL_COUNTER.next_serial(), InputTime::from_millis(time), |st, mods, sym| {
             use smithay::input::keyboard::keysyms as k;
             let s = sym.modified_sym().raw();
             let hit = if !own {
@@ -221,7 +221,25 @@ impl Kestrel {
             match hit {
                 // the press runs it; its release is swallowed too
                 Some(sc) => FilterResult::Intercept(if pressed { Some(sc) } else { None }),
-                None => FilterResult::Forward,
+                None if !own => FilterResult::Forward,
+                // the desktop's own shortcuts (user_shortcuts.rs): the helper runs the command
+                None if !pressed => if st.user_shortcuts.release(code) { FilterResult::Intercept(None) } else { FilterResult::Forward },
+                None if st.user_shortcuts.held(code) => FilterResult::Intercept(None),
+                None => {
+                    let us = &mut st.user_shortcuts;
+                    us.refresh(std::time::Instant::now());
+                    // the typed symbol, then the key's Latin one (another layout), then its unshifted ones
+                    let mut syms = vec![sym.modified_sym()];
+                    syms.extend(sym.raw_latin_sym_or_raw_current_sym());
+                    syms.extend(sym.raw_syms());
+                    let accel = crate::user_shortcuts::find(us.binds(), crate::user_shortcuts::Mods::of(mods), &syms).map(|b| b.accel.clone());
+                    if accel.is_some_and(|a| us.fire(&a)) {
+                        us.take(code);
+                        FilterResult::Intercept(None)
+                    } else {
+                        FilterResult::Forward
+                    }
+                }
             }
         });
         if let Some(Some(sc)) = action {
