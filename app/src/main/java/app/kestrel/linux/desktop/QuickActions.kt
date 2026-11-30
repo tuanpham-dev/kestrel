@@ -205,6 +205,20 @@ class QuickActions(private val host: Host, private val prefs: Store = Prefs(host
         if (SessionService.sessionActive && Paths.running == sys) Compositor.setScale(v)
     }
 
+    // --- Switch windows -------------------------------------------------------------------
+
+    /** Why the window switcher does not work here (the panel's state line), null where it does. */
+    fun switchWindowsUnavailable(): String? {
+        if (host.root != 0 || Compositor.perAppNow) return switcherUnavailable(host.root, true, null)
+        val desktop = Compositor.sessionDesktop ?: Compositor.desktopChoice(host.ctx, Paths(host.ctx).system)
+        return switcherUnavailable(host.root, false, desktop)
+    }
+
+    /** Opens the window switcher (the panel has closed first): a tap on a window's tile goes to it. */
+    fun switchWindows() {
+        if (switchWindowsUnavailable() == null) Compositor.openSwitcher()
+    }
+
     /** More: the full quick menu. */
     fun openFullMenu() = host.openFullMenu()
 
@@ -255,6 +269,19 @@ class QuickActions(private val host: Host, private val prefs: Store = Prefs(host
         )
         /** The quick panel's buttons that come from [shared] (the scale ones through [scaleStep]). */
         val PANEL_ENTRIES = listOf(KEYBOARD_POPS_UP, KEYBOARD, POINTER_KEEP, SCALE, TOUCH, TOUCH_IN_APP, EXTRA_KEYS, KEYBOARD_KIND)
+
+        /**
+         * Why the window switcher does not work: it is Kestrel's own desktop's (XFCE or the Touch shell), so not in a
+         * per-app window ([root] not 0) or with per-app windows on ([perApp]), and not with a [desktop] (as
+         * [Compositor.desktopChoice] names it) whose own compositor fills the screen: "plasma", "gnome" (their
+         * Touch shell variants "plasma-apps", "gnome-apps" have it). Null where it works.
+         */
+        fun switcherUnavailable(root: Int, perApp: Boolean, desktop: String?): String? = when {
+            root != 0 || perApp -> "Desktop only"
+            desktop == "plasma" -> "Not in Plasma"
+            desktop == "gnome" -> "Not in GNOME"
+            else -> null
+        }
 
         /** The scale one 25% step from [current] (rounded to 25% first), null outside 1.0 to 3.0. */
         fun nextScale(current: Float, dir: Int): Float? {

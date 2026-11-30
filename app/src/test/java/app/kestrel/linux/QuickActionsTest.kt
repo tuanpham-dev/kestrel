@@ -44,6 +44,18 @@ class QuickActionsTest {
         assertEquals(1.0f, nextScale(1.25f, -1)!!, 0f)
     }
 
+    @Test fun switchWindowsWorksOnKestrelsOwnDesktopOnly() {
+        val why = QuickActions.Companion::switcherUnavailable
+        assertNull("XFCE", why(0, false, "xfce"))
+        assertNull("the Touch shell", why(0, false, "touch"))
+        assertNull("Plasma's Touch shell", why(0, false, "plasma-apps"))
+        assertNull("GNOME's Touch shell", why(0, false, "gnome-apps"))
+        assertEquals("Desktop only", why(0, true, "xfce"))
+        assertEquals("a per-app window", "Desktop only", why(3, false, "xfce"))
+        assertEquals("Not in Plasma", why(0, false, "plasma"))
+        assertEquals("Not in GNOME", why(0, false, "gnome"))
+    }
+
     @Test fun theRangeIs100To300Percent() {
         assertNull(nextScale(3.0f, 1))
         assertNull(nextScale(1.0f, -1))

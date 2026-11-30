@@ -197,9 +197,14 @@ object Compositor {
     }
 
     private fun applyPerApp(on: Boolean) {
+        perAppNow = on
         nativeSetPerApp(on)
         tellGuestDecorations(on)
     }
+
+    /** Whether the compositor was last told to give Linux apps their own windows. */
+    @Volatile var perAppNow = false
+        private set
 
     @Volatile private var decorationsSent: Boolean? = null
 
@@ -367,6 +372,9 @@ object Compositor {
 
     /** Output pixels of the desktop's picture out of view at its top and bottom while the on-screen keyboard is up. */
     fun setSwitcherInset(top: Int, bottom: Int) = nativeSetSwitcherInset(top, bottom)
+
+    /** Opens the window switcher by touch: shown at once, the first window selected, a tap on a tile picks it. */
+    fun openSwitcher() = nativeOpenSwitcher()
 
     /** The distance a finger must move to count as moved (8 dp), in output pixels. */
     fun setTouchSlop(px: Float) = nativeSetTouchSlop(px)
@@ -590,6 +598,7 @@ object Compositor {
     @JvmStatic private external fun nativeSetNestedDesktop(name: String)
     @JvmStatic private external fun nativeSetTouch(on: Boolean)
     @JvmStatic private external fun nativeSetSwitcherInset(top: Int, bottom: Int)
+    @JvmStatic private external fun nativeOpenSwitcher()
     @JvmStatic private external fun nativeSetTouchSlop(px: Float)
     @JvmStatic private external fun nativeSetTouchChoices(text: String)
     @JvmStatic private external fun nativeSetAppSurface(id: Int, surface: Surface?)

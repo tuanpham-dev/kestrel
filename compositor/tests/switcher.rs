@@ -2628,3 +2628,218 @@ fn in_the_touch_shell_minimised_apps_show_how_they_looked_undimmed() {
     });
     assert_eq!(query(&srv, |k| k.switcher_kept_count()), 0);
 }
+
+const ENTER: u32 = 28;
+
+/// Opens the switcher by touch (the quick panel's button) at `time`; true when it opened.
+fn open_by_touch(srv: &TestServer, time: u32) -> bool {
+    query(srv, move |k| k.switcher_open_by_touch(time))
+}
+fn finger_tap(srv: &TestServer, id: i32, (x, y): (f64, f64), time: u32) {
+    send(srv, InputEvent::Touch { kind: TouchKind::Down, id, x, y, time });
+    send(srv, InputEvent::TouchFrame);
+    send(srv, InputEvent::Touch { kind: TouchKind::Up, id, x, y, time: time + 10 });
+    send(srv, InputEvent::TouchFrame);
+}
+
+#[test]
+fn opened_by_touch_it_shows_at_once_with_the_first_entry_selected() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let (t, ids) = windows(&srv, &mut c, 3);
+    let leaves = c.app.keyboard_leaves;
+    assert!(open_by_touch(&srv, 10));
+    let (entries, sel, visible) = state(&srv).unwrap();
+    assert_eq!(entries, vec![ids[2], ids[1], ids[0]]);
+    assert_eq!(sel, 0, "the first entry");
+    assert!(visible, "no delay");
+    render(&srv);
+    assert!(has_panel(&srv), "drawn in the first frame, no tick");
+    c.roundtrip();
+    assert_eq!(c.app.keyboard_leaves, leaves + 1, "no window has the keyboard during the switch");
+    // a second open while one is on changes nothing
+    assert!(!open_by_touch(&srv, 20));
+    assert_eq!(state(&srv).unwrap().1, 0);
+    // the time passing does not end it (no Alt to let go)
+    tick(&srv, 5000);
+    assert!(state(&srv).is_some_and(|s| s.2 && s.1 == 0));
+    tap(&srv, ESC, 5001);
+    c.roundtrip();
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[2])));
+    assert_eq!(last_enter(&c), (vec![], 0));
+}
+
+#[test]
+fn opened_by_touch_a_tap_on_a_tile_switches_to_it() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let (t, ids) = windows(&srv, &mut c, 3);
+    assert!(open_by_touch(&srv, 10));
+    render(&srv);
+    let touches = c.app.touch.len();
+    // entries C, B, A: tap A's tile
+    finger_tap(&srv, 1, tile_centre(&srv, 2), 20);
+    c.roundtrip();
+    assert!(state(&srv).is_none());
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[0])));
+    assert_eq!(last_enter(&c), (vec![], 0), "no key held");
+    assert_eq!(*stack(&srv).last().unwrap(), ids[0], "raised");
+    assert_eq!(c.app.touch.len(), touches, "the tap was the switcher's");
+    render(&srv);
+    assert!(!has_panel(&srv));
+    // the next click is a plain click again
+    let n = c.app.buttons.len();
+    send(&srv, InputEvent::PointerMotion { x: 545.0, y: 305.0, time: 100 });
+    send(&srv, InputEvent::PointerButton { button: BTN_LEFT, pressed: true, time: 101 });
+    send(&srv, InputEvent::PointerButton { button: BTN_LEFT, pressed: false, time: 102 });
+    c.roundtrip();
+    assert_eq!(c.app.buttons[n..], [(BTN_LEFT, true), (BTN_LEFT, false)]);
+}
+
+#[test]
+fn opened_by_touch_a_tap_outside_back_and_esc_cancel_with_nothing_changed() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let (t, _) = windows(&srv, &mut c, 3);
+    t[0].toplevel.set_minimized();
+    c.roundtrip();
+    let snap = snapshot(&srv);
+    let touches = c.app.touch.len();
+    // a tap outside the panel (inside window A's place)
+    assert!(open_by_touch(&srv, 10));
+    render(&srv);
+    finger_tap(&srv, 1, (545.0, 305.0), 20);
+    c.roundtrip();
+    assert!(state(&srv).is_none(), "cancelled");
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[2])));
+    assert_eq!(snapshot(&srv), snap);
+    assert_eq!(c.app.touch.len(), touches, "no touch for any window");
+    // Android's Back
+    assert!(open_by_touch(&srv, 100));
+    send(&srv, InputEvent::Back { time: 101 });
+    c.roundtrip();
+    assert!(state(&srv).is_none());
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[2])));
+    assert_eq!(snapshot(&srv), snap);
+    // Esc, after moving the selection
+    assert!(open_by_touch(&srv, 200));
+    tap(&srv, TAB, 201);
+    assert_eq!(state(&srv).unwrap().1, 1);
+    tap(&srv, ESC, 202);
+    c.roundtrip();
+    assert!(state(&srv).is_none());
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[2])));
+    assert_eq!(last_enter(&c), (vec![], 0));
+    assert_eq!(snapshot(&srv), snap);
+    assert!(!c.app.keys.iter().any(|(k, _)| *k == 158), "no Back for the window: {:?}", c.app.keys);
+    no_switch_keys(&c);
+    // losing Android's focus and app-window mode cancel too
+    assert!(open_by_touch(&srv, 300));
+    send(&srv, InputEvent::FocusLost { time: 301 });
+    assert!(state(&srv).is_none());
+    assert!(open_by_touch(&srv, 400));
+    srv.run(|k| k.set_per_app(true));
+    c.roundtrip();
+    assert!(state(&srv).is_none());
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[2])));
+}
+
+#[test]
+fn opened_by_touch_alt_pressed_and_let_go_does_not_pick() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let (t, _) = windows(&srv, &mut c, 3);
+    assert!(open_by_touch(&srv, 10));
+    key(&srv, ALT, true, 11);
+    key(&srv, ALT, false, 12);
+    assert!(state(&srv).is_some_and(|s| s.1 == 0), "still open, the selection where it was");
+    // Alt+Tab moves it on, letting go of Alt still does not pick
+    key(&srv, ALT, true, 20);
+    tap(&srv, TAB, 21);
+    key(&srv, ALT, false, 22);
+    assert_eq!(state(&srv).unwrap().1, 1);
+    // nor does any other key's release
+    tap(&srv, RIGHT, 30);
+    assert_eq!(state(&srv).unwrap().1, 2);
+    tap(&srv, LEFT, 31);
+    assert_eq!(state(&srv).unwrap().1, 1);
+    tap(&srv, ESC, 40);
+    c.roundtrip();
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[2])), "nothing was picked");
+    no_switch_keys(&c);
+}
+
+#[test]
+fn opened_by_touch_enter_picks_the_selected_window() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let (t, _) = windows(&srv, &mut c, 3);
+    assert!(open_by_touch(&srv, 10));
+    tap(&srv, TAB, 11);
+    tap(&srv, TAB, 12);
+    let n = c.app.keys.len();
+    key(&srv, ENTER, true, 13);
+    assert!(state(&srv).is_none(), "picked on the press");
+    key(&srv, ENTER, false, 14);
+    c.roundtrip();
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[0])));
+    assert_eq!(last_enter(&c), (vec![], 0), "Enter is not held for the window");
+    assert!(!c.app.keys[n..].iter().any(|(k, _)| *k == ENTER), "Enter's release was the switcher's: {:?}", c.app.keys);
+    // Enter during an Alt+Tab switch is not a pick (letting go of Alt is)
+    key(&srv, ALT, true, 20);
+    tap(&srv, TAB, 21);
+    tap(&srv, ENTER, 22);
+    assert!(state(&srv).is_some());
+    key(&srv, ALT, false, 23);
+    assert!(state(&srv).is_none());
+}
+
+#[test]
+fn opened_by_touch_with_nothing_to_list_or_where_alt_tab_does_not_switch_nothing_opens() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    assert!(!open_by_touch(&srv, 10), "no window");
+    assert!(state(&srv).is_none());
+    render(&srv);
+    assert!(!has_panel(&srv));
+    let (t, _) = windows(&srv, &mut c, 2);
+    srv.run(|k| k.set_per_app(true));
+    assert!(!open_by_touch(&srv, 20), "app-window mode");
+    srv.run(|k| {
+        k.set_per_app(false);
+        k.set_nested(true);
+    });
+    assert!(!open_by_touch(&srv, 30), "a nested desktop");
+    srv.run(|k| k.set_nested(false));
+    render(&srv);
+    assert!(!has_panel(&srv));
+    c.roundtrip();
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[1])), "the focus stayed");
+    assert!(open_by_touch(&srv, 40));
+    tap(&srv, ESC, 41);
+}
+
+#[test]
+fn opened_by_touch_in_the_touch_shell_from_home_lists_the_minimised_apps() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let (t, ids) = windows(&srv, &mut c, 2);
+    srv.run(|k| k.set_touch(true));
+    // Home: every app minimised, none focused
+    for w in &t {
+        w.toplevel.set_minimized();
+    }
+    c.roundtrip();
+    assert!(open_by_touch(&srv, 10));
+    let (entries, sel, visible) = state(&srv).unwrap();
+    assert_eq!(entries, vec![ids[1], ids[0]]);
+    assert!(visible && sel == 0);
+    render(&srv);
+    assert!(has_panel(&srv));
+    assert!(frame_decos(&srv).is_empty(), "no outline in the Touch shell");
+    finger_tap(&srv, 1, tile_centre(&srv, 1), 20);
+    c.roundtrip();
+    assert!(state(&srv).is_none());
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[0])));
+    assert!(!snapshot(&srv).0.iter().find(|w| w.0 == ids[0]).unwrap().1, "un-minimised");
+}

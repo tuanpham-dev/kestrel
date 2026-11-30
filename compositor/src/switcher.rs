@@ -8,6 +8,11 @@
 //! of tiles drawn by the compositor (switcher_draw.rs), shows only once Alt has been held for a
 //! moment, so a quick Alt+Tab switches without anything flashing.
 //!
+//! A switch can also be opened by touch (the quick panel's Switch windows button): its picture
+//! shows at once with the first entry selected, and it stays open with no key held until a tile
+//! is tapped or it is cancelled. Letting go of Alt does not end it (Alt did not open it); Tab and
+//! the arrows move the selection, Enter picks the selected window, Esc cancels.
+//!
 //! Keys: only the keys whose press the switcher took have their release taken; every other
 //! release is forwarded (to no one, while the focus is cleared), and so are presses of modifiers,
 //! so the keys Smithay tells the window that gets the focus at the end are the keys really held.
@@ -111,6 +116,8 @@ pub(crate) struct Switch {
     pub selected: usize,
     /// The picture is shown.
     pub visible: bool,
+    /// Opened by touch, not Alt+Tab: Alt's release does not end it, Enter picks.
+    pub by_touch: bool,
     /// When the picture shows if Alt is still held (ms).
     pub show_at: Option<u32>,
     pub repeat: Option<Repeat>,
@@ -513,12 +520,14 @@ impl Kestrel {
         let s = sym.modified_sym().raw();
         let tab = s == k::KEY_Tab || s == k::KEY_ISO_Left_Tab;
         if let Some(sw) = self.switcher.active.as_mut() {
+            let by_touch = sw.by_touch;
             if !pressed {
                 if sw.repeat.is_some_and(|r| r.code == code) {
                     sw.repeat = None;
                 }
-                // the last Alt let go: the switch picks the selected window
-                if !mods.alt {
+                // the last Alt let go: the switch picks the selected window (not in one opened by
+                // touch, which no Alt opened)
+                if !mods.alt && !by_touch {
                     self.switcher.pending_act = Some(Act::Commit);
                 }
                 // a desktop shortcut's key (its press was taken before the switch) is let go
@@ -549,6 +558,8 @@ impl Kestrel {
                 Some(Act::Row(1))
             } else if s == k::KEY_Escape {
                 Some(Act::Cancel)
+            } else if by_touch && (s == k::KEY_Return || s == k::KEY_KP_Enter) {
+                Some(Act::Commit)
             } else if q {
                 Some(Act::Close)
             } else {
@@ -586,19 +597,37 @@ impl Kestrel {
 
     /// Starts a switch (Alt+Tab, key `code`): the selection goes `delta` from the window in use.
     pub(crate) fn switcher_start(&mut self, code: u32, delta: i32, time: u32) {
+        self.switcher_begin(Some(code), delta, time);
+    }
+
+    /// Opens the switcher by touch (the quick panel's button): the picture shows at once with the
+    /// first entry selected, and the switch stays open until a tile is picked or it is cancelled.
+    /// Nothing happens where Alt+Tab would not start one, while one is on, or with no window to
+    /// list. True when it opened.
+    pub fn switcher_open_by_touch(&mut self, time: u32) -> bool {
+        if self.switcher.active.is_some() || !self.switcher_wanted() {
+            return false;
+        }
+        self.switcher_begin(None, 0, time)
+    }
+
+    /// Starts a switch: by Alt+Tab (key `code`, the selection `delta` from the window in use, the
+    /// picture after a moment), or by touch (no key: the first entry selected, the picture at once).
+    fn switcher_begin(&mut self, code: Option<u32>, delta: i32, time: u32) -> bool {
         // the helper hears of the windows as they are now; the options and pictures it gave since
         // the last switch are taken in
         self.switcher_publish_with(true);
         self.switcher_refresh();
         let entries = self.switcher_entries();
         if entries.is_empty() {
-            return;
+            return false;
         }
-        let Some(kb) = self.seat.get_keyboard() else { return };
+        let Some(kb) = self.seat.get_keyboard() else { return false };
         let focused = kb.current_focus();
         let n = entries.len() as i32;
         let at = focused.as_ref().and_then(|f| self.window_index(f)).map(|i| self.windows[i].id).and_then(|id| entries.iter().position(|e| *e == id));
         let selected = match at {
+            _ if code.is_none() => 0,
             Some(p) => (p as i32 + delta).rem_euclid(n) as usize,
             None if delta < 0 => (n - 1) as usize,
             None => 0,
@@ -647,8 +676,9 @@ impl Kestrel {
             entries,
             selected,
             visible: false,
+            by_touch: code.is_none(),
             show_at: Some(time.wrapping_add(150)),
-            repeat: Some(Repeat { code, delta, row: false, next: time.wrapping_add(500) }),
+            repeat: code.map(|code| Repeat { code, delta, row: false, next: time.wrapping_add(500) }),
             prev_focus: Some(focused),
             pending_focus: None,
             opened: Vec::new(),
@@ -671,6 +701,13 @@ impl Kestrel {
         let sig = self.switcher_sig();
         if let Some(sw) = self.switcher.active.as_mut() {
             sw.sig = sig;
+            // opened by touch: no quick switch to keep from flashing, the picture shows now
+            if sw.by_touch {
+                Self::show(sw, 0);
+            }
+        }
+        if code.is_none() {
+            self.mark_dirty();
         }
         // no client has the keyboard or the pointer until the switch ends
         kb.set_focus(self, None, SERIAL_COUNTER.next_serial());
@@ -685,6 +722,7 @@ impl Kestrel {
             ptr.frame(self);
         }
         self.switcher_rearm();
+        true
     }
 
     /// Moves the selection `delta` entries (or rows, `row`) with wrap; the picture shows, and

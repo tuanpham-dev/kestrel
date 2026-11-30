@@ -17,7 +17,7 @@ import app.kestrel.linux.ui.Kit
 import app.kestrel.linux.ui.Theme
 
 /**
- * The quick panel: nine large buttons in three rows of three, drawn by Kestrel
+ * The quick panel: pages of nine large buttons in three rows of three, drawn by Kestrel
  * over the Linux picture, centred on the three fingers that held still. Its buttons call [actions], the same
  * work as the quick menu's rows and Settings. It never takes focus, so typing still goes to the Linux app.
  *
@@ -244,6 +244,13 @@ class QuickPanel(
         else Cell(POINTER_ICON, "Keep pointer in", "Desktop only", false, "Keep pointer in Linux, not available in this window", short = "Keep in", go = {})
     }
 
+    /** "Switch windows": the window switcher, for a tap on the window to go to; shown disabled where it does not work. */
+    private fun switchCell(): Cell {
+        val why = actions.switchWindowsUnavailable()
+        return if (why == null) Cell(SWITCH_ICON, "Switch windows", null, true, "Switch windows, tap a window to go to it", short = "Windows") { actions.switchWindows() }
+        else Cell(SWITCH_ICON, "Switch windows", why, false, "Switch windows, not available here", short = "Windows", go = {})
+    }
+
     private fun cells(): List<Cell> {
         val a = actions
         val pops = a.imeAutoOn()
@@ -268,6 +275,7 @@ class QuickPanel(
             // page 2: Android's keyboard's row; it has no meaning for the PC keyboard, so it shows disabled then
             if (pc) Cell(KEYS_ICON, "Extra keys", "Android only", false, "Extra keys, only with Android's keyboard", short = "Keys", go = {})
             else Cell(KEYS_ICON, "Extra keys", if (a.keyRowOn()) "On" else "Off", true, "Extra keys, ${if (a.keyRowOn()) "on" else "off"}", short = "Keys", go = a.shared(QuickActions.EXTRA_KEYS)),
+            switchCell(),
         )
     }
 
@@ -418,6 +426,8 @@ class QuickPanel(
         /** Two keyboards with arrows between them: "swap the keyboard". */
         internal const val KIND_ICON = "M3 4h11v6H3zM10 14h11v6H10zM18 4v6M18 10l-2-2M18 10l2-2M6 20v-6M6 14l-2 2M6 14l2 2"
         private const val POPUP_ICON = "M3 11h18v9H3zM7 14.5h.01M11 14.5h.01M15 14.5h.01M7 17.5h10M12 8V3M9.5 5.5L12 3l2.5 2.5"
+        /** Two windows, one behind the other: "switch windows". */
+        private const val SWITCH_ICON = "M7 7V4h14v11h-4M3 8h14v12H3zM3 11.5h14"
         private const val WINDOW_ICON = "M3 5h18v14H3zM3 9h18M6.5 7h.01M9.5 7h.01"
         /** An arrow cursor inside corner brackets: "keep the pointer in here". */
         private const val POINTER_ICON = "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5M8.5 8L8.5 16.5L10.8 14.4L12.6 18.2L14.4 17.4L12.6 13.6L15.6 13.6Z"

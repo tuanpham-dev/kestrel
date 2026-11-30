@@ -32,6 +32,7 @@ enum Cmd {
     NestedDesktop(String),
     Touch(bool),
     SwitcherInset(i32, i32),
+    OpenSwitcher,
     InputFrom(u32, crate::input::InputEvent),
     Scale(f64),
     Refresh(i32),
@@ -344,6 +345,11 @@ fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::Gue
         channel::Event::Msg(Cmd::NestedDesktop(name)) => state.set_nested_name(&name),
         channel::Event::Msg(Cmd::Touch(on)) => state.set_touch(on),
         channel::Event::Msg(Cmd::SwitcherInset(top, bottom)) => state.set_switcher_inset(top, bottom),
+        channel::Event::Msg(Cmd::OpenSwitcher) => {
+            let now = (state.clock)();
+            let opened = state.switcher_open_by_touch(now);
+            log::info!("switcher: opened by touch: {opened}");
+        }
         channel::Event::Msg(Cmd::Scale(k)) => state.set_scale(k),
         channel::Event::Msg(Cmd::Refresh(mhz)) => state.set_refresh(mhz),
         channel::Event::Msg(Cmd::Ime(before, after, commit, preedit)) => state.ime_update(before, after, commit, preedit),
@@ -647,6 +653,13 @@ pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeSetLayout(mut env
 #[no_mangle]
 pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeSetSwitcherInset(_env: JNIEnv, _class: JClass, top: i32, bottom: i32) {
     send(Cmd::SwitcherInset(top, bottom));
+}
+
+/// `nativeOpenSwitcher()`: the window switcher opens by touch (the quick panel's button); nothing
+/// happens where it is not wanted or no window is listed.
+#[no_mangle]
+pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeOpenSwitcher(_env: JNIEnv, _class: JClass) {
+    send(Cmd::OpenSwitcher);
 }
 
 /// `nativeSetTouchSlop(px)`: the distance a finger must move to count as moved, in output pixels
