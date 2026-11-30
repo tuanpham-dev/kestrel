@@ -31,8 +31,8 @@ android {
         minSdk = 31
         targetSdk = 37
         // both editions are built from this one tree, so they always share the version code (and name)
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
