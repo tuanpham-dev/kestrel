@@ -11,6 +11,7 @@ pub mod backend;
 pub mod clipboard;
 pub mod deco;
 pub mod desktop_mode;
+pub mod dmabuf_cpu;
 pub mod ime;
 pub mod nested;
 pub mod foreign_toplevel;
@@ -28,6 +29,9 @@ pub mod user_shortcuts;
 pub mod video;
 pub mod shell;
 pub mod state;
+pub mod switcher;
+pub mod switcher_draw;
+pub mod switcher_feed;
 pub mod window;
 pub mod workspaces;
 pub mod xwayland;
@@ -124,9 +128,15 @@ impl Server {
             self.state.refresh_foreign_toplevels();
             self.state.refresh_app_window_titles();
             self.state.reopen_app_windows();
+            // the window switcher's helper in the session hears of new, gone and retitled windows
+            if self.state.switcher_wanted() {
+                self.state.switcher_publish();
+            }
         } else {
             self.housekeeping_pending = true;
         }
+        // a switch under way follows windows that opened, closed or changed title
+        self.state.switcher_sync();
         self.state.apply_pending_focus();
         self.state.nested_report_focus();
         self.state.flush_clipboard();

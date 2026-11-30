@@ -181,7 +181,7 @@ impl Kestrel {
     }
 
     /// The bar's rectangle: above the window geometry, output coordinates.
-    fn bar_rect(&self, i: usize) -> Option<Rectangle<i32, Logical>> {
+    pub(crate) fn bar_rect(&self, i: usize) -> Option<Rectangle<i32, Logical>> {
         let s = self.windows[i].wl_surface()?;
         let r = self.window_rect(&s)?;
         // a window wider than the screen (its minimum size) keeps the buttons on the screen
@@ -192,20 +192,21 @@ impl Kestrel {
     /// The bars of the visible windows, with the index of the layer each goes under. A bar is two
     /// images side by side: the left (background and title, drawn in [`BUCKET`]s of width and
     /// cropped to fit, so resizing a window rarely draws a new one) and the right (the three
-    /// buttons, a fixed size).
-    pub(crate) fn build_decos(&self, scene: &Scene) -> Vec<SceneDeco> {
+    /// buttons, a fixed size). `raised`: a window the window switcher shows on top, whose
+    /// workspace is the one shown and which has its bar even when minimised.
+    pub(crate) fn build_decos(&self, scene: &Scene, raised: Option<u32>) -> Vec<SceneDeco> {
         let mut out = Vec::new();
         if !self.ssd_enabled() {
             return out;
         }
-        let ws = self.workspaces.active;
+        let ws = raised.and_then(|id| self.windows.iter().find(|w| w.id == id)).map(|w| w.workspace).unwrap_or(self.workspaces.active);
         let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
         let k = scene.scale;
         let mut cache = self.deco.borrow_mut();
         let px = |v: i32| (v as f64 * k).round() as i32;
         for i in 0..self.windows.len() {
             let w = &self.windows[i];
-            if !(w.mapped && !w.minimized && w.workspace == ws) || !self.window_ssd(i) {
+            if !(w.mapped && ((!w.minimized && w.workspace == ws) || Some(w.id) == raised)) || !self.window_ssd(i) {
                 continue;
             }
             let (Some(root), Some(rect)) = (w.wl_surface(), self.bar_rect(i)) else { continue };
@@ -237,11 +238,14 @@ impl Kestrel {
                     *entry = (key.clone(), Arc::new(DecoImage { id, w: key.w, h: key.h, pixels }));
                 }
                 let img = cache.cache[&ckey].1.clone();
-                out.push(SceneDeco { key: ckey, root: 0, before, dst, crop_w: crop_w.min(img.w), img });
+                out.push(SceneDeco { key: ckey, root: 0, before, order: 0, dst, crop_w: crop_w.min(img.w), img });
             }
         }
-        let live: Vec<u32> = out.iter().map(|d| d.key).collect();
-        cache.cache.retain(|id, _| live.contains(id));
+        // during a window switch bars of windows shown for a moment come back: they are kept
+        if self.switcher.active.is_none() {
+            let live: Vec<u32> = out.iter().map(|d| d.key).collect();
+            cache.cache.retain(|id, _| live.contains(id));
+        }
         out
     }
 
@@ -513,7 +517,7 @@ impl Kestrel {
 
 // ---- drawing ----
 
-fn font() -> Option<&'static FontVec> {
+pub(crate) fn font() -> Option<&'static FontVec> {
     static FONT: OnceLock<Option<FontVec>> = OnceLock::new();
     FONT.get_or_init(|| {
         for p in [
@@ -535,16 +539,16 @@ fn font() -> Option<&'static FontVec> {
     .as_ref()
 }
 
-struct Canvas {
-    w: usize,
-    h: usize,
+pub(crate) struct Canvas {
+    pub w: usize,
+    pub h: usize,
     /// Premultiplied BGRA.
-    px: Vec<u8>,
+    pub px: Vec<u8>,
 }
 
 impl Canvas {
     /// Blends `rgb` (0xRRGGBB) at coverage `c` (0..1) over pixel (x, y).
-    fn blend(&mut self, x: i32, y: i32, rgb: u32, c: f64) {
+    pub(crate) fn blend(&mut self, x: i32, y: i32, rgb: u32, c: f64) {
         if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h || c <= 0.0 {
             return;
         }
@@ -559,7 +563,7 @@ impl Canvas {
     }
 
     /// A line segment of width `t` with round caps, anti-aliased.
-    fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, t: f64, rgb: u32) {
+    pub(crate) fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, t: f64, rgb: u32) {
         let pad = t + 1.0;
         let (minx, maxx) = (x0.min(x1) - pad, x0.max(x1) + pad);
         let (miny, maxy) = (y0.min(y1) - pad, y0.max(y1) + pad);
@@ -639,29 +643,82 @@ fn render(key: &DecoKey, k: f64) -> Vec<u8> {
     }
     // title
     if let Some(f) = font().filter(|_| !key.right) {
-        let scale = PxScale::from(14.0 * k as f32);
-        let sf = f.as_scaled(scale);
+        let px = 14.0 * k as f32;
+        let sf = f.as_scaled(PxScale::from(px));
         let avail = (w as f64 - BUCKET as f64 - 28.0 * k).max(0.0);
-        let mut chars: Vec<char> = key.title.chars().collect();
-        let width = |cs: &[char]| -> f64 { cs.iter().map(|ch| sf.h_advance(sf.glyph_id(*ch)) as f64).sum() };
-        if width(&chars) > avail {
-            let ell = ['\u{2026}'];
-            while !chars.is_empty() && width(&chars) + width(&ell) > avail {
-                chars.pop();
-            }
-            chars.push('\u{2026}');
-        }
         let base = cy + (sf.ascent() as f64 + sf.descent() as f64) / 2.0;
-        let mut x = 14.0 * k;
-        for ch in chars {
-            let id = sf.glyph_id(ch);
-            let g = id.with_scale_and_position(scale, ab_glyph::point(x as f32, base as f32));
-            if let Some(o) = f.outline_glyph(g) {
-                let b = o.px_bounds();
-                o.draw(|gx, gy, cov| c.blend(b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, text, cov as f64));
-            }
-            x += sf.h_advance(id) as f64;
-        }
+        draw_text(&mut c, &key.title, 14.0 * k, base, px, avail, text);
     }
     c.px
+}
+
+/// The width (px) of `text` in the compositor's font at `px` pixels (0 without a font).
+pub(crate) fn text_width(text: &str, px: f32) -> f64 {
+    let Some(f) = font() else { return 0.0 };
+    let sf = f.as_scaled(PxScale::from(px));
+    text.chars().map(|ch| sf.h_advance(sf.glyph_id(ch)) as f64).sum()
+}
+
+/// Draws one line of `text` in the compositor's font at `px` pixels, starting at `x` on
+/// `baseline`, cut with an ellipsis to `max_w` px. False when the font has no glyph for any of
+/// its characters (or there is no font): nothing readable was drawn.
+pub(crate) fn draw_text(c: &mut Canvas, text: &str, x: f64, baseline: f64, px: f32, max_w: f64, rgb: u32) -> bool {
+    let Some(f) = font() else { return false };
+    let scale = PxScale::from(px);
+    let sf = f.as_scaled(scale);
+    let mut chars: Vec<(char, f64)> = text.chars().map(|ch| (ch, sf.h_advance(sf.glyph_id(ch)) as f64)).collect();
+    let drawable = chars.iter().any(|(ch, _)| !ch.is_whitespace() && f.glyph_id(*ch).0 != 0);
+    let mut width: f64 = chars.iter().map(|c| c.1).sum();
+    if width > max_w {
+        let ell = sf.h_advance(sf.glyph_id('\u{2026}')) as f64;
+        while let Some((_, a)) = chars.last().copied().filter(|_| width + ell > max_w) {
+            chars.pop();
+            width -= a;
+        }
+        chars.push(('\u{2026}', ell));
+    }
+    let mut x = x;
+    for (ch, adv) in chars {
+        let id = sf.glyph_id(ch);
+        // glyphs are drawn once per size and quarter-pixel position, then copied
+        let (fx, fy) = ((x * 4.0).round() / 4.0, (baseline * 4.0).round() / 4.0);
+        let (ix, iy) = (fx.floor(), fy.floor());
+        let key = (id.0, px.to_bits(), ((fx - ix) * 4.0) as u8, ((fy - iy) * 4.0) as u8);
+        let glyph = GLYPHS.with(|g| {
+            let mut g = g.borrow_mut();
+            if g.len() > 4096 {
+                g.clear();
+            }
+            g.entry(key)
+                .or_insert_with(|| {
+                    let pos = ab_glyph::point((fx - ix) as f32, (fy - iy) as f32);
+                    f.outline_glyph(id.with_scale_and_position(scale, pos)).map(|o| {
+                        let b = o.px_bounds();
+                        let (w, h) = (b.width() as usize, b.height() as usize);
+                        let mut cov = vec![0u8; w * h];
+                        o.draw(|gx, gy, v| {
+                            if let Some(p) = cov.get_mut(gy as usize * w + gx as usize) {
+                                *p = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
+                        });
+                        std::rc::Rc::new((b.min.x as i32, b.min.y as i32, w, cov))
+                    })
+                })
+                .clone()
+        });
+        if let Some(gl) = glyph {
+            let (dx, dy, w, cov) = &*gl;
+            for (i, v) in cov.iter().enumerate().filter(|(_, v)| **v > 0) {
+                c.blend(ix as i32 + dx + (i % w) as i32, iy as i32 + dy + (i / w) as i32, rgb, *v as f64 / 255.0);
+            }
+        }
+        x += adv;
+    }
+    drawable
+}
+
+type Glyph = Option<std::rc::Rc<(i32, i32, usize, Vec<u8>)>>;
+thread_local! {
+    /// Drawn glyphs: (glyph, size, quarter-pixel x and y) → offset from the pen, width, coverage.
+    static GLYPHS: std::cell::RefCell<HashMap<(u16, u32, u8, u8), Glyph>> = std::cell::RefCell::new(HashMap::new());
 }

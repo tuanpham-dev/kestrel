@@ -84,6 +84,13 @@ pub trait Backend {
     fn real_clock(&self) -> bool {
         false
     }
+    /// Reads the pixels the backend shows for `surface` from its own copy of them (premultiplied
+    /// B,G,R,A rows): `f(pixels, width, height, stride)`. None: it keeps no copy of that surface's
+    /// pixels, and the client's buffer, which it still holds, is read instead. Some(false): its
+    /// copy could not be read (the client's buffer is not to be read: it was released).
+    fn read_copy(&mut self, _surface: &smithay::reexports::wayland_server::backend::ObjectId, _f: &mut dyn FnMut(&[u8], usize, usize, usize)) -> Option<bool> {
+        None
+    }
 }
 
 /// Drawing and feedback for the touch gestures. Positions are

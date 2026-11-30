@@ -1,0 +1,4 @@
+# The window switcher's helper (Alt+Tab): xfwm4's cycling options, the theme's colours, the windows' icons and titles.
+# (Wherever Kestrel shows the switcher: XFCE, and the Touch shell's sessions; not KDE Plasma or GNOME filling the screen.)
+desktop=xfce,plasma+shell,gnome+shell
+exec=t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-switcher ] || t=/usr/libexec/kestrel; exec $t/kestrel-switcher

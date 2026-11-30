@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Window Switcher
+Comment=How Alt+Tab lists and shows windows
+Exec=/opt/kestrel/tools/libexec/kestrel-window-switcher
+Icon=app.kestrel.WindowSwitcher
+Categories=XFCE;GTK;Settings;DesktopSettings;X-XFCE-SettingsDialog;X-XFCE-PersonalSettings;
+OnlyShowIn=XFCE;
+StartupNotify=true
+StartupWMClass=app.kestrel.WindowSwitcher
+Terminal=false

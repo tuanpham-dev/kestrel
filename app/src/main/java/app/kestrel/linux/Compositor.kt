@@ -365,6 +365,9 @@ object Compositor {
 
     fun setTouch(on: Boolean) = nativeSetTouch(on)
 
+    /** Output pixels of the desktop's picture out of view at its top and bottom while the on-screen keyboard is up. */
+    fun setSwitcherInset(top: Int, bottom: Int) = nativeSetSwitcherInset(top, bottom)
+
     /** The distance a finger must move to count as moved (8 dp), in output pixels. */
     fun setTouchSlop(px: Float) = nativeSetTouchSlop(px)
 
@@ -586,6 +589,7 @@ object Compositor {
     @JvmStatic private external fun nativeSetNested(on: Boolean)
     @JvmStatic private external fun nativeSetNestedDesktop(name: String)
     @JvmStatic private external fun nativeSetTouch(on: Boolean)
+    @JvmStatic private external fun nativeSetSwitcherInset(top: Int, bottom: Int)
     @JvmStatic private external fun nativeSetTouchSlop(px: Float)
     @JvmStatic private external fun nativeSetTouchChoices(text: String)
     @JvmStatic private external fun nativeSetAppSurface(id: Int, surface: Surface?)

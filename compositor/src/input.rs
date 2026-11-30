@@ -89,6 +89,10 @@ impl Kestrel {
             other => other,
         };
         if let InputEvent::Touch { kind, id, x, y, time } = ev {
+            // during a window switch no touch reaches a window
+            if self.switcher_touch(kind, id, (x, y).into()) {
+                return;
+            }
             if self.touch_as_pointer(kind, id, (x, y).into(), time) {
                 return;
             }
@@ -101,6 +105,8 @@ impl Kestrel {
                 self.synthetic_pointer = false;
                 self.pointer_motion((x, y).into(), time, false)
             }
+            // (a switch released the pointer lock; nothing moves for a client until it ends)
+            InputEvent::PointerRelative { .. } if self.switcher_active() => {}
             InputEvent::PointerRelative { dx, dy, time } => self.captured_motion((dx, dy).into(), time),
             InputEvent::PointerButton { button, pressed, time } => self.pointer_button(button, pressed, time),
             InputEvent::Scroll { horizontal, vertical, continuous, time } => self.send_scroll(horizontal, vertical, continuous, time),
@@ -133,6 +139,8 @@ impl Kestrel {
                 for code in kb.pressed_keys() {
                     kb.input::<(), _>(self, code, KeyState::Released, SERIAL_COUNTER.next_serial(), InputTime::from_millis(time), |_, _, _| FilterResult::Forward);
                 }
+                // a window switch ends as with Esc
+                self.switcher_focus_lost();
             }
         }
     }
@@ -172,6 +180,11 @@ impl Kestrel {
     /// Android's Back, straight to the keyboard (no shortcuts). Held modifiers (Ctrl latched on
     /// the key row) are let go for the press, so Back is never Ctrl+Back, and pressed again after.
     fn back_input(&mut self, time: u32) {
+        // during a window switch Back ends it as Esc does
+        if self.switcher_active() {
+            self.switcher_cancel();
+            return;
+        }
         let Some(kb) = self.seat.get_keyboard() else { return };
         let code = if self.back_is_escape() { KEY_ESC } else { KEY_BACK };
         // a nested desktop: Esc only where its helper says a menu or dialog is open (no popup knowledge otherwise)
@@ -199,6 +212,12 @@ impl Kestrel {
         let own = handles_shortcuts(self.nested, self.per_app);
         let action = kb.input(self, Keycode::new(code + 8), state, SERIAL_COUNTER.next_serial(), InputTime::from_millis(time), |st, mods, sym| {
             use smithay::input::keyboard::keysyms as k;
+            // the window switcher first: while a switch is on it has every key
+            match st.switcher_key(code, pressed, mods, &sym) {
+                Some(true) => return FilterResult::Intercept(None),
+                Some(false) => return FilterResult::Forward,
+                None => {}
+            }
             let s = sym.modified_sym().raw();
             let hit = if !own {
                 // a nested desktop that fills the screen has its own shortcuts
@@ -207,7 +226,8 @@ impl Kestrel {
                 Some(Shortcut::WorkspaceLeft)
             } else if mods.ctrl && mods.alt && s == k::KEY_Right {
                 Some(Shortcut::WorkspaceRight)
-            } else if mods.alt && s == k::KEY_Tab {
+            } else if mods.alt && s == k::KEY_Tab && st.per_app {
+                // per-app windows: the next one comes forward (the one desktop has the switcher)
                 Some(Shortcut::CycleWindows)
             } else if mods.alt && s == k::KEY_F4 {
                 Some(Shortcut::Close)
@@ -245,12 +265,22 @@ impl Kestrel {
         if let Some(Some(sc)) = action {
             self.run_shortcut(sc);
         }
+        self.switcher_run_pending(code, time);
         self.report_locks();
     }
 
     /// The pointer moves to `want` (logical px). `gesture`: a recogniser's output, not a mouse: the
     /// pointer stays hidden and the pan at the screen edge is left alone.
     fn pointer_motion(&mut self, want: Point<f64, Logical>, time: u32, gesture: bool) {
+        // during a window switch the pointer moves for no client (hovering selects nothing)
+        if self.switcher_active() {
+            if !gesture {
+                self.set_cursor_visible(true);
+            }
+            self.pointer_loc = want;
+            self.mark_dirty_if_cursor();
+            return;
+        }
         if !gesture {
             self.set_cursor_visible(true);
             self.pan_pointer(want.x);
@@ -311,6 +341,10 @@ impl Kestrel {
     }
 
     fn pointer_button(&mut self, button: u32, pressed: bool, time: u32) {
+        // a press during a window switch is the switcher's, and so is its release
+        if self.switcher_button(button, pressed) {
+            return;
+        }
         self.note_press(self.pointer_loc);
         if pressed {
             self.buttons_down += 1;
@@ -346,7 +380,7 @@ impl Kestrel {
 
     /// An axis frame at the pointer, in wheel notches as `InputEvent::Scroll` counts them.
     fn send_scroll(&mut self, horizontal: f32, vertical: f32, continuous: bool, time: u32) {
-        if self.deco_covers_pointer(self.pointer_loc) {
+        if self.deco_covers_pointer(self.pointer_loc) || self.switcher_active() {
             return;
         }
         let ptr = self.seat.get_pointer().unwrap();
@@ -794,7 +828,7 @@ impl Kestrel {
     /// runs (a grab) it is a `cancel`: a release would drop. Otherwise each finger ends with
     /// an `up`; one that has not moved since it landed first moves away by twice the slop, so that the release is
     /// the end of a drag and never a tap that clicks.
-    fn cancel_app_touch(&mut self) {
+    pub(crate) fn cancel_app_touch(&mut self) {
         let Some(touch) = self.seat.get_touch() else { return };
         // a drag and drop carried by the touch: a release is a drop, only a cancel ends it without one
         if self.touch_dnd {

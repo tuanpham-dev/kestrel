@@ -60,13 +60,17 @@ pub struct DecoImage {
     pub pixels: Vec<u8>,
 }
 
-/// A compositor-drawn bar shown just under layer `before` of [`Scene::layers`].
+/// A compositor-drawn bitmap (a title bar, the window switcher) shown just under layer `before`
+/// of [`Scene::layers`].
 #[derive(Debug, Clone)]
 pub struct SceneDeco {
     /// Stable per window.
     pub key: u32,
     pub root: u32,
     pub before: usize,
+    /// Bitmaps with the same `before` stack by this, lowest first (0: title bars and the
+    /// pointer arrow; the window switcher's pictures above them).
+    pub order: u8,
     /// Logical output coordinates, like [`Layer::dst`].
     pub dst: Rectangle<i32, Logical>,
     /// The width (px) of the image's left part that is shown, stretched over `dst`.
@@ -83,6 +87,9 @@ pub struct Scene {
     pub output_size: Size<i32, Logical>,
     /// Output scale: physical pixels per logical unit (backends multiply `dst` by it).
     pub scale: f64,
+    /// Bitmaps left out of this scene may come back soon (a window switch shows other
+    /// windows for a moment): a backend hides them rather than freeing them.
+    pub keep_decos: bool,
 }
 
 impl Scene {
@@ -96,6 +103,6 @@ impl Scene {
 
 impl Default for Scene {
     fn default() -> Self {
-        Scene { layers: Vec::new(), decos: Vec::new(), output_size: Size::default(), scale: 1.0 }
+        Scene { layers: Vec::new(), decos: Vec::new(), output_size: Size::default(), scale: 1.0, keep_decos: false }
     }
 }

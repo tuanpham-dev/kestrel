@@ -139,6 +139,12 @@ pub struct App {
     /// wl_keyboard keymap events received.
     pub keymaps: usize,
     pub keys: Vec<(u32, bool)>,                 // evdev code, pressed
+    /// The keys each wl_keyboard.enter said were held (evdev codes), in order.
+    pub enter_keys: Vec<Vec<u32>>,
+    /// wl_keyboard.modifiers: depressed, latched, locked, group, in order.
+    pub modifiers: Vec<(u32, u32, u32, u32)>,
+    /// wl_keyboard.leave events received.
+    pub keyboard_leaves: usize,
     pub pointer_enter: Vec<(u32, f64, f64)>,    // surface id, x, y
     pub pointer_motion: Vec<(f64, f64)>,
     pub buttons: Vec<(u32, bool)>,
@@ -177,6 +183,8 @@ pub struct App {
     pub relative: Vec<(f64, f64)>,
     pub constraint_events: Vec<&'static str>,
     pub ftl: Vec<(wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, String, String, Vec<u32>, bool)>,
+    /// Events of any kind on those handles.
+    pub ftl_events: usize,
 }
 
 pub struct Client {
@@ -363,7 +371,12 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for App {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(app: &mut Self, _: &wl_keyboard::WlKeyboard, e: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
-            wl_keyboard::Event::Enter { surface, .. } => app.keyboard_enter.push(surface.id().protocol_id()),
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                app.keyboard_enter.push(surface.id().protocol_id());
+                app.enter_keys.push(keys.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect());
+            }
+            wl_keyboard::Event::Leave { .. } => app.keyboard_leaves += 1,
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => app.modifiers.push((mods_depressed, mods_latched, mods_locked, group)),
             wl_keyboard::Event::Key { key, state, .. } => app.keys.push((key, state == wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed))),
             wl_keyboard::Event::Keymap { .. } => app.keymaps += 1,
             _ => {}
@@ -668,6 +681,7 @@ impl Dispatch<ftm::ZwlrForeignToplevelManagerV1, ()> for App {
 }
 impl Dispatch<fth::ZwlrForeignToplevelHandleV1, ()> for App {
     fn event(app: &mut Self, h: &fth::ZwlrForeignToplevelHandleV1, e: fth::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        app.ftl_events += 1;
         let Some(entry) = app.ftl.iter_mut().find(|x| &x.0 == h) else { return };
         match e {
             fth::Event::Title { title } => entry.1 = title,

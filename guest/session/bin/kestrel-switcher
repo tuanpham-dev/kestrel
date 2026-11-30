@@ -1,0 +1,899 @@
+#!/usr/bin/python3
+# The window switcher's helper (Alt+Tab on Kestrel's own desktop). The compositor draws the switcher
+# and keeps the windows' order; what it cannot know or draw from outside Linux comes from here:
+# xfwm4's cycling options, the GTK theme's colours, the windows' icons and their titles drawn with
+# the desktop's font (every script and emoji, as the panel shows them).
+#
+# Files, in $XDG_RUNTIME_DIR/switcher/ (the compositor creates the folder; every file is written to
+# NAME.tmp and renamed):
+#   windows    the compositor's: "v1", a line of sizes in pixels
+#              (scale=2.5 icon=120 title_w=250 title_h=50 font=33 touch=0), then one window a line:
+#              <id> TAB <X11 window id, 0 for Wayland> TAB <app id> TAB <title>
+#   wake       a FIFO this helper makes and holds open; the compositor writes a line after each new
+#              `windows` (while nobody holds it, the compositor knows there is no helper)
+#   config     "v1", then key=value lines: the cycle_* options as 0 or 1, and bg, fg, sel_bg, sel_fg
+#              (#RRGGBB) once the theme's colours are known
+#   icon-<id>  a 20-byte header (little-endian): "KSW1", u32 kind (1 icon, 2 title), u32 width,
+#   title-<id> u32 height, u32 tag; then width*height*4 bytes of premultiplied BGRA. An icon is `icon`
+#              pixels square, tagged with the FNV-1a hash of "<app id>\t<X11 id>\t<icon>"; a title is
+#              title_w wide and two title_h rows high (the text colour, then the selection's text
+#              colour), tagged with the hash of "<title>\t<title_w>\t<font>".
+#   lock       held (flock) by the helper running: a second one leaves. Pictures and config left by an
+#              earlier helper are removed at start; a burst of wake lines is drawn once, 0.4 s after the first.
+#
+# The options live where xfwm4 keeps them (xfconf channel xfwm4, /general/cycle_*) and are watched
+# with `xfconf-query -m`, as are the theme, icon theme and font (channel xsettings). An icon is the
+# application's from the icon theme in use, else (X11) the one the window supplies (_NET_WM_ICON),
+# else none: the compositor draws a lettered tile. Titles are drawn with Pango and Cairo through
+# ctypes, so no Python Cairo binding is needed.
+#
+# Only the standard library is loaded at start; GTK (for icons and colours) is loaded at the first
+# window list, so the helper costs little in sessions that never use the switcher.
+# --selftest checks the parts that need no display and prints "ok".
+
+import fcntl
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+# xfwm4's names and defaults
+OPTIONS = [
+    ("cycle_hidden", True),
+    ("cycle_minimized", False),
+    ("cycle_workspaces", False),
+    ("cycle_apps_only", False),
+    ("cycle_tabwin_mode", False),
+    ("cycle_draw_frame", True),
+    ("cycle_raise", False),
+    ("cycle_preview", True),
+]
+MAX_WINDOWS_FILE = 64 * 1024
+MAX_ICON = 256
+MAX_TITLE_W = 2048
+MAX_TITLE_H = 128
+MAX_FONT = 512
+KIND_ICON = 1
+KIND_TITLE = 2
+COLOUR_NAMES = ("theme_bg_color", "theme_fg_color", "theme_selected_bg_color", "theme_selected_fg_color")
+
+
+def log(*a):
+    print("kestrel-switcher:", *a, file=sys.stderr, flush=True)
+
+
+# ---- pure parts (no GTK, no display): --selftest checks them ----
+
+def fnv1a(data):
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def header(kind, w, h, tag):
+    return struct.pack("<4sIIII", b"KSW1", kind, w, h, tag)
+
+
+def read_header(path):
+    """(kind, w, h, tag) of a picture file, or None."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(20)
+    except OSError:
+        return None
+    if len(b) != 20 or b[:4] != b"KSW1":
+        return None
+    return struct.unpack("<IIII", b[4:])
+
+
+def parse_windows(data):
+    """(sizes, windows) of a `windows` file: sizes a dict of ints (and touch), windows a list of
+    (id, x11, app, title). None when it is not a v1 file within the limits."""
+    if len(data) > MAX_WINDOWS_FILE:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.split("\n")
+    if len(lines) < 2 or lines[0] != "v1":
+        return None
+    sizes = {}
+    for kv in lines[1].split(" "):
+        k, _, v = kv.partition("=")
+        if k == "scale":
+            try:
+                sizes[k] = float(v)
+            except ValueError:
+                return None
+        elif k in ("icon", "title_w", "title_h", "font", "touch"):
+            if not v.isdigit():
+                return None
+            sizes[k] = int(v)
+    for k, top in (("icon", MAX_ICON), ("title_w", MAX_TITLE_W), ("title_h", MAX_TITLE_H), ("font", MAX_FONT)):
+        if not 1 <= sizes.get(k, 0) <= top:
+            return None
+    wins = []
+    for l in lines[2:]:
+        if not l:
+            continue
+        f = l.split("\t", 3)
+        if len(f) != 4 or not f[0].isdigit() or not f[1].isdigit():
+            continue
+        wins.append((int(f[0]), int(f[1]), f[2], f[3]))
+    return sizes, wins
+
+
+def icon_tag(app, x11, icon):
+    return fnv1a(("%s\t%d\t%d" % (app, x11, icon)).encode("utf-8"))
+
+
+def title_tag(title, title_w, font):
+    return fnv1a(("%s\t%d\t%d" % (title, title_w, font)).encode("utf-8"))
+
+
+def option_value(raw, default):
+    """An xfconf value as xfconf-query prints it (true/false, or a number for cycle_tabwin_mode)."""
+    if raw is None:
+        return default
+    raw = raw.strip().lower()
+    if raw in ("true", "false"):
+        return raw == "true"
+    try:
+        return int(raw) != 0
+    except ValueError:
+        return default
+
+
+def parse_props(text):
+    """{name: value} of `xfconf-query -l -v` lines under /general."""
+    out = {}
+    for l in text.splitlines():
+        p, _, v = l.partition(" ")
+        if p.startswith("/general/"):
+            out[p[len("/general/"):]] = v.strip()
+    return out
+
+
+def config_text(props, colours):
+    lines = ["v1"]
+    for name, default in OPTIONS:
+        lines.append("%s=%d" % (name, option_value(props.get(name), default)))
+    if colours:
+        for key, rgb in zip(("bg", "fg", "sel_bg", "sel_fg"), colours):
+            lines.append("%s=#%06x" % (key, rgb))
+    return "\n".join(lines) + "\n"
+
+
+def parse_colour(s, defs=None, depth=0):
+    """0xRRGGBB of a CSS colour as GTK themes define them (#rgb, #rrggbb, rgb(), @name), or None."""
+    s = s.strip()
+    if s.startswith("@") and defs is not None and depth < 8:
+        v = defs.get(s[1:])
+        return parse_colour(v, defs, depth + 1) if v else None
+    m = re.fullmatch(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})", s)
+    if m:
+        h = m.group(1)
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        return int(h, 16)
+    m = re.fullmatch(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(,\s*[\d.]+\s*)?\)", s)
+    if m:
+        try:
+            r, g, b = (min(255, round(float(m.group(i)))) for i in (1, 2, 3))
+        except ValueError:  # "1.2.3" matches the pattern but is no number
+            return None
+        return r << 16 | g << 8 | b
+    named = {"white": 0xFFFFFF, "black": 0x000000}
+    return named.get(s.lower())
+
+
+def theme_colours_from_css(text):
+    """The four colours from a theme's @define-color lines, or None when one is missing."""
+    defs = dict(re.findall(r"@define-color\s+([\w-]+)\s+([^;]+);", text))
+    out = [parse_colour(defs[n], defs) if n in defs else None for n in COLOUR_NAMES]
+    return None if None in out else out
+
+
+def selftest():
+    assert fnv1a(b"") == 0x811C9DC5 and fnv1a(b"a") == 0xE40C292C
+    assert icon_tag("org.Example App", 4194307, 120) == fnv1a(b"org.Example App\t4194307\t120")
+    assert title_tag("a b c d", 250, 33) == fnv1a(b"a b c d\t250\t33")
+    h = header(KIND_TITLE, 250, 100, 0xDEADBEEF)
+    assert len(h) == 20 and h[:4] == b"KSW1" and struct.unpack("<IIII", h[4:]) == (2, 250, 100, 0xDEADBEEF)
+    s, w = parse_windows(b"v1\nscale=2.5 icon=120 title_w=250 title_h=50 font=33 touch=1\n7\t0\torg.xfce.mousepad\tnotes.txt - Mousepad\n9\t4194307\tWine\t\n")
+    assert s == {"scale": 2.5, "icon": 120, "title_w": 250, "title_h": 50, "font": 33, "touch": 1}, s
+    assert w == [(7, 0, "org.xfce.mousepad", "notes.txt - Mousepad"), (9, 4194307, "Wine", "")], w
+    assert parse_windows(b"v2\nscale=1 icon=48 title_w=100 title_h=20 font=13 touch=0\n") is None
+    assert parse_windows(b"v1\nscale=1 icon=999 title_w=100 title_h=20 font=13 touch=0\n") is None
+    assert parse_windows(b"v1\n" + b"x" * MAX_WINDOWS_FILE) is None
+    assert parse_windows(b"\xff\xfe") is None
+    _, w = parse_windows(b"v1\nscale=1 icon=48 title_w=100 title_h=20 font=13 touch=0\n../x\t0\ta\tb\n3\t0\tonly three\n")
+    assert w == [], "an id that is not a number, a short line: skipped"
+    defaults = config_text({}, None)
+    assert defaults == ("v1\ncycle_hidden=1\ncycle_minimized=0\ncycle_workspaces=0\ncycle_apps_only=0\n"
+                        "cycle_tabwin_mode=0\ncycle_draw_frame=1\ncycle_raise=0\ncycle_preview=1\n"), defaults
+    props = parse_props("/general/cycle_hidden   false\n/general/cycle_tabwin_mode  1\n/general/title_font  Sans Bold 9\n")
+    c = config_text(props, [0x3B3E3F, 0xEEEEEC, 0x145BA6, 0xFFFFFF])
+    assert "cycle_hidden=0\n" in c and "cycle_tabwin_mode=1\n" in c and c.endswith("bg=#3b3e3f\nfg=#eeeeec\nsel_bg=#145ba6\nsel_fg=#ffffff\n"), c
+    css = "@define-color theme_bg_color #3b3e3f;\n@define-color base #fff;\n@define-color theme_fg_color @base;\n" \
+          "@define-color theme_selected_bg_color rgb(20, 91, 166);\n@define-color theme_selected_fg_color white;\n"
+    assert theme_colours_from_css(css) == [0x3B3E3F, 0xFFFFFF, 0x145BA6, 0xFFFFFF], theme_colours_from_css(css)
+    assert theme_colours_from_css("@define-color theme_bg_color #000;") is None
+    assert parse_colour("@a", {"a": "@a"}) is None, "a loop of names ends"
+    assert parse_colour("rgb(1.2.3, 4, 5)") is None, "a malformed number is no colour"
+    print("ok")
+
+
+# ---- the desktop's settings ----
+
+XFCONF = shutil.which("xfconf-query")
+
+
+def xfconf(channel, prop):
+    if not XFCONF:
+        return None
+    try:
+        r = subprocess.run([XFCONF, "-c", channel, "-p", prop], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def xfwm4_props():
+    if not XFCONF:
+        return {}
+    try:
+        r = subprocess.run([XFCONF, "-c", "xfwm4", "-p", "/general", "-l", "-v"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return parse_props(r.stdout) if r.returncode == 0 else {}
+
+
+# ---- drawing: loaded at the first window list ----
+
+class Painter:
+    """Icons (GTK's icon theme, GdkPixbuf), titles (Pango and Cairo through ctypes), the theme's
+    colours and a window's own icon (Xlib through ctypes). A part that cannot load is left out."""
+
+    def __init__(self):
+        self.gtk = None
+        self.text = None
+        self.x11 = None
+        self.theme = None
+        self.icon_theme = None
+        self.font = "Sans 10"
+        self.colours = None
+        self.info_cache = {}
+        self.themes = {}
+        os.environ.setdefault("GTK_A11Y", "none")
+        try:
+            import gi
+            gi.require_version("Gtk", "4.0")
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import Gtk, Gio, GdkPixbuf, GLib
+            self.gtk = (Gtk, Gio, GdkPixbuf, GLib)
+        except Exception as e:  # no GTK 4 or no display: no theme icons or colours
+            log("GTK:", e)
+        try:
+            self.text = TextPainter()
+        except Exception as e:
+            log("Pango/Cairo:", e)
+        self.x11_next = 0.0
+        self.settings_changed()
+
+    def settings_changed(self):
+        """Theme, icon theme or font may have changed: everything is looked up again. False when
+        none of them did."""
+        now = (xfconf("xsettings", "/Net/ThemeName") or "Adwaita", xfconf("xsettings", "/Net/IconThemeName") or "hicolor",
+               xfconf("xsettings", "/Gtk/FontName") or "Sans 10")
+        if now == (self.theme, self.icon_theme, self.font):
+            return False
+        self.theme, self.icon_theme, self.font = now
+        self.info_cache = {}
+        self.themes = {}
+        self.colours = self.theme_colours()
+        if self.colours:
+            log("switcher colours bg=#%06x fg=#%06x sel_bg=#%06x sel_fg=#%06x" % tuple(self.colours), "theme", self.theme)
+        else:
+            log("no colours for theme", self.theme)
+        return True
+
+    def theme_colours(self):
+        # the theme's own definitions first (GTK 3 themes: GTK 4 would warn about every rule it
+        # does not know), then GTK's view of the theme
+        home = os.path.expanduser("~")
+        for d in (os.path.join(home, ".themes"), os.path.join(home, ".local/share/themes"), "/usr/share/themes"):
+            for v in ("gtk-4.0", "gtk-3.0"):
+                p = os.path.join(d, self.theme, v, "gtk.css")
+                try:
+                    with open(p, errors="replace") as f:
+                        c = theme_colours_from_css(f.read(4 * 1024 * 1024))
+                except Exception:  # unreadable or unexpected: GTK's view of the theme below
+                    continue
+                if c:
+                    return c
+        if not self.gtk:
+            return None
+        Gtk = self.gtk[0]
+        try:
+            prov = Gtk.CssProvider.new()
+            prov.load_named(self.theme, None)
+            ctx = Gtk.Label().get_style_context()
+            ctx.add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_THEME + 1)
+            out = []
+            for n in COLOUR_NAMES:
+                ok, c = ctx.lookup_color(n)
+                if not ok:
+                    return None
+                out.append(round(c.red * 255) << 16 | round(c.green * 255) << 8 | round(c.blue * 255))
+            return out
+        except Exception as e:
+            log("theme colours:", e)
+            return None
+
+    # -- icons
+
+    def app_info(self, app_id):
+        if not app_id or not self.gtk:
+            return None
+        if app_id not in self.info_cache:
+            self.info_cache[app_id] = self._app_info(app_id)
+        return self.info_cache[app_id]
+
+    def _app_info(self, app_id):
+        """The desktop entry of a window's app id or class (as the Touch shell finds it)."""
+        Gio = self.gtk[1]
+        for name in (app_id, app_id.lower(), app_id.split(".")[-1].lower()):
+            try:
+                a = Gio.DesktopAppInfo.new(name + ".desktop")
+            except TypeError:
+                a = None
+            if a:
+                return a
+        low = app_id.lower()
+        best, best_rank = None, 0
+        for a in Gio.AppInfo.get_all():
+            did = (a.get_id() or "").lower().removesuffix(".desktop")
+            wm = (a.get_string("StartupWMClass") or "").lower() if isinstance(a, Gio.DesktopAppInfo) else ""
+            exe = os.path.basename(a.get_executable() or "").lower()
+            rank = 3 if (did == low or did.endswith("." + low)) else 2 if exe == low else 1 if wm == low else 0
+            if rank and isinstance(a, Gio.DesktopAppInfo) and "settings" in (a.get_categories() or "").lower() and "settings" not in low:
+                rank -= 0.5
+            if rank > best_rank:
+                best, best_rank = a, rank
+        return best
+
+    def icon_theme_named(self, name):
+        if name not in self.themes:
+            Gtk = self.gtk[0]
+            t = Gtk.IconTheme()
+            t.set_theme_name(name)
+            self.themes[name] = t
+        return self.themes[name]
+
+    def theme_icon(self, app_id, size):
+        """Premultiplied BGRA of the app's theme icon at size x size, or None."""
+        a = self.app_info(app_id)
+        gicon = a.get_icon() if a else None
+        if gicon is None:
+            return None
+        Gtk, Gio, GdkPixbuf, _ = self.gtk
+        path = None
+        if isinstance(gicon, Gio.FileIcon):
+            path = gicon.get_file().get_path()
+        else:
+            for name in (self.icon_theme, "Adwaita", "hicolor"):
+                t = self.icon_theme_named(name)
+                if t.has_gicon(gicon):
+                    p = t.lookup_by_gicon(gicon, size, 1, Gtk.TextDirection.NONE, 0)
+                    f = p.get_file() if p else None
+                    path = f.get_path() if f else None
+                    if path:
+                        break
+        if not path:
+            return None
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_size(path, size, size)
+        return pixbuf_bgra(pb, size)
+
+    def x11_icons(self):
+        """The X display's reader, opened when first needed (again at most every 10 s while it cannot be)."""
+        if self.x11 is None and time.monotonic() >= self.x11_next:
+            try:
+                self.x11 = X11Icons()
+            except Exception as e:
+                log("X11:", e)
+                self.x11_next = time.monotonic() + 10
+        return self.x11
+
+    def window_icon(self, x11_id, size):
+        x11 = self.x11_icons() if x11_id else None
+        if not x11:
+            return None
+        icon = x11.icon(x11_id, size)
+        if not icon:
+            return None
+        w, h, argb = icon
+        if self.gtk:
+            GdkPixbuf, GLib = self.gtk[2], self.gtk[3]
+            rgba = bytearray(w * h * 4)
+            for i, v in enumerate(argb):
+                rgba[i * 4:i * 4 + 4] = bytes(((v >> 16) & 255, (v >> 8) & 255, v & 255, (v >> 24) & 255))
+            pb = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(rgba)), GdkPixbuf.Colorspace.RGB, True, 8, w, h, w * 4)
+            s = size / max(w, h)
+            pb = pb.scale_simple(max(1, round(w * s)), max(1, round(h * s)), GdkPixbuf.InterpType.BILINEAR)
+            return pixbuf_bgra(pb, size)
+        # nearest neighbour, square
+        out = bytearray(size * size * 4)
+        for y in range(size):
+            for x in range(size):
+                v = argb[(y * h // size) * w + x * w // size]
+                a = (v >> 24) & 255
+                o = (y * size + x) * 4
+                out[o:o + 4] = bytes(((v & 255) * a // 255, ((v >> 8) & 255) * a // 255, ((v >> 16) & 255) * a // 255, a))
+        return bytes(out)
+
+    def icon(self, app, x11, size):
+        for f in (lambda: self.theme_icon(app, size) if self.gtk else None, lambda: self.window_icon(x11, size)):
+            try:
+                px = f()
+            except Exception as e:
+                log("icon of %r:" % app, e)
+                px = None
+            if px:
+                return px
+        return None
+
+    def title(self, title, w, h, font):
+        if not self.text:
+            return None
+        fg, sel = (self.colours[1], self.colours[3]) if self.colours else (0x000000, 0xFFFFFF)
+        return self.text.draw(title, w, h, font, self.font, (fg, sel))
+
+
+def pixbuf_bgra(pb, size):
+    """A GdkPixbuf centred in a size x size square, as premultiplied BGRA."""
+    w, h, n, stride = pb.get_width(), pb.get_height(), pb.get_n_channels(), pb.get_rowstride()
+    data = pb.get_pixels()
+    alpha = pb.get_has_alpha()
+    out = bytearray(size * size * 4)
+    ox, oy = (size - w) // 2, (size - h) // 2
+    for y in range(min(h, size)):
+        row = data[y * stride:y * stride + w * n]
+        for x in range(min(w, size)):
+            r, g, b = row[x * n], row[x * n + 1], row[x * n + 2]
+            a = row[x * n + 3] if alpha else 255
+            o = ((y + oy) * size + x + ox) * 4
+            out[o] = b * a // 255
+            out[o + 1] = g * a // 255
+            out[o + 2] = r * a // 255
+            out[o + 3] = a
+    return bytes(out)
+
+
+class TextPainter:
+    """One line of text in an ARGB32 Cairo surface, laid out by Pango (ctypes: no Python binding needed)."""
+
+    def __init__(self):
+        import ctypes
+        self.c = ctypes
+        vp, ci, cd = ctypes.c_void_p, ctypes.c_int, ctypes.c_double
+        cairo = ctypes.CDLL("libcairo.so.2")
+        pango = ctypes.CDLL("libpango-1.0.so.0")
+        pc = ctypes.CDLL("libpangocairo-1.0.so.0")
+        gobj = ctypes.CDLL("libgobject-2.0.so.0")
+
+        def fn(lib, name, res, *args):
+            f = getattr(lib, name)
+            f.restype = res
+            f.argtypes = list(args)
+            return f
+
+        self.surface_create = fn(cairo, "cairo_image_surface_create", vp, ci, ci, ci)
+        self.create = fn(cairo, "cairo_create", vp, vp)
+        self.get_data = fn(cairo, "cairo_image_surface_get_data", ctypes.POINTER(ctypes.c_ubyte), vp)
+        self.get_stride = fn(cairo, "cairo_image_surface_get_stride", ci, vp)
+        self.flush = fn(cairo, "cairo_surface_flush", None, vp)
+        self.set_rgba = fn(cairo, "cairo_set_source_rgba", None, vp, cd, cd, cd, cd)
+        self.move_to = fn(cairo, "cairo_move_to", None, vp, cd, cd)
+        self.destroy = fn(cairo, "cairo_destroy", None, vp)
+        self.surface_destroy = fn(cairo, "cairo_surface_destroy", None, vp)
+        self.status = fn(cairo, "cairo_surface_status", ci, vp)
+        self.create_layout = fn(pc, "pango_cairo_create_layout", vp, vp)
+        self.show_layout = fn(pc, "pango_cairo_show_layout", None, vp, vp)
+        self.fd_from_string = fn(pango, "pango_font_description_from_string", vp, ctypes.c_char_p)
+        self.fd_set_abs = fn(pango, "pango_font_description_set_absolute_size", None, vp, cd)
+        self.fd_free = fn(pango, "pango_font_description_free", None, vp)
+        self.set_fd = fn(pango, "pango_layout_set_font_description", None, vp, vp)
+        self.set_text = fn(pango, "pango_layout_set_text", None, vp, ctypes.c_char_p, ci)
+        self.set_width = fn(pango, "pango_layout_set_width", None, vp, ci)
+        self.set_ellipsize = fn(pango, "pango_layout_set_ellipsize", None, vp, ci)
+        self.set_single = fn(pango, "pango_layout_set_single_paragraph_mode", None, vp, ci)
+        self.pixel_size = fn(pango, "pango_layout_get_pixel_size", None, vp, ctypes.POINTER(ci), ctypes.POINTER(ci))
+        self.unref = fn(gobj, "g_object_unref", None, vp)
+
+    def draw(self, text, w, h, font_px, font_name, colours):
+        """Two rows of h pixels (one per colour): the text in one line, ellipsized to w, centred
+        vertically, at the start of the line (the compositor centres it where it needs to)."""
+        c = self.c
+        surf = self.surface_create(0, w, 2 * h)  # CAIRO_FORMAT_ARGB32
+        if self.status(surf) != 0:
+            self.surface_destroy(surf)
+            return None
+        cr = self.create(surf)
+        lay = self.create_layout(cr)
+        fd = self.fd_from_string(font_name.encode("utf-8"))
+        self.fd_set_abs(fd, float(font_px) * 1024)  # PANGO_SCALE
+        self.set_fd(lay, fd)
+        self.set_single(lay, 1)
+        self.set_width(lay, w * 1024)
+        self.set_ellipsize(lay, 3)  # PANGO_ELLIPSIZE_END
+        b = text.encode("utf-8")
+        self.set_text(lay, b, len(b))
+        lw, lh = c.c_int(), c.c_int()
+        self.pixel_size(lay, c.byref(lw), c.byref(lh))
+        top = max(0.0, (h - lh.value) / 2)
+        for row, rgb in enumerate(colours):
+            self.set_rgba(cr, ((rgb >> 16) & 255) / 255, ((rgb >> 8) & 255) / 255, (rgb & 255) / 255, 1.0)
+            self.move_to(cr, 0, row * h + top)
+            self.show_layout(cr, lay)
+        self.flush(surf)
+        stride = self.get_stride(surf)
+        raw = c.string_at(self.get_data(surf), stride * 2 * h)
+        self.unref(lay)
+        self.fd_free(fd)
+        self.destroy(cr)
+        self.surface_destroy(surf)
+        # Cairo's ARGB32 is premultiplied, native-endian: B, G, R, A in memory here
+        if stride == w * 4:
+            return raw
+        return b"".join(raw[y * stride:y * stride + w * 4] for y in range(2 * h))
+
+
+class X11Icons:
+    """_NET_WM_ICON of an X11 window (Xlib through ctypes, on $DISPLAY)."""
+
+    def __init__(self):
+        import ctypes
+        self.c = ctypes
+        if not os.environ.get("DISPLAY"):
+            raise RuntimeError("no DISPLAY")
+        x = ctypes.CDLL("libX11.so.6")
+        vp, ul = ctypes.c_void_p, ctypes.c_ulong
+        x.XOpenDisplay.restype = vp
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XInternAtom.restype = ul
+        x.XInternAtom.argtypes = [vp, ctypes.c_char_p, ctypes.c_int]
+        x.XGetWindowProperty.restype = ctypes.c_int
+        x.XGetWindowProperty.argtypes = [vp, ul, ul, ctypes.c_long, ctypes.c_long, ctypes.c_int, ul, ctypes.POINTER(ul),
+                                         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ul), ctypes.POINTER(ul),
+                                         ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte))]
+        x.XFree.argtypes = [vp]
+        x.XSync.argtypes = [vp, ctypes.c_int]
+        # a window gone meanwhile is an X error: Xlib's default handler would end the process
+        self.handler_type = ctypes.CFUNCTYPE(ctypes.c_int, vp, vp)
+        self.handler = self.handler_type(lambda d, e: 0)
+        x.XSetErrorHandler.restype = vp
+        x.XSetErrorHandler.argtypes = [self.handler_type]
+        x.XSetErrorHandler(self.handler)
+        self.x = x
+        self.dpy = x.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("cannot open the X display")
+        self.atom = x.XInternAtom(self.dpy, b"_NET_WM_ICON", 0)
+
+    def read(self, win, at, count):
+        """`count` 32-bit values of the window's _NET_WM_ICON from value `at`, and how many follow them."""
+        c, x = self.c, self.x
+        t, fmt, n, after = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
+        data = c.POINTER(c.c_ubyte)()
+        r = x.XGetWindowProperty(self.dpy, win, self.atom, at, count, 0, 6, c.byref(t), c.byref(fmt), c.byref(n),
+                                 c.byref(after), c.byref(data))
+        x.XSync(self.dpy, 0)
+        if r != 0 or not data:
+            return [], 0
+        try:
+            if fmt.value != 32:
+                return [], 0
+            # format 32 data comes as C longs
+            longs = c.cast(data, c.POINTER(c.c_ulong))
+            return [v & 0xFFFFFFFF for v in longs[:n.value]], after.value
+        finally:
+            x.XFree(data)
+
+    def icon(self, win, size):
+        """(w, h, [ARGB...]) of the window's icon nearest `size` (the smallest at least as big, else the
+        biggest; at most 256 px a side), or None. Only the sizes and the chosen icon's pixels are read."""
+        sizes, at = [], 0
+        for _ in range(64):
+            wh, after = self.read(win, at, 2)
+            if len(wh) < 2:
+                break
+            w, h = wh
+            if not w or not h or w * h > after // 4:
+                break
+            if w <= MAX_ICON and h <= MAX_ICON:
+                sizes.append((w, h, at + 2))
+            at += 2 + w * h
+            if after // 4 == w * h:
+                break
+        if not sizes:
+            return None
+        w, h, start = min(sizes, key=lambda i: (i[0] < size, abs(i[0] - size)))
+        px, _ = self.read(win, start, w * h)
+        return (w, h, px) if len(px) == w * h else None
+
+
+# ---- the helper ----
+
+class Helper:
+    def __init__(self, folder):
+        self.dir = folder
+        self.painter = None
+        self.config = None
+        self.props = {}
+        # (app id, X11 id, size) -> when an icon is looked for again (none was found)
+        self.no_icon = {}
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def write(self, name, data):
+        tmp = self.path(name + ".tmp")
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, self.path(name))
+
+    def drain(self):
+        """Lets GTK read what the compositor sent its connection (it has no main loop running)."""
+        if self.painter and self.painter.gtk:
+            ctx = self.painter.gtk[3].MainContext.default()
+            for _ in range(100):
+                if not ctx.iteration(False):
+                    break
+
+    def write_config(self):
+        text = config_text(self.props, self.painter.colours if self.painter else None)
+        if text != self.config:
+            self.write("config", text.encode())
+            self.config = text
+
+    def options_changed(self):
+        self.props = xfwm4_props()
+        self.write_config()
+
+    def settings_changed(self):
+        if not self.painter or not self.painter.settings_changed():
+            return False
+        self.write_config()
+        self.no_icon = {}
+        # every picture is drawn again
+        for name in os.listdir(self.dir):
+            if name.startswith(("icon-", "title-")) and not name.endswith(".tmp"):
+                try:
+                    os.unlink(self.path(name))
+                except OSError:
+                    pass
+        self.windows_changed()
+        return True
+
+    def windows_changed(self):
+        try:
+            fd = os.open(self.path("windows"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            return
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(MAX_WINDOWS_FILE + 1)
+        parsed = parse_windows(data)
+        if parsed is None:
+            log("the window list is not one this helper reads")
+            return
+        sizes, wins = parsed
+        if self.painter is None:
+            t = time.monotonic()
+            self.painter = Painter()
+            log("drawing loaded in %.0f ms" % ((time.monotonic() - t) * 1000))
+            self.write_config()
+        icon, tw, th, font = sizes["icon"], sizes["title_w"], sizes["title_h"], sizes["font"]
+        keep = set()
+        for wid, x11, app, title in wins:
+            keep.add("icon-%d" % wid)
+            keep.add("title-%d" % wid)
+            try:
+                self.window(wid, x11, app, title, icon, tw, th, font)
+            except Exception as e:
+                log("window %d:" % wid, e)
+        for name in os.listdir(self.dir):
+            if name.startswith(("icon-", "title-")) and name not in keep:
+                try:
+                    os.unlink(self.path(name))
+                except OSError:
+                    pass
+
+    def window(self, wid, x11, app, title, icon, tw, th, font):
+        tag = icon_tag(app, x11, icon)
+        name = "icon-%d" % wid
+        key = (app, x11, icon)
+        if read_header(self.path(name)) != (KIND_ICON, icon, icon, tag) and self.no_icon.get(key, 0) <= time.monotonic():
+            px = self.painter.icon(app, x11, icon)
+            if px:
+                self.write(name, header(KIND_ICON, icon, icon, tag) + px)
+                self.no_icon.pop(key, None)
+            else:
+                # none now: looked for again in a minute (an app installed, a window setting its icon late)
+                self.no_icon[key] = time.monotonic() + 60
+                try:
+                    os.unlink(self.path(name))
+                except FileNotFoundError:
+                    pass
+        tag = title_tag(title, tw, font)
+        name = "title-%d" % wid
+        if read_header(self.path(name)) != (KIND_TITLE, tw, 2 * th, tag):
+            px = self.painter.title(title, tw, th, font)
+            if px:
+                self.write(name, header(KIND_TITLE, tw, 2 * th, tag) + px)
+
+    def clear(self, wake_ino=None):
+        """Removes this helper's files: the pictures, `config`, and `wake` when it is still the FIFO
+        this helper made (inode `wake_ino`; None: not at all). Only the helper holding the lock calls it."""
+        for name in os.listdir(self.dir) if os.path.isdir(self.dir) else []:
+            if name == "wake":
+                try:
+                    if wake_ino is None or os.lstat(self.path(name)).st_ino != wake_ino:
+                        continue
+                except OSError:
+                    continue
+            elif not (name in ("config", "config.tmp") or name.startswith(("icon-", "title-"))):
+                continue
+            try:
+                os.unlink(self.path(name))
+            except OSError:
+                pass
+
+
+def watch(channel, events, notify):
+    """Runs `xfconf-query -c CHANNEL -m` and posts a line for every change. When it ends it is
+    started again after 5 s, twice as long each time it ends within a minute (at most 5 minutes)."""
+    delay = 5
+    while True:
+        started = time.monotonic()
+        try:
+            p = subprocess.Popen([XFCONF, "-c", channel, "-m"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            watch.procs[channel] = p
+            # the channel may have changed while nobody watched
+            events.append(channel)
+            notify()
+            for line in p.stdout:
+                if line.startswith(("set:", "reset:")):
+                    events.append(channel)
+                    notify()
+            p.wait()
+            p.stdout.close()
+        except OSError:
+            pass
+        watch.procs.pop(channel, None)
+        delay = 5 if time.monotonic() - started > 60 else min(delay * 2, 300)
+        time.sleep(delay)
+
+
+# channel -> the monitor running now
+watch.procs = {}
+# a burst of wake lines (a window opening, then its title arriving) is taken as one, this long after the first
+DEBOUNCE = 0.4
+
+
+def main():
+    run = os.environ.get("XDG_RUNTIME_DIR") or "/run/kestrel"
+    folder = os.path.join(run, "switcher")
+    # the compositor makes the folder
+    while not os.path.isdir(folder):
+        time.sleep(1)
+    h = Helper(folder)
+    # one helper at a time: a second one (a session starting while the last one ends) leaves
+    lock = os.open(h.path("lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another helper is running")
+        sys.exit(1)
+    # pictures a helper left (killed, or of another theme): none is taken as this one's
+    h.clear()
+    wake = h.path("wake")
+    try:
+        os.unlink(wake)
+    except FileNotFoundError:
+        pass
+    os.mkfifo(wake, 0o600)
+    # read and write: reads wait for a line instead of seeing end-of-file
+    fifo = os.open(wake, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    wake_ino = os.fstat(fifo).st_ino
+
+    def stop(*_):
+        h.clear(wake_ino)
+        for p in list(watch.procs.values()):
+            try:
+                p.terminate()
+            except OSError:
+                pass
+        os._exit(0)
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, stop)
+    h.props = xfwm4_props()
+    h.write_config()
+    events = []
+    rd, wr = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+
+    def notify():
+        try:
+            os.write(wr, b".")
+        except BlockingIOError:
+            pass
+
+    if XFCONF:
+        for ch in ("xfwm4", "xsettings"):
+            threading.Thread(target=watch, args=(ch, events, notify), daemon=True).start()
+    else:
+        log("no xfconf-query: xfwm4's defaults")
+    # a list written before this helper started
+    pending = {"windows"} if os.path.exists(h.path("windows")) else set()
+    while True:
+        if not pending:
+            # GTK, once loaded, has the compositor's connection: its events are read now and then
+            r, _, _ = select.select([fifo, rd], [], [], 30 if h.painter else None)
+        else:
+            r = []
+        if fifo in r:
+            try:
+                while os.read(fifo, 4096):
+                    pending.add("windows")
+            except BlockingIOError:
+                pass
+            # the lines that follow soon after are the same change: the newest list is drawn once
+            until = time.monotonic() + DEBOUNCE
+            while (left := until - time.monotonic()) > 0:
+                if not select.select([fifo], [], [], left)[0]:
+                    break
+                try:
+                    while os.read(fifo, 4096):
+                        pass
+                except BlockingIOError:
+                    pass
+        if rd in r:
+            try:
+                while os.read(rd, 4096):
+                    pass
+            except BlockingIOError:
+                pass
+            while events:
+                pending.add(events.pop())
+        try:
+            if "xfwm4" in pending:
+                h.options_changed()
+            if "xsettings" in pending and h.settings_changed():
+                pending.discard("windows")
+            if "windows" in pending:
+                h.windows_changed()
+        except Exception as e:
+            log("error:", e)
+        pending.clear()
+        h.drain()
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv[1:]:
+        selftest()
+        sys.exit(0)
+    main()

@@ -31,6 +31,7 @@ enum Cmd {
     Nested(bool),
     NestedDesktop(String),
     Touch(bool),
+    SwitcherInset(i32, i32),
     InputFrom(u32, crate::input::InputEvent),
     Scale(f64),
     Refresh(i32),
@@ -312,6 +313,7 @@ fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::Gue
     let _ = std::fs::remove_file(nested_file.with_file_name("nested-cmd"));
     server.state.set_nested_path(Some(nested_file));
     server.state.set_user_shortcuts_dir(Some(std::path::Path::new(&runtime_dir)));
+    server.state.set_switcher_dir(Some(std::path::Path::new(&runtime_dir).join("switcher").as_path()));
     server.listen("wayland-0")?;
     log::info!("listening on {runtime_dir}/wayland-0");
     if let Some(g) = guest {
@@ -341,6 +343,7 @@ fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::Gue
         channel::Event::Msg(Cmd::Nested(on)) => state.set_nested(on),
         channel::Event::Msg(Cmd::NestedDesktop(name)) => state.set_nested_name(&name),
         channel::Event::Msg(Cmd::Touch(on)) => state.set_touch(on),
+        channel::Event::Msg(Cmd::SwitcherInset(top, bottom)) => state.set_switcher_inset(top, bottom),
         channel::Event::Msg(Cmd::Scale(k)) => state.set_scale(k),
         channel::Event::Msg(Cmd::Refresh(mhz)) => state.set_refresh(mhz),
         channel::Event::Msg(Cmd::Ime(before, after, commit, preedit)) => state.ime_update(before, after, commit, preedit),
@@ -637,6 +640,13 @@ pub extern "system" fn Java_app_kestrel_linux_Compositor_nativePaste(mut env: JN
 pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeSetLayout(mut env: JNIEnv, _class: JClass, name: JString) {
     let Ok(n) = env.get_string(&name).map(String::from) else { return };
     send(Cmd::Layout(n));
+}
+
+/// `nativeSetSwitcherInset(top, bottom)`: output pixels of the desktop's picture out of view at its
+/// top and bottom while the on-screen keyboard is up (the window switcher is placed in the rest).
+#[no_mangle]
+pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeSetSwitcherInset(_env: JNIEnv, _class: JClass, top: i32, bottom: i32) {
+    send(Cmd::SwitcherInset(top, bottom));
 }
 
 /// `nativeSetTouchSlop(px)`: the distance a finger must move to count as moved, in output pixels

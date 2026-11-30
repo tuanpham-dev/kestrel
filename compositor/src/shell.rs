@@ -24,6 +24,8 @@ pub enum Grab {
 /// Keyboard shortcuts the compositor handles itself (not sent to clients).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Shortcut {
+    /// Alt+Tab in per-app windows: the next window comes forward (the one desktop has the
+    /// window switcher, switcher.rs).
     CycleWindows,
     WorkspaceLeft,
     WorkspaceRight,
@@ -246,11 +248,14 @@ impl Kestrel {
             }
             return;
         }
+        if on {
+            self.switcher_keep_picture(i);
+        }
         self.windows[i].minimized = on;
         if on {
             let ws = self.workspaces.active;
             let next = self.windows.iter().rev().find(|w| w.mapped && !w.minimized && w.workspace == ws).and_then(|w| w.wl_surface());
-            self.focus(next.as_ref());
+            self.focus_hand_on(next.as_ref());
         } else {
             // restoring a window of another workspace shows that workspace
             let w = self.windows[i].workspace;

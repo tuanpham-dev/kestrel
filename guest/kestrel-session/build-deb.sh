@@ -30,6 +30,12 @@ install -D -m 755 guest/session/bin/kestrel-desktopd "$S/usr/libexec/kestrel/kes
 install -D -m 755 guest/session/bin/kestrel-icon-cache "$S/usr/libexec/kestrel/kestrel-icon-cache"
 install -D -m 755 guest/session/bin/kestrel-postponed "$S/usr/libexec/kestrel/kestrel-postponed"
 install -D -m 755 guest/session/bin/kestrel-shortcuts "$S/usr/libexec/kestrel/kestrel-shortcuts"
+install -D -m 755 guest/session/bin/kestrel-switcher "$S/usr/libexec/kestrel/kestrel-switcher"
+# the window switcher's options in XFCE's Settings
+install -D -m 755 guest/apps/kestrel-window-switcher "$S/usr/libexec/kestrel/kestrel-window-switcher"
+sed 's#^Exec=/opt/kestrel/tools/libexec/#Exec=/usr/libexec/kestrel/#' guest/apps/app.kestrel.WindowSwitcher.desktop > "$S/ws.desktop"
+install -D -m 644 "$S/ws.desktop" "$S/usr/share/applications/app.kestrel.WindowSwitcher.desktop"; rm "$S/ws.desktop"
+install -D -m 644 guest/apps/app.kestrel.WindowSwitcher.svg "$S/usr/share/icons/hicolor/scalable/apps/app.kestrel.WindowSwitcher.svg"
 # the X input method (built in the guest: tools/build-xim.sh)
 install -D -m 755 runtime/out/kestrel-xim "$S/usr/libexec/kestrel/kestrel-xim"
 # the input method of nested Wayland desktops (KWin; built on the host: tools/build-im.sh)

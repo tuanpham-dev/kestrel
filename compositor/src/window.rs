@@ -238,6 +238,30 @@ impl Window {
         }
     }
 
+    /// Whether the window belongs in window lists (the switcher): an X11 window that asks to stay
+    /// out of the taskbar, a utility, splash, dock or desktop window, or an override-redirect
+    /// one does not; every Wayland toplevel does.
+    pub fn listable(&self) -> bool {
+        match &self.kind {
+            Kind::Wayland(_) => true,
+            Kind::X11(x) => x11_listable(x.is_skip_taskbar(), x.window_type(), x.is_override_redirect()),
+        }
+    }
+
+    /// What tells two windows of one application apart from others: the app id (Wayland) or the
+    /// window class (X11), lower-cased; empty when it has neither.
+    pub fn app_key(&self) -> String {
+        self.title_and_app_id().1.to_lowercase()
+    }
+
+    /// The X11 window id, 0 for a Wayland window.
+    pub fn x11_id(&self) -> u32 {
+        match &self.kind {
+            Kind::Wayland(_) => 0,
+            Kind::X11(x) => x.window_id(),
+        }
+    }
+
     #[allow(dead_code)]
     fn _id(&self) -> Option<u32> {
         self.wl_surface().map(|s| s.id().protocol_id())
@@ -247,4 +271,28 @@ impl Window {
 fn next_id() -> u32 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The decision behind [`Window::listable`] for an X11 window.
+pub fn x11_listable(skip_taskbar: bool, ty: Option<smithay::xwayland::xwm::WmWindowType>, override_redirect: bool) -> bool {
+    use smithay::xwayland::xwm::WmWindowType as T;
+    !skip_taskbar && !override_redirect && !matches!(ty, Some(T::Utility | T::Splash | T::Dock | T::Desktop))
+}
+
+#[cfg(test)]
+mod listable_tests {
+    use super::x11_listable;
+    use smithay::xwayland::xwm::WmWindowType as T;
+
+    #[test]
+    fn x11_listable_cases() {
+        assert!(x11_listable(false, None, false));
+        assert!(x11_listable(false, Some(T::Normal), false));
+        assert!(x11_listable(false, Some(T::Dialog), false));
+        assert!(!x11_listable(true, Some(T::Normal), false), "skip-taskbar");
+        assert!(!x11_listable(false, Some(T::Normal), true), "override-redirect");
+        for t in [T::Utility, T::Splash, T::Dock, T::Desktop] {
+            assert!(!x11_listable(false, Some(t), false), "{t:?}");
+        }
+    }
 }

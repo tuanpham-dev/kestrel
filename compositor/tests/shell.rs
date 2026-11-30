@@ -176,10 +176,13 @@ fn alt_tab_cycles_and_alt_f4_closes() {
     send(&srv, InputEvent::Key { code: 56, pressed: true, time: 1 });
     send(&srv, InputEvent::Key { code: 15, pressed: true, time: 2 });
     send(&srv, InputEvent::Key { code: 15, pressed: false, time: 3 });
+    // the window switcher picks a when Alt is let go
+    send(&srv, InputEvent::Key { code: 56, pressed: false, time: 3 });
     c.roundtrip();
     assert_eq!(c.app.keyboard_enter.last(), Some(&a.surface.id().protocol_id()));
     assert!(!c.app.keys.contains(&(15, true)), "the shortcut is not sent to the client");
     // Alt + F4 (62)
+    send(&srv, InputEvent::Key { code: 56, pressed: true, time: 4 });
     send(&srv, InputEvent::Key { code: 62, pressed: true, time: 4 });
     send(&srv, InputEvent::Key { code: 62, pressed: false, time: 5 });
     send(&srv, InputEvent::Key { code: 56, pressed: false, time: 6 });

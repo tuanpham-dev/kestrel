@@ -270,7 +270,7 @@ impl XwmHandler for Kestrel {
             self.close_app_window(id);
             self.windows.remove(i);
             let top = self.next_focus();
-            self.focus(top.as_ref());
+            self.focus_hand_on(top.as_ref());
         }
         if let Some(x) = self.xwayland.as_mut() {
             x.override_redirect.retain(|w| w != &window);

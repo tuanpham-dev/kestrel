@@ -24,6 +24,8 @@ impl Kestrel {
         if self.nested == on {
             return;
         }
+        // a window switch ends as with Esc (a nested desktop has its own)
+        self.switcher_cancel();
         self.nested = on;
         self.update_decoration_modes();
         let surfaces: Vec<_> = self.windows.iter().filter_map(|w| w.wl_surface()).collect();
@@ -35,6 +37,10 @@ impl Kestrel {
     /// The touch shell's session: main windows open maximized.
     pub fn set_touch(&mut self, on: bool) {
         self.touch = on;
+        // pictures of minimised windows are kept for the Touch shell only
+        if !on {
+            self.switcher.kept.clear();
+        }
         self.update_decoration_modes();
     }
 
@@ -42,6 +48,8 @@ impl Kestrel {
         if self.per_app == on {
             return;
         }
+        // a window switch ends as with Esc (app-window mode has none)
+        self.switcher_cancel();
         self.per_app = on;
         self.pending_reopen.clear();
         self.update_decoration_modes();

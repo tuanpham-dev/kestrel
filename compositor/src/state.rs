@@ -92,7 +92,7 @@ pub struct Kestrel {
     /// What the keyboard goes back to when `excl_layer` lets go: the surface focus was asked for
     /// since it took the keyboard, or the one that had it before.
     excl_prev: Option<WlSurface>,
-    backend: Box<dyn Backend>,
+    pub(crate) backend: Box<dyn Backend>,
     pub(crate) dirty: bool,
     /// Shown surfaces whose frame callbacks wait for the next vsync (paced backends).
     frame_pending: Vec<WlSurface>,
@@ -104,7 +104,7 @@ pub struct Kestrel {
     /// Surfaces of the last presented scene and where they were, back to front (hit testing).
     hit: Vec<(WlSurface, Rectangle<i32, Logical>)>,
     /// The last presented scene (screen capture composes from it).
-    last_scene: Scene,
+    pub(crate) last_scene: Scene,
     /// Per-app windows (DeX): each toplevel in its own Android window. Off: one desktop.
     pub per_app: bool,
     /// A per-app window got Android's focus before its surface existed (X11 windows).
@@ -229,6 +229,8 @@ pub struct Kestrel {
     pub(crate) typing_keymap: bool,
     /// Caps Lock and Num Lock as last reported to the app.
     pub(crate) last_locks: Option<(bool, bool)>,
+    /// The window switcher (Alt+Tab) and the windows' recently-used order (switcher.rs).
+    pub(crate) switcher: crate::switcher::Switcher,
 }
 
 /// CLOCK_MONOTONIC in ms truncated to u32: the clock of Android's `eventTime`.
@@ -374,6 +376,7 @@ impl Kestrel {
             layout_name: "us".to_string(),
             typing_keymap: false,
             last_locks: None,
+            switcher: Default::default(),
         };
         k.init_ime();
         k.report_keymap();
@@ -403,6 +406,12 @@ impl Kestrel {
     }
 
     pub fn focus(&mut self, surface: Option<&WlSurface>) {
+        // a switch under way keeps the keyboard from every window until it ends: a window that
+        // maps (or hands the focus on as it closes) only becomes what a cancel goes back to
+        if let Some(sw) = self.switcher.active.as_mut() {
+            sw.pending_focus = surface.cloned();
+            return;
+        }
         // an exclusive layer surface keeps the keyboard: a window that maps (or is raised) under
         // it only becomes what the keyboard returns to
         if let Some(l) = self.excl_layer.clone().filter(|l| l.is_alive()) {
@@ -414,7 +423,8 @@ impl Kestrel {
         self.focus_now(surface);
     }
 
-    fn focus_now(&mut self, surface: Option<&WlSurface>) {
+    pub(crate) fn focus_now(&mut self, surface: Option<&WlSurface>) {
+        self.switcher_note_focus(surface);
         if let Some(kb) = self.seat.get_keyboard() {
             let changed = kb.current_focus().as_ref() != surface;
             // the field that had the Android keyboard loses it with the focus (Smithay's
@@ -437,6 +447,11 @@ impl Kestrel {
         }
         // a pointer lock belongs to the window with the keyboard
         self.update_constraint();
+    }
+
+    /// The exclusive layer surface holding the keyboard, if it is still alive.
+    pub(crate) fn excl_layer_alive(&self) -> Option<&WlSurface> {
+        self.excl_layer.as_ref().filter(|l| l.is_alive())
     }
 
     /// A move or resize may start only while a button or finger that could have asked for it is down.
@@ -647,8 +662,12 @@ impl Kestrel {
         }
         self.dirty = false;
         self.devkit_prime();
-        let mut scene = Scene { layers: Vec::new(), decos: Vec::new(), output_size: self.output_size(), scale: self.scale() };
+        let mut scene = Scene { layers: Vec::new(), decos: Vec::new(), output_size: self.output_size(), scale: self.scale(), keep_decos: self.switcher_active() };
         let mut shown = Vec::new();
+        // a window the switcher shows on top (resolved once: the scene and the bars agree)
+        let raised_id = self.switcher_show().filter(|id| self.windows.iter().any(|w| w.id == *id && w.mapped));
+        // where the switcher's outline goes: under the panels, unless a fullscreen window covers them
+        let mut frame_at = None;
         // the Touch shell's front app wider than the screen is shifted left by the pan
         let (pan_id, pan_x) = self.pan_prepare();
         // back to front: background and bottom layer surfaces, windows, top and overlay layers;
@@ -702,8 +721,12 @@ impl Kestrel {
             add(s, *loc, &mut scene, &mut shown);
         }
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as TState;
-        let ws = self.workspaces.active;
-        let visible: Vec<&Window> = self.windows.iter().filter(|w| w.mapped && !w.minimized && w.workspace == ws).collect();
+        // a window the switcher shows on top: drawn last, even minimised, with its workspace's
+        // windows under it; only the picture changes (no window, focus or workspace state)
+        let raised = raised_id.and_then(|id| self.windows.iter().find(|w| w.id == id));
+        let ws = raised.map(|w| w.workspace).unwrap_or(self.workspaces.active);
+        let mut visible: Vec<&Window> = self.windows.iter().filter(|w| w.mapped && !w.minimized && w.workspace == ws && Some(w.id) != raised.map(|r| r.id)).collect();
+        visible.extend(raised);
         // a fullscreen window on top covers the panels too
         let top_fullscreen = visible.last().map(|w| w.has_state(TState::Fullscreen)).unwrap_or(false);
         let (below, over) = visible.split_at(if top_fullscreen { visible.len() - 1 } else { visible.len() });
@@ -712,6 +735,9 @@ impl Kestrel {
                 let pan = if Some(w.id) == pan_id { pan_x } else { 0 };
                 add(&root, w.loc - w.geometry_offset() - smithay::utils::Point::<i32, Logical>::from((pan, 0)), &mut scene, &mut shown);
             }
+        }
+        if !top_fullscreen {
+            frame_at = Some(scene.layers.len());
         }
         for (_, s, loc) in layers.iter().filter(|l| matches!(l.0, WlrLayer::Top)) {
             add(s, *loc, &mut scene, &mut shown);
@@ -750,16 +776,23 @@ impl Kestrel {
         // to come back, and their clients get no frame callbacks meanwhile (they idle)
         let keep: Vec<bool> = scene.layers.iter().map(|l| self.backend.has_root(l.root)).collect();
         if keep.contains(&false) {
+            frame_at = frame_at.map(|f| f - keep[..f.min(keep.len())].iter().filter(|k| !**k).count());
             let mut it = keep.iter();
             scene.layers.retain(|_| *it.next().unwrap());
             let mut it = keep.iter();
             shown.retain(|_| *it.next().unwrap());
         }
-        // server-side title bars of the one-window desktop
+        // server-side title bars of the one-window desktop (a switch's draw time includes them:
+        // a raised window can bring bars of another workspace)
+        let decos_start = std::time::Instant::now();
         if !self.per_app && !self.nested {
-            scene.decos = self.build_decos(&scene);
+            scene.decos = self.build_decos(&scene, raised_id);
         }
+        // the window switcher's pictures, above every window and panel (but under the pointer)
+        let switcher = self.switcher_decos(&scene, frame_at, decos_start);
+        scene.decos.extend(switcher);
         // the hit list ends here: the cursor never receives input
+        self.switcher.shown_raise = raised_id.is_some();
         self.hit = shown.iter().cloned().zip(scene.layers.iter().map(|l| l.dst)).collect();
         self.hit_roots = scene.layers.iter().map(|l| l.root).collect();
         // per-app windows: Android draws the pointer, a client's cursor surface as a bitmap
@@ -807,6 +840,7 @@ impl Kestrel {
                 key: SYNTH_POINTER_KEY,
                 root: self.input_root,
                 before: scene.layers.len(),
+                order: 0,
                 dst: Rectangle::new(self.pointer_loc.to_i32_round(), size.into()),
                 crop_w: ARROW_W,
                 img: pointer_arrow(),
@@ -817,6 +851,7 @@ impl Kestrel {
         }
         self.backend.present(&scene);
         self.scene_seq += 1;
+        self.switcher_log_draw();
         if self.backend.reports_presentation() {
             // the feedback of the content in this scene is answered when it is on the display
             let mut fbs = Vec::new();
@@ -834,6 +869,8 @@ impl Kestrel {
             }
         }
         self.last_scene = scene.clone();
+        // a switch that just ended: the pointer enters what is under it in this scene
+        self.switcher_repick_after_scene();
         if self.backend.paces_frames() {
             // frame callbacks go out on the display's next vsync after this scene is latched
             for s in &shown {
@@ -901,6 +938,12 @@ impl Kestrel {
     pub(crate) fn nested_window_present(&self) -> bool {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as TState;
         self.windows.iter().any(|w| w.has_state(TState::Fullscreen))
+    }
+
+    /// Forgets what the last scene showed where (input finds nothing until the next scene).
+    pub(crate) fn clear_hit_list(&mut self) {
+        self.hit.clear();
+        self.hit_roots.clear();
     }
 
     pub(crate) fn hit_list(&self) -> Vec<(WlSurface, Rectangle<i32, Logical>)> {
@@ -1144,7 +1187,11 @@ impl Kestrel {
         }
         match want {
             Some(l) => {
-                if self.excl_layer.is_none() {
+                // a switch under way ends (no focus change): the keyboard comes back to what the
+                // switch would have given it back to
+                if let Some(back) = self.switcher_yield() {
+                    self.excl_prev = back;
+                } else if self.excl_layer.is_none() {
                     self.excl_prev = self.seat.get_keyboard().and_then(|k| k.current_focus());
                 }
                 self.excl_layer = Some(l.clone());
@@ -1489,8 +1536,9 @@ impl XdgShellHandler for Kestrel {
             self.close_app_window(id);
         }
         self.windows.retain(|w| !w.is_wayland(&surface));
+        self.switcher_forget_gone();
         let top = self.next_focus();
-        self.focus(top.as_ref());
+        self.focus_hand_on(top.as_ref());
         self.dirty = true;
     }
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1601,7 +1649,7 @@ impl WaylandDndGrabHandler for Kestrel {
 }
 
 impl Kestrel {
-    fn end_drag(&mut self) {
+    pub(crate) fn end_drag(&mut self) {
         self.dnd_icon = None;
         self.touch_dnd = false;
         if self.per_app {

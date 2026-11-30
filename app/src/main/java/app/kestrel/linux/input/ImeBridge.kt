@@ -1055,7 +1055,7 @@ class KestrelView(ctx: Context, private val root: Int) : SurfaceView(ctx) {
         val content = parent as? View ?: this
         when (KeyRow.mode(this)) {
             // zoomed out: all of the picture is in view
-            "zoom" -> { SlideAnim.lift(content).to(0f); return }
+            "zoom" -> { slide(content, 0f, whole = true); return }
             // lifted only as far as the cursor needs (none when the keyboard doesn't cover it); the whole covered height when the cursor isn't known
             "lift" -> {
                 val by = KeyRow.liftBy(this)
@@ -1074,7 +1074,7 @@ class KestrelView(ctx: Context, private val root: Int) : SurfaceView(ctx) {
                     by <= 0f || rect == null -> by.coerceAtLeast(0f)
                     else -> CursorSlide.liftFor(by, rect.top, rect.bottom, content.height.toFloat(), 24 * resources.displayMetrics.density + safeTop, 16 * resources.displayMetrics.density)
                 }
-                SlideAnim.lift(content).to(-shift)
+                slide(content, -shift)
                 return
             }
         }
@@ -1099,7 +1099,32 @@ class KestrelView(ctx: Context, private val root: Int) : SurfaceView(ctx) {
         // of the picture's bottom, but the key row under it still does)
         val open = imeBottom > 0 || KeyRow.shownHeight(this) > 0
         val shift = if (open && rect != null) CursorSlide.shift(rect.top, rect.bottom, visibleBottom, 24 * resources.displayMetrics.density, content.height.toFloat()) else 0f
-        SlideAnim.lift(content).to(-shift)
+        slide(content, -shift)
+    }
+
+    private var shownInset = -1 to -1
+
+    /**
+     * Slides the picture to [y] (0 or less) and tells the compositor which part of the desktop's picture is then out
+     * of view, above the window and under the keyboard and key row (the window switcher is placed in the rest). [whole]:
+     * all of it is in view (zoomed out).
+     */
+    private fun slide(content: View, y: Float, whole: Boolean = false) {
+        SlideAnim.lift(content).to(y)
+        if (root != 0) return
+        var top = 0
+        var bottom = 0
+        if (!whole) {
+            val lift = -y.coerceAtMost(0f)
+            val loc = IntArray(2).also { content.getLocationOnScreen(it) }
+            val contentTop = loc[1] - content.translationY // without the current slide
+            top = lift.toInt()
+            bottom = (contentTop - lift + height - visibleBottomOnScreen()).toInt().coerceAtLeast(0)
+        }
+        if (shownInset != top to bottom) {
+            shownInset = top to bottom
+            app.kestrel.linux.Compositor.setSwitcherInset(top, bottom)
+        }
     }
 
     /** Kestrel's own panel, menu or failure screen is over the picture: the mouse is Android's then (set by the activity). */

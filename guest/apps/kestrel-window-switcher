@@ -1,0 +1,234 @@
+#!/usr/bin/python3
+# The Window Switcher dialog in XFCE's Settings: how Alt+Tab lists and shows windows on Kestrel's
+# desktop. XFCE's own Window Manager Tweaks dialog does not open without xfwm4 running, so this one
+# shows the cycling options in XFCE's wording and stores them where xfwm4 keeps them (xfconf channel
+# xfwm4, /general/cycle_*). Each change applies at once; the switcher's helper (kestrel-switcher)
+# watches the channel. It acts only through `xfconf-query`, started with an argument list.
+#
+# In the Touch shell session minimised windows are always listed and there is no frame or raise:
+# those three options are shown but cannot be changed there. xfconf-query runs without blocking the
+# window; a value that could not be stored is shown back as it was, with the reason. The values are
+# read again whenever the window comes to the front.
+# --selftest checks the parts that need no display and prints "ok".
+
+import os
+import shutil
+import sys
+
+# (property, label, default, xfconf type) in the order XFCE shows them
+OPTIONS = [
+    ("cycle_hidden", "Include hidden (i.e. iconified) windows", True, "bool"),
+    ("cycle_minimized", "Cycle through minimized windows in most recently used order", False, "bool"),
+    ("cycle_workspaces", "Cycle through windows on all workspaces", False, "bool"),
+    ("cycle_apps_only", "Cycle through windows of the same application only once", False, "bool"),
+    ("cycle_tabwin_mode", "Cycle through windows in a list", False, "int"),
+    ("cycle_draw_frame", "Draw frame around selected window while cycling", True, "bool"),
+    ("cycle_raise", "Raise windows while cycling", False, "bool"),
+    ("cycle_preview", "Show windows preview in place of icons when cycling", True, "bool"),
+]
+# options that do nothing in the Touch shell
+NOT_IN_TOUCH = ("cycle_hidden", "cycle_draw_frame", "cycle_raise")
+XFCONF = shutil.which("xfconf-query")
+
+
+def value(raw, default):
+    """An xfconf value as xfconf-query prints it (true/false, or a number), else the default."""
+    if raw is None:
+        return default
+    raw = raw.strip().lower()
+    if raw in ("true", "false"):
+        return raw == "true"
+    try:
+        return int(raw) != 0
+    except ValueError:
+        return default
+
+
+def set_args(name, kind, on):
+    if kind == "int":
+        return ["-c", "xfwm4", "-p", "/general/" + name, "-n", "-t", "int", "-s", "1" if on else "0"]
+    return ["-c", "xfwm4", "-p", "/general/" + name, "-n", "-t", "bool", "-s", "true" if on else "false"]
+
+
+def touch_session(text):
+    """Whether the first lines of the switcher's window list say the Touch shell is on."""
+    lines = text.split("\n")
+    return len(lines) > 1 and lines[0] == "v1" and "touch=1" in lines[1].split(" ")
+
+
+def in_touch_shell():
+    run = os.environ.get("XDG_RUNTIME_DIR") or "/run/kestrel"
+    try:
+        with open(os.path.join(run, "switcher", "windows"), "rb") as f:
+            return touch_session(f.read(256).decode("utf-8", "replace"))
+    except OSError:
+        return False
+
+
+def selftest():
+    assert value(None, True) is True and value("false\n", True) is False and value("true", False) is True
+    assert value("1", False) is True and value("0", True) is False and value("x", True) is True
+    assert set_args("cycle_raise", "bool", True) == ["-c", "xfwm4", "-p", "/general/cycle_raise", "-n", "-t", "bool", "-s", "true"]
+    assert set_args("cycle_tabwin_mode", "int", False)[-3:] == ["int", "-s", "0"]
+    assert touch_session("v1\nscale=2 icon=96 title_w=200 title_h=40 font=26 touch=1\n")
+    assert not touch_session("v1\nscale=2 icon=96 title_w=200 title_h=40 font=26 touch=0\n")
+    assert not touch_session("v2\ntouch=1\n") and not touch_session("")
+    assert [o[2] for o in OPTIONS] == [True, False, False, False, False, True, False, True], "xfwm4's defaults"
+    print("ok")
+
+
+def main(argv):
+    if "--selftest" in argv:
+        selftest()
+        return 0
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    def run(args, done):
+        """Runs xfconf-query with `args` without blocking the window; done(ok, output) on the main loop.
+        It is given up after 5 s."""
+        try:
+            p = Gio.Subprocess.new([XFCONF] + args, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as e:
+            done(False, e.message)
+            return
+        cancel = Gio.Cancellable()
+        timer = GLib.timeout_add_seconds(5, lambda: (cancel.cancel(), p.force_exit(), False)[-1])
+
+        def finished(proc, res):
+            GLib.source_remove(timer)
+            try:
+                _, out, err = proc.communicate_utf8_finish(res)
+                ok = proc.get_successful()
+            except GLib.Error as e:
+                done(False, "xfconf-query did not answer" if cancel.is_cancelled() else e.message)
+                return
+            done(ok, (out or "") if ok else (err or "").strip() or "xfconf-query failed")
+
+        p.communicate_utf8_async(None, cancel, finished)
+
+    def style_checks():
+        """A checked box in the theme's selection colour: GTK 4's own fallback theme draws it barely
+        different from an empty one in its dark variant."""
+        css = (
+            "checkbutton check:checked { background-image: none; background-color: @theme_selected_bg_color;"
+            " border-color: @theme_selected_bg_color; color: @theme_selected_fg_color; }"
+        )
+        provider = Gtk.CssProvider()
+        try:
+            if hasattr(provider, "load_from_string"):
+                provider.load_from_string(css)
+            else:
+                provider.load_from_data(css.encode(), -1)
+        except Exception:
+            return
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="app.kestrel.WindowSwitcher", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+            self.win = None
+            self.checks = {}
+            self.handlers = {}
+            self.error = None
+
+        def do_activate(self):
+            if self.win is None:
+                self.win = self.build()
+                if XFCONF:
+                    # again whenever the window comes back to the front: the values may have been changed elsewhere
+                    self.win.connect("notify::is-active", lambda w, _p: w.is_active() and self.read_all())
+                    self.read_all()
+            self.win.present()
+
+        def set_check(self, name, on):
+            """Shows a value without it counting as a change."""
+            c = self.checks[name]
+            c.handler_block(self.handlers[name])
+            c.set_active(on)
+            c.handler_unblock(self.handlers[name])
+
+        def show_error(self, text):
+            self.error.set_text(text)
+            self.error.set_visible(bool(text))
+
+        def read_all(self):
+            def got(ok, out):
+                values = {}
+                if ok:
+                    for line in out.splitlines():
+                        p, _, v = line.partition(" ")
+                        if p.startswith("/general/"):
+                            values[p[len("/general/"):]] = v
+                # a channel with nothing set yet (or no answer): xfwm4's defaults
+                for name, _label, default, _kind in OPTIONS:
+                    self.set_check(name, value(values.get(name), default))
+            run(["-c", "xfwm4", "-p", "/general", "-l", "-v"], got)
+
+        def toggled(self, check, name, kind):
+            on = check.get_active()
+            check.set_sensitive(False)
+
+            def done(ok, out):
+                check.set_sensitive(not (in_touch_shell() and name in NOT_IN_TOUCH))
+                if ok:
+                    self.show_error("")
+                else:
+                    # not stored: the box shows the value in effect
+                    self.set_check(name, not on)
+                    self.show_error("Could not change the setting: " + out.splitlines()[0][:200] if out else "Could not change the setting.")
+            run(set_args(name, kind, on), done)
+
+        def build(self):
+            win = Gtk.ApplicationWindow(application=self, title="Window Switcher")
+            win.set_default_size(460, -1)
+            style_checks()
+            # a window made larger than asked (the Touch shell fills the screen) keeps its options
+            # together in the middle
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            box.set_size_request(460, -1)
+            for side in ("top", "bottom", "start", "end"):
+                getattr(box, "set_margin_" + side)(18)
+            if not XFCONF:
+                text = Gtk.Label(label="These options are kept in XFCE's settings, which this system does not have.", wrap=True, xalign=0)
+                box.append(text)
+            else:
+                touch = in_touch_shell()
+                head = Gtk.Label(xalign=0)
+                head.set_markup("<b>Cycling</b>")
+                head.set_margin_bottom(6)
+                box.append(head)
+                for name, label, default, kind in OPTIONS:
+                    check = Gtk.CheckButton(label=label)
+                    check.set_active(default)
+                    if touch and name in NOT_IN_TOUCH:
+                        check.set_sensitive(False)
+                        check.set_tooltip_text("Not used in the Touch shell")
+                    self.checks[name] = check
+                    self.handlers[name] = check.connect("toggled", self.toggled, name, kind)
+                    box.append(check)
+                if touch:
+                    note = Gtk.Label(label="The options shown greyed out are not used in the Touch shell.", wrap=True, xalign=0, max_width_chars=60)
+                    note.add_css_class("dim-label")
+                    note.set_margin_top(6)
+                    box.append(note)
+                self.error = Gtk.Label(wrap=True, xalign=0)
+                self.error.add_css_class("error")
+                self.error.set_visible(False)
+                box.append(self.error)
+            close = Gtk.Button(label="Close")
+            close.set_halign(Gtk.Align.END)
+            close.set_margin_top(12)
+            close.connect("clicked", lambda _b: win.close())
+            box.append(close)
+            win.set_child(box)
+            return win
+
+    return App().run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

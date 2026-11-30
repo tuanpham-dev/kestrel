@@ -21,7 +21,7 @@ use wayland_protocols_wlr::screencopy::v1::server::{
 };
 
 use crate::{
-    scene::{BufferKind, Scene},
+    scene::{BufferKind, Layer, Scene},
     state::Kestrel,
 };
 
@@ -85,10 +85,15 @@ pub fn init(dh: &DisplayHandle) {
 }
 
 /// Reads one layer's pixels as B,G,R,A bytes (premultiplied, as Wayland clients draw them) and
-/// gives them to `f(pixels, width, height, stride, has_alpha, swap_rb)`.
-fn with_layer_pixels(kind: &BufferKind, buffer: &WlBuffer, f: &mut dyn FnMut(&[u8], usize, usize, usize, bool, bool)) {
+/// gives them to `f(pixels, width, height, stride, has_alpha, swap_rb)`. `f` is not called when they
+/// cannot be read: a buffer of another kind or format, a dmabuf that does not map or whose GPU work
+/// is not done within a few milliseconds.
+pub(crate) fn with_layer_pixels(kind: &BufferKind, buffer: &WlBuffer, f: &mut dyn FnMut(&[u8], usize, usize, usize, bool, bool)) {
     match kind {
         BufferKind::Shm { width, height, stride, format } => {
+            if !matches!(format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888 | wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888) {
+                return;
+            }
             let (w, h, st) = (*width as usize, *height as usize, *stride as usize);
             let alpha = matches!(format, wl_shm::Format::Argb8888 | wl_shm::Format::Abgr8888);
             let swap = matches!(format, wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888);
@@ -101,39 +106,81 @@ fn with_layer_pixels(kind: &BufferKind, buffer: &WlBuffer, f: &mut dyn FnMut(&[u
             });
         }
         BufferKind::Dmabuf(d) => {
+            let code = d.format().code;
+            if !matches!(code, Fourcc::Argb8888 | Fourcc::Xrgb8888 | Fourcc::Abgr8888 | Fourcc::Xbgr8888) {
+                return;
+            }
             let (w, h) = (d.size().w as usize, d.size().h as usize);
             let st = d.strides().next().unwrap_or(0) as usize;
             let off = d.offsets().next().unwrap_or(0) as usize;
             let Some(fd) = d.handles().next() else { return };
-            let size = unsafe { libc::lseek(fd.as_fd().as_raw_fd(), 0, libc::SEEK_END) };
+            let raw = fd.as_fd().as_raw_fd();
+            let size = unsafe { libc::lseek(raw, 0, libc::SEEK_END) };
             if h == 0 || st < w * 4 || size < 0 || off + st * (h - 1) + w * 4 > size as usize {
                 return;
             }
             let len = size as usize;
-            let m = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd.as_fd().as_raw_fd(), 0) };
+            let m = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, raw, 0) };
             if m == libc::MAP_FAILED {
                 return;
             }
-            let code = d.format().code;
-            let px = unsafe { std::slice::from_raw_parts((m as *const u8).add(off), len - off) };
-            f(px, w, h, st, matches!(code, Fourcc::Argb8888 | Fourcc::Abgr8888), matches!(code, Fourcc::Abgr8888 | Fourcc::Xbgr8888));
+            // the client's GPU may still be writing it: wait a little, then read inside the
+            // kernel's CPU-access bracket
+            if crate::dmabuf_cpu::wait_ready(raw, 4) {
+                crate::dmabuf_cpu::sync(raw, crate::dmabuf_cpu::READ_START);
+                let px = unsafe { std::slice::from_raw_parts((m as *const u8).add(off), len - off) };
+                f(px, w, h, st, matches!(code, Fourcc::Argb8888 | Fourcc::Abgr8888), matches!(code, Fourcc::Abgr8888 | Fourcc::Xbgr8888));
+                crate::dmabuf_cpu::sync(raw, crate::dmabuf_cpu::READ_END);
+            }
             unsafe { libc::munmap(m, len) };
         }
         BufferKind::Other => {}
     }
 }
 
+/// Reads one layer's pixels from its client's buffer ([`with_layer_pixels`]).
+pub(crate) fn read_client(layer: &Layer, f: &mut dyn FnMut(&[u8], usize, usize, usize, bool, bool)) {
+    with_layer_pixels(&layer.kind, &layer.buffer, f)
+}
+
+/// What [`compose_with`] could read.
+pub struct Composed {
+    /// Per layer of the scene: its pixels were read.
+    pub read: Vec<bool>,
+    /// Pixels of the region some read layer covers (counted only when asked for).
+    pub covered: usize,
+}
+
 /// Composes `scene` into `out` (B,G,R,X bytes, `stride` per row), the output region at
 /// (`rx`, `ry`) of size `w`×`h` in output pixels.
 pub fn compose(scene: &Scene, out: &mut [u8], rx: i32, ry: i32, w: i32, h: i32, stride: usize) {
+    compose_with(scene, out, (rx, ry, w, h), stride, false, &mut |l, f| read_client(l, f));
+}
+
+/// Samples per axis at most where a layer is shrunk more than 2:1 (reading costs grow with the
+/// square of it).
+const SPREAD_MAX: f64 = 2.0;
+
+/// As [`compose`], each layer's pixels given by `read(layer, f)` (which calls `f` as
+/// [`with_layer_pixels`] does, or not at all). Layers whose buffer is rotated or flipped are not
+/// read. Where a layer is shrunk more than 2:1 each pixel is the average of samples spread over
+/// its part of the layer (less shimmering text); else the nearest pixel. `covered`: count the
+/// region's pixels some read layer covers.
+pub fn compose_with(scene: &Scene, out: &mut [u8], (rx, ry, w, h): (i32, i32, i32, i32), stride: usize, covered: bool, read: &mut dyn FnMut(&Layer, &mut dyn FnMut(&[u8], usize, usize, usize, bool, bool))) -> Composed {
+    use smithay::reexports::wayland_server::protocol::wl_output::Transform;
     for row in out.chunks_mut(stride).take(h as usize) {
         for p in row[..w as usize * 4].chunks_exact_mut(4) {
             p.copy_from_slice(&[0, 0, 0, 255]);
         }
     }
+    let mut done = Composed { read: vec![false; scene.layers.len()], covered: 0 };
+    let mut cov = if covered { vec![false; (w.max(0) * h.max(0)) as usize] } else { Vec::new() };
     let k = scene.scale;
     // the desktop only: per-app windows' layers are in their own Android windows' coordinates
-    for layer in scene.layers.iter().filter(|l| l.root == 0) {
+    for (li, layer) in scene.layers.iter().enumerate().filter(|(_, l)| l.root == 0) {
+        if layer.transform != Transform::Normal {
+            continue;
+        }
         // destination rectangle in output pixels, then relative to the region
         let x0 = (layer.dst.loc.x as f64 * k).round() as i32 - rx;
         let y0 = (layer.dst.loc.y as f64 * k).round() as i32 - ry;
@@ -142,7 +189,8 @@ pub fn compose(scene: &Scene, out: &mut [u8], rx: i32, ry: i32, w: i32, h: i32, 
         if x1 <= 0 || y1 <= 0 || x0 >= w || y0 >= h || x1 <= x0 || y1 <= y0 {
             continue;
         }
-        with_layer_pixels(&layer.kind, &layer.buffer, &mut |px, bw, bh, bst, alpha, swap| {
+        read(layer, &mut |px, bw, bh, bst, alpha, swap| {
+            done.read[li] = true;
             // viewport source crop (surface-local logical → buffer pixels)
             let (sx, sy, sw, sh) = match layer.src {
                 Some(r) => {
@@ -152,35 +200,67 @@ pub fn compose(scene: &Scene, out: &mut [u8], rx: i32, ry: i32, w: i32, h: i32, 
                 None => (0.0, 0.0, bw as f64, bh as f64),
             };
             let (dw, dh) = ((x1 - x0) as f64, (y1 - y0) as f64);
+            // the buffer pixels each output column and row samples: the nearest one, or a few
+            // spread over its part of the buffer when shrinking more than 2:1
+            let spread = |ratio: f64| if ratio > 2.0 { ratio.ceil().min(SPREAD_MAX) as usize } else { 1 };
+            let (nx, ny) = (spread(sw / dw), spread(sh / dh));
+            let samples = |o: i32, o0: i32, n: usize, s0: f64, sl: f64, dl: f64, lim: usize| -> Vec<usize> {
+                if n == 1 {
+                    let b = (s0 + (o - o0) as f64 * sl / dl) as usize;
+                    return if b < lim { vec![b] } else { Vec::new() };
+                }
+                (0..n).map(|j| (s0 + ((o - o0) as f64 + (j as f64 + 0.5) / n as f64) * sl / dl) as usize).filter(|b| *b < lim).collect()
+            };
+            let cols: Vec<Vec<usize>> = (x0.max(0)..x1.min(w)).map(|ox| samples(ox, x0, nx, sx, sw, dw, bw)).collect();
             for oy in y0.max(0)..y1.min(h) {
-                let by = (sy + (oy - y0) as f64 * sh / dh) as usize;
-                if by >= bh {
+                let rows = samples(oy, y0, ny, sy, sh, dh, bh);
+                if rows.is_empty() {
                     continue;
                 }
                 let orow = &mut out[oy as usize * stride..];
-                for ox in x0.max(0)..x1.min(w) {
-                    let bx = (sx + (ox - x0) as f64 * sw / dw) as usize;
-                    if bx >= bw {
+                for (ci, ox) in (x0.max(0)..x1.min(w)).enumerate() {
+                    let cs = &cols[ci];
+                    if cs.is_empty() {
                         continue;
                     }
-                    let s = &px[by * bst + bx * 4..by * bst + bx * 4 + 4];
-                    let (b, g, r) = if swap { (s[2], s[1], s[0]) } else { (s[0], s[1], s[2]) };
+                    let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
+                    for by in &rows {
+                        let r = &px[by * bst..];
+                        for bx in cs {
+                            let s = &r[bx * 4..bx * 4 + 4];
+                            sb += s[0] as u32;
+                            sg += s[1] as u32;
+                            sr += s[2] as u32;
+                            sa += if alpha { s[3] as u32 } else { 255 };
+                        }
+                    }
+                    let n = (rows.len() * cs.len()) as u32;
+                    let (b, g, r, a) = ((sb / n) as u8, (sg / n) as u8, (sr / n) as u8, (sa / n) as u8);
+                    let (b, r) = if swap { (r, b) } else { (b, r) };
                     let d = &mut orow[ox as usize * 4..ox as usize * 4 + 4];
-                    if !alpha || layer.opaque || s[3] == 255 {
+                    if !alpha || layer.opaque || a == 255 {
                         d[0] = b;
                         d[1] = g;
                         d[2] = r;
                     } else {
-                        let ia = 255 - s[3] as u32;
+                        let ia = 255 - a as u32;
                         d[0] = (b as u32 + d[0] as u32 * ia / 255).min(255) as u8;
                         d[1] = (g as u32 + d[1] as u32 * ia / 255).min(255) as u8;
                         d[2] = (r as u32 + d[2] as u32 * ia / 255).min(255) as u8;
                     }
                     d[3] = 255;
+                    if covered {
+                        let c = &mut cov[(oy * w + ox) as usize];
+                        if !*c {
+                            *c = true;
+                            done.covered += 1;
+                        }
+                    }
                 }
             }
         });
     }
+    done
 }
 
 impl GlobalDispatch2<ZwlrScreencopyManagerV1, Kestrel> for ManagerGlobal {

@@ -7,8 +7,9 @@
 #     lib/libkestrel-root.so           root mode's preload
 #     libexec/                         kestrel-launchd, kestrel-desktopd, kestrel-shell, kestrel-plasma, kestrel-gnome,
 #                                      kestrel-icon-cache, kestrel-postponed (the shorter install, kestrel-desktopd's speed_setup), kestrel-shortcuts,
+#                                      kestrel-switcher (the window switcher's helper),
 #                                      kestrel-im, kestrel-xim, kestrel-notifyd, kestrel-nested-recv, kestrel-bwrap and kestrel-bwrap.py (Flatpak's bwrap),
-#                                      kestrel-install-apps (the Install apps window, guest/apps)
+#                                      kestrel-install-apps (the Install apps window, guest/apps), kestrel-window-switcher (its options)
 #     bin/                             every program of guest/tools/bin (kestrel-app, kestrel-browser, kestrel-account), kestrel-open
 #     x11/bin/                         xfce4-keyboard-settings, xfce4-mouse-settings: the system's dialogs on Kestrel's X display
 #     handlers/applications/           the link handler's launcher (kestrel-open.desktop) and the Install apps entry
@@ -56,7 +57,7 @@ install -D -m 755 runtime/out/kestrel-init "$B/sbin/kestrel-init"
 install -D -m 755 runtime/out/libkestrel-root.so "$B/lib/libkestrel-root.so"
 # GNOME's devkit viewer without its 480x480 minimum size (kestrel-gnome preloads it)
 aarch64-linux-gnu-gcc -O2 -Wall -Werror -shared -fPIC -o "$B/lib/libkestrel-devkit-min.so" guest/gnome/kestrel-devkit-min.c -ldl
-for f in kestrel-launchd kestrel-desktopd kestrel-plasma kestrel-gnome kestrel-icon-cache kestrel-postponed kestrel-bwrap kestrel-shortcuts; do install -D -m 755 "guest/session/bin/$f" "$B/libexec/$f"; done
+for f in kestrel-launchd kestrel-desktopd kestrel-plasma kestrel-gnome kestrel-icon-cache kestrel-postponed kestrel-bwrap kestrel-shortcuts kestrel-switcher; do install -D -m 755 "guest/session/bin/$f" "$B/libexec/$f"; done
 install -D -m 644 guest/session/bin/kestrel-bwrap.py "$B/libexec/kestrel-bwrap.py"   # run by kestrel-bwrap (python3 -I)
 install -D -m 755 guest/shell/kestrel-shell "$B/libexec/kestrel-shell"
 install -D -m 755 runtime/out/kestrel-im "$B/libexec/kestrel-im"
@@ -93,6 +94,10 @@ install -D -m 644 "$B/handlers.tmp" "$B/handlers/applications/kestrel-open.deskt
 install -D -m 755 guest/apps/kestrel-install-apps "$B/libexec/kestrel-install-apps"
 install -D -m 644 guest/apps/app.kestrel.InstallApps.desktop "$B/handlers/applications/app.kestrel.InstallApps.desktop"
 install -D -m 644 guest/apps/app.kestrel.InstallApps.svg "$B/handlers/icons/hicolor/scalable/apps/app.kestrel.InstallApps.svg"
+# XFCE's Settings entry for the window switcher's options (kestrel-window-switcher)
+install -D -m 755 guest/apps/kestrel-window-switcher "$B/libexec/kestrel-window-switcher"
+install -D -m 644 guest/apps/app.kestrel.WindowSwitcher.desktop "$B/handlers/applications/app.kestrel.WindowSwitcher.desktop"
+install -D -m 644 guest/apps/app.kestrel.WindowSwitcher.svg "$B/handlers/icons/hicolor/scalable/apps/app.kestrel.WindowSwitcher.svg"
 install -D -m 644 guest/open/mimeapps.list "$B/etc/xdg/mimeapps.list"
 install -D -m 644 guest/session/share/desktop-sets.tsv "$B/share/desktop-sets.tsv"
 # Kestrel's built-in app list (data 644, the tree kept: keys/ is in it): sourced and read, never run from here. share/apps is the

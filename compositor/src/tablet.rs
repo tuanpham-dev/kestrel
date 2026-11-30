@@ -50,6 +50,9 @@ pub struct PenState {
     emulating: bool,
     /// The pointer button an emulated press holds (released with the same).
     emu_button: Option<u32>,
+    /// A stroke the window switcher took (the tip went down during a switch, or was down when
+    /// it started): nothing of it reaches a window until the tip lifts.
+    switcher_stroke: bool,
 }
 
 type Tool = TabletToolHandle<Kestrel>;
@@ -94,6 +97,24 @@ impl Kestrel {
         s.x /= k;
         s.y /= k;
         self.input_root = root;
+        // during a window switch the pen is the switcher's: the tip landing on a tile picks
+        // it, anywhere else ends the switch as Esc does; no window hears of it
+        if self.switcher_active() || self.pen.switcher_stroke {
+            let loc: Point<f64, Logical> = (s.x, s.y).into();
+            if s.touching && !self.pen.switcher_stroke {
+                self.pen.switcher_stroke = true;
+                match self.switcher_tile_at(loc) {
+                    Some(id) => self.switcher_pick(id),
+                    None => self.switcher_cancel(),
+                }
+            } else if !s.touching {
+                self.pen.switcher_stroke = false;
+            }
+            // to the windows the pen is out of range: its next event after the switch comes in afresh
+            self.pen.last = Stylus::default();
+            self.pen.emulating = false;
+            return;
+        }
         let (tablet, tip, eraser) = self.pen_tools();
         let mut last = self.pen.last;
         let time = InputTime::from_millis(s.time);
@@ -162,6 +183,34 @@ impl Kestrel {
         }
         tool.frame(self, time);
         self.pen.last = s;
+    }
+
+    /// A window switch starts: the pen leaves the window it was over (lifted, its button let
+    /// go, out of range), and a stroke under way is the switcher's until the tip lifts.
+    pub(crate) fn pen_leave_for_switch(&mut self, time: u32) {
+        let last = self.pen.last;
+        let time = InputTime::from_millis(time);
+        if self.pen.emulating {
+            if let Some(button) = self.pen.emu_button.take() {
+                let ptr = self.seat.get_pointer().unwrap();
+                ptr.button(self, &PointerButtonEvent { button, state: ButtonState::Released, serial: SERIAL_COUNTER.next_serial(), time });
+                ptr.frame(self);
+            }
+        } else if last.near {
+            let (_, tip, eraser) = self.pen_tools();
+            let tool = if last.eraser { eraser } else { tip };
+            if last.touching {
+                tool.up(self, &UpEvent { serial: SERIAL_COUNTER.next_serial(), time });
+            }
+            if last.button {
+                tool.button(self, &ButtonEvent { serial: SERIAL_COUNTER.next_serial(), button: BTN_STYLUS, state: ButtonState::Released, time });
+            }
+            tool.proximity_out(self, &ProximityOutEvent { serial: SERIAL_COUNTER.next_serial(), time });
+            tool.frame(self, time);
+        }
+        self.pen.switcher_stroke = last.touching;
+        self.pen.last = Stylus::default();
+        self.pen.emulating = false;
     }
 
     /// Raises and focuses the window of `surface` (a pen press, as a click).

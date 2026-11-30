@@ -61,36 +61,11 @@ fn dmabuf_read_fence(dmabuf: RawFd) -> RawFd {
     }
 }
 
-const DMA_BUF_SYNC_START: u64 = 1; // DMA_BUF_SYNC_READ | START
-const DMA_BUF_SYNC_END: u64 = 1 | 4; // DMA_BUF_SYNC_READ | END
+use crate::dmabuf_cpu::{sync as dmabuf_sync, READ_END as DMA_BUF_SYNC_END, READ_START as DMA_BUF_SYNC_START};
 
-/// `DMA_BUF_IOCTL_SYNC`: brackets a CPU read of a dmabuf (cache invalidation for the GPU's writes).
-fn dmabuf_sync(dmabuf: RawFd, flags: u64) {
-    // _IOW('b', 0, u64)
-    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
-    let f = flags;
-    unsafe { libc::ioctl(dmabuf, DMA_BUF_IOCTL_SYNC as _, &f as *const u64) };
-}
-
-/// Without sync-file export: waits (at most 8 ms: a stuck client must not stall the compositor) for the
-/// implicit fences on the dmabuf (`poll` for POLLIN is ready when the writers are done). Counts the
-/// buffers that were not ready, which shows whether the kernel keeps fences on them at all.
+/// Without sync-file export: waits at most 8 ms for the GPU work still writing the dmabuf.
 fn wait_implicit(dmabuf: RawFd) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static CHECKED: AtomicU64 = AtomicU64::new(0);
-    static BUSY: AtomicU64 = AtomicU64::new(0);
-    let mut p = libc::pollfd { fd: dmabuf, events: libc::POLLIN, revents: 0 };
-    let n = unsafe { libc::poll(&mut p, 1, 0) };
-    let c = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n == 0 {
-        let b = BUSY.fetch_add(1, Ordering::Relaxed) + 1;
-        if b == 1 || b % 200 == 0 {
-            log::info!("dmabuf implicit fence: {b} of {c} buffers were still being written");
-        }
-        unsafe { libc::poll(&mut p, 1, 8) };
-    } else if c % 2000 == 0 {
-        log::info!("dmabuf implicit fence: {} of {c} buffers were still being written", BUSY.load(Ordering::Relaxed));
-    }
+    crate::dmabuf_cpu::wait_ready(dmabuf, 8);
 }
 
 use std::{
@@ -229,7 +204,7 @@ struct DecoSurf {
     root: u32,
     /// The image shown (`DecoImage::id`).
     image: u64,
-    /// Geometry and z-order last set.
+    /// Geometry and z-order last set (None: hidden, or not set yet).
     props: Option<([i32; 8], i32)>,
 }
 
@@ -420,7 +395,9 @@ impl AndroidBackend {
             }
         };
         if s.ring[i].is_none() {
+            // read back rarely: the window switcher's pictures of copied windows
             let usage = ndk_sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0
+                | ndk_sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_RARELY.0
                 | ndk_sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE.0
                 | ndk_sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY.0;
             // 5 = B8G8R8A8: wl_shm's ARGB8888 byte order, so no swizzle
@@ -654,6 +631,28 @@ impl Backend for AndroidBackend {
         crate::android::host_window_event(ev);
     }
 
+    fn read_copy(&mut self, surface: &ObjectId, f: &mut dyn FnMut(&[u8], usize, usize, usize)) -> Option<bool> {
+        // a surface never shown has no pixels here, and its client's buffer may be released
+        let Some(s) = self.surfaces.get(surface) else { return Some(false) };
+        let i = match &s.shown {
+            // a client's buffer shown directly: held until the next one replaces it
+            Some(Shown::Client(..)) => return None,
+            Some(Shown::Slot(i)) => *i,
+            None => return Some(false),
+        };
+        let Some(b) = s.ring.get(i).and_then(|b| b.as_ref()).filter(|b| b.width > 0 && b.height > 0) else { return Some(false) };
+        let mut src: *mut c_void = ptr::null_mut();
+        let usage = ndk_sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_RARELY.0 as u64;
+        if unsafe { ndk_sys::AHardwareBuffer_lock(b.ahb.0, usage, -1, ptr::null(), &mut src) } != 0 || src.is_null() {
+            return Some(false);
+        }
+        let stride = b.stride_px as usize * 4;
+        let len = stride * (b.height as usize - 1) + b.width as usize * 4;
+        f(unsafe { std::slice::from_raw_parts(src as *const u8, len) }, b.width as usize, b.height as usize, stride);
+        unsafe { ndk_sys::AHardwareBuffer_unlock(b.ahb.0, ptr::null_mut()) };
+        Some(true)
+    }
+
     fn present(&mut self, scene: &Scene) {
         self.presented += 1;
         crate::android::PRESENTED.store(self.presented, std::sync::atomic::Ordering::Relaxed);
@@ -835,7 +834,7 @@ impl Backend for AndroidBackend {
             // only what changed since the last scene (visibility is handled above)
             let geo_ok = bw > 0 && bh > 0 && dst.right > dst.left && dst.bottom > dst.top && src.right > src.left && src.bottom > src.top;
             let geo = if geo_ok { [src.left, src.top, src.right, src.bottom, dst.left, dst.top, dst.right, dst.bottom] } else { [0; 8] };
-            let props = (geo, z as i32 * 2 + 1, layer.opaque);
+            let props = (geo, z as i32 * 4 + 3, layer.opaque);
             let s = self.surfaces.get_mut(&layer.surface).unwrap();
             let old = s.props.replace(props);
             unsafe {
@@ -850,8 +849,8 @@ impl Backend for AndroidBackend {
                     sys::ASurfaceTransaction_setScale(t, sc, sx, sy);
                     sys::ASurfaceTransaction_setPosition(t, sc, (dst.left as f32 - src.left as f32 * sx).round() as i32, (dst.top as f32 - src.top as f32 * sy).round() as i32);
                 }
-                if old.map(|o| o.1) != Some(z as i32 * 2 + 1) {
-                    sys::ASurfaceTransaction_setZOrder(t, sc, z as i32 * 2 + 1);
+                if old.map(|o| o.1) != Some(z as i32 * 4 + 3) {
+                    sys::ASurfaceTransaction_setZOrder(t, sc, z as i32 * 4 + 3);
                 }
                 if old.map(|o| o.2) != Some(layer.opaque) {
                     sys::ASurfaceTransaction_setBufferTransparency(t, sc, if layer.opaque { sys::TRANSPARENCY_OPAQUE } else { sys::TRANSPARENCY_TRANSLUCENT });
@@ -868,9 +867,18 @@ impl Backend for AndroidBackend {
             }
         }
 
-        // compositor-drawn bars, each just under the first layer of its window
+        // compositor-drawn bitmaps, each just under layer `before` (a bar: the first layer of its
+        // window), those with the same `before` by `order`: Z 4n + order under layer n's 4n + 3
         let gone: Vec<u32> = self.decos.keys().filter(|k| !scene.decos.iter().any(|d| d.key == **k)).copied().collect();
         for key in gone {
+            if scene.keep_decos {
+                // hidden with its picture kept: shown again with no new surface or upload
+                let d = self.decos.get_mut(&key).unwrap();
+                if d.props.take().is_some() {
+                    unsafe { sys::ASurfaceTransaction_setVisibility(t, d.sc, sys::VISIBILITY_HIDE) };
+                }
+                continue;
+            }
             let d = self.decos.remove(&key).unwrap();
             unsafe { sys::ASurfaceTransaction_reparent(t, d.sc, ptr::null_mut()) };
             dead.push(d.sc);
@@ -897,7 +905,7 @@ impl Backend for AndroidBackend {
             let dst = ndk_sys::ARect { left: px(d.dst.loc.x), top: px(d.dst.loc.y), right: px(d.dst.loc.x + d.dst.size.w), bottom: px(d.dst.loc.y + d.dst.size.h) };
             let src = ndk_sys::ARect { left: 0, top: 0, right: d.crop_w as i32, bottom: d.img.h as i32 };
             let geo = [src.left, src.top, src.right, src.bottom, dst.left, dst.top, dst.right, dst.bottom];
-            let z = d.before as i32 * 2;
+            let z = d.before as i32 * 4 + d.order.min(2) as i32;
             let old = entry.props.replace((geo, z));
             unsafe {
                 if old.map(|o| o.0) != Some(geo) {
