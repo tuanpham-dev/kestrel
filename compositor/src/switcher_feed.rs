@@ -344,6 +344,8 @@ pub struct Feed {
     /// Whether the helper held `wake` open at the last look, and a wake line is still owed.
     was_alive: bool,
     wake_owed: bool,
+    /// Window id -> its own icon made a picture (for windows the session found no icon for).
+    own: std::sync::Mutex<HashMap<u32, Arc<Pic>>>,
 }
 
 /// The window list without its titles (a change of only these is held back).
@@ -383,6 +385,29 @@ impl Feed {
     /// Window `id`'s picture of `kind`, as the helper last gave it.
     pub fn pic(&self, kind: u8, id: u32) -> Option<Arc<Pic>> {
         self.pics.get(&(kind, id)).map(|p| p.1.clone())
+    }
+
+    /// The icon a tile of window `id` shows at `side` pixels: the session's (`helper`, already
+    /// checked against the window), else the one the window gave itself (made a picture once per
+    /// icon and side). The session's wins: its icon is the one the desktop shows for that app,
+    /// and a missing one is how the session says it has none.
+    pub fn tile_icon(&self, id: u32, helper: Option<Arc<Pic>>, own: Option<&crate::window::OwnIcon>, side: u32) -> Option<Arc<Pic>> {
+        if helper.is_some() {
+            return helper;
+        }
+        let own = own?;
+        let mut cache = self.own.lock().unwrap();
+        let tag = fnv1a(&[own.hash.to_le_bytes(), side.max(1).to_le_bytes()].concat());
+        if let Some(p) = cache.get(&id).filter(|p| p.tag == tag) {
+            return Some(p.clone());
+        }
+        // windows that went no longer keep theirs (a few at most: one per window shown)
+        if cache.len() >= MAX_WINDOWS {
+            cache.clear();
+        }
+        let p = Arc::new(crate::switcher_draw::own_icon_pic(own, side));
+        cache.insert(id, p.clone());
+        Some(p)
     }
 
     /// Whether a helper holds `wake` open (it reads what is written there).
@@ -766,5 +791,26 @@ mod tests {
         let many: Vec<Entry> = (0..1000).map(|i| Entry { id: i, ..long.clone() }).collect();
         let t = windows_text(&s, &many);
         assert!(t.len() <= MAX_WINDOWS_FILE && t.lines().count() <= MAX_WINDOWS + 2);
+    }
+    #[test]
+    fn own_icon_only_where_the_session_has_none() {
+        let f = Feed::default();
+        let rgba = [10u8, 20, 30, 255].repeat(4);
+        let own = crate::window::OwnIcon { w: 2, h: 2, rgba: rgba.clone(), hash: fnv1a(&rgba) };
+        let helper = Arc::new(Pic { w: 48, h: 48, tag: 5, px: vec![0; 48 * 48 * 4] });
+        // the session's icon wins
+        assert_eq!(f.tile_icon(1, Some(helper.clone()), Some(&own), 48), Some(helper));
+        // none from the session: the window's own, made once
+        let a = f.tile_icon(1, None, Some(&own), 48).unwrap();
+        assert_eq!((a.w, a.h, &a.px[..4]), (48, 48, &[30u8, 20, 10, 255][..]));
+        assert!(Arc::ptr_eq(&a, &f.tile_icon(1, None, Some(&own), 48).unwrap()));
+        // a changed icon or size is made again
+        let rgba2 = [1u8, 2, 3, 255].repeat(4);
+        let own2 = crate::window::OwnIcon { w: 2, h: 2, rgba: rgba2.clone(), hash: fnv1a(&rgba2) };
+        let b = f.tile_icon(1, None, Some(&own2), 48).unwrap();
+        assert_ne!(a.tag, b.tag);
+        assert_eq!(f.tile_icon(1, None, Some(&own2), 40).unwrap().w, 40);
+        // neither: the lettered tile
+        assert_eq!(f.tile_icon(2, None, None, 48), None);
     }
 }

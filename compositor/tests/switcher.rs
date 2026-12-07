@@ -828,6 +828,41 @@ fn an_exclusive_layer_mapping_during_a_switch_ends_it_and_takes_the_keyboard() {
 }
 
 #[test]
+fn a_switch_over_a_fullscreen_window_with_a_covered_exclusive_overlay_carries_on() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    srv.run(|k| k.set_switcher_options(Options { raise: true, ..Default::default() }));
+    let (t, _) = windows(&srv, &mut c, 2);
+    // the window on top goes fullscreen; an overlay surface asking for the keyboard maps under it
+    t[1].toplevel.set_fullscreen(None);
+    c.roundtrip();
+    c.follow_configure(&t[1], (0, 0));
+    let ls = exclusive_layer(&mut c);
+    render(&srv);
+    c.roundtrip();
+    assert_eq!(c.app.keyboard_enter.last(), Some(&sid(&t[1])));
+    // a held switch shows the other (not fullscreen) window raised: the overlay is drawn again,
+    // but the keyboard stays where it was and the switch goes on
+    key(&srv, ALT, true, 1);
+    tap(&srv, TAB, 1);
+    tick(&srv, 200);
+    render(&srv);
+    assert!(query(&srv, |k| !k.overlay_under_fullscreen()), "the preview uncovers the overlay");
+    assert!(state(&srv).is_some(), "the switch is still on");
+    c.roundtrip();
+    assert_ne!(c.app.keyboard_enter.last(), Some(&ls.id().protocol_id()));
+    // let go: the picked window is on top and gets the keyboard; with no fullscreen window over
+    // it the overlay surface then takes it, as it would without a switch
+    key(&srv, ALT, false, 2);
+    render(&srv);
+    c.roundtrip();
+    assert!(state(&srv).is_none());
+    assert!(c.app.keyboard_enter.contains(&sid(&t[0])), "the picked window got the keyboard");
+    assert_eq!(c.app.keyboard_enter.last(), Some(&ls.id().protocol_id()));
+    no_switch_keys(&c);
+}
+
+#[test]
 fn app_window_mode_keeps_alt_tab_as_it_was() {
     let srv = TestServer::start();
     let mut c = srv.connect();

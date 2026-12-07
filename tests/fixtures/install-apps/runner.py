@@ -178,9 +178,40 @@ def build(Gtk, GLib, Graphene, walk, to_int):
                         return False, "accessible label of %s is %r, want %r" % (name, have, want)
                 return False, "no widget named %s" % name
             if cmd == "expect-min-height":
-                least = to_int(rest, 44)
-                small = [(w.get_name(), h) for r in [win] + app.dialogs for w in self.buttons(r) for h in [round(w.compute_bounds(w)[1].get_height())] if h < least]  # the whole widget: get_height() leaves out the theme's margin
+                least = to_int(rest, 36)
+
+                def floor(w):
+                    """The least height of W: the title bar's window buttons 30 px, the category chips 28 px (both smaller on
+                    purpose), every other control the given height."""
+                    p = w.get_parent()
+                    if p is not None and type(p).__name__ == "WindowControls":
+                        return min(least, 30)
+                    return min(least, 28) if w.get_name().startswith("chip-") else least
+                small = [(w.get_name() or type(w).__name__, h) for r in [win] + app.dialogs for w in self.buttons(r)
+                         for h in [round(w.compute_bounds(w)[1].get_height())]
+                         if h < floor(w)]  # the whole widget: get_height() leaves out the theme's margin
                 return (True, "") if not small else (False, "controls under %d px: %s" % (least, small[:5]))
+            if cmd == "expect-design-sizes":  # the windows' sizes: title bar 34, its window buttons 40 x 30, chips 28, buttons 36
+                def size(w):
+                    b = w.compute_bounds(w)[1]
+                    return round(b.get_width()), round(b.get_height())
+                wrong = []
+                for r in [win] + app.dialogs:
+                    for w in walk(r):
+                        kind = type(w).__name__
+                        if not w.get_mapped():
+                            continue
+                        if kind == "HeaderBar" and size(w)[1] != 34:
+                            wrong.append(("title bar", size(w)))
+                        elif isinstance(w, Gtk.Button) and type(w.get_parent()).__name__ == "WindowControls":
+                            if size(w) != (40, 30):
+                                wrong.append(("window button", size(w)))
+                        elif isinstance(w, Gtk.Button) and w.get_name().startswith("chip-"):
+                            if size(w)[1] != 28:
+                                wrong.append((w.get_name(), size(w)))
+                        elif isinstance(w, Gtk.Button) and size(w)[1] != 36:
+                            wrong.append((w.get_name() or kind, size(w)))
+                return (True, "") if not wrong else (False, "sizes: %s" % wrong[:6])
             if cmd == "expect-narrow":
                 return (True, "") if str(win.narrow).lower() == rest else (False, "narrow is %s (width %d)" % (win.narrow, win.get_width()))
             if cmd == "expect-width-le":
@@ -251,6 +282,20 @@ def build(Gtk, GLib, Graphene, walk, to_int):
                 if not win.msgbox.get_visible() or not b.get_sensitive():
                     return False, "message button %r is not usable" % q
                 b.emit("clicked")
+                return True, ""
+            if cmd == "expect-chip":  # the chip that is on
+                on = [n for n, b in win.chips.items() if b.get_active()]
+                return (True, "") if on == [q] and model.chip == q else (False, "chip on: %s (model %s), want %s" % (on, model.chip, q))
+            if cmd == "expect-in-view":  # ID: the whole row is inside the list's visible part
+                w = win.rw.get(q)
+                if w is None or not w.row.get_mapped():
+                    return False, "row %s is not shown" % q
+                ok, b = w.row.compute_bounds(win.scroll)
+                if ok and b.get_y() >= -1 and b.get_y() + b.get_height() <= win.scroll.get_height() + 1:
+                    return True, ""
+                return False, "row %s is at y %s..%s, the list shows 0..%s" % (q, b.get_y(), b.get_y() + b.get_height(), win.scroll.get_height())
+            if cmd == "show":  # ID: the request a second start sends to the open window (its application action "show")
+                app.activate_action("show", GLib.Variant("s", q))
                 return True, ""
             if cmd == "click-chip":
                 b = win.chips.get(q)

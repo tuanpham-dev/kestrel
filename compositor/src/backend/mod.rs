@@ -91,6 +91,12 @@ pub trait Backend {
     fn read_copy(&mut self, _surface: &smithay::reexports::wayland_server::backend::ObjectId, _f: &mut dyn FnMut(&[u8], usize, usize, usize)) -> Option<bool> {
         None
     }
+    /// Whether the backend still holds `buffer` from a scene and will release it itself (a
+    /// buffer it shows or reads in place). The core then never releases it: a buffer presented,
+    /// attached again and replaced before the next scene would otherwise be released twice.
+    fn holds(&self, _buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer) -> bool {
+        false
+    }
 }
 
 /// Drawing and feedback for the touch gestures. Positions are
@@ -132,6 +138,9 @@ pub enum WindowEvent {
     /// `touch`: the host carries it across its windows until [`WindowEvent::DragEnd`].
     DragStart { root: u32, touch: Option<i32> },
     DragEnd,
+    /// The client asked to be maximized (`on`) or restored: its Android window takes the
+    /// screen's usable area, or goes back to where it was (not full screen).
+    Maximize { id: u32, on: bool },
 }
 
 #[derive(Debug, Default, Clone)]

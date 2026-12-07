@@ -127,6 +127,13 @@ impl Kestrel {
         self.update_constraint();
     }
 
+    /// The update a removed constraint asked for (see `remove_constraint`), outside any pointer call.
+    pub fn constraint_flush(&mut self) {
+        if std::mem::take(&mut self.constraint_recheck) {
+            self.update_constraint();
+        }
+    }
+
     /// After pointer focus or position changed, or a constraint was made: activates the focused
     /// surface's constraint when the pointer is inside its region, and tells the host whether to
     /// capture the mouse.

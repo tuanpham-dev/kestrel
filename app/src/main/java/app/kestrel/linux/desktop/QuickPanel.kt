@@ -80,6 +80,8 @@ class QuickPanel(
         if (open && kit?.t == k.t) { place(); return }
         removeViews()
         kit = k
+        // whether the Windows apps button belongs on the panel: looked up once per opening, away from the UI thread
+        actions.refreshWindowsApps { container.post { card?.let { c -> if (stateKey() != lastState) { render(); c.post { place() } } } } }
         fit()
         val catch = View(activity)
         catch.setOnTouchListener { _, e -> onOutside(e) }
@@ -269,13 +271,18 @@ class QuickPanel(
             Cell("M5 12h14", "Fit more", "$pct% \u203A", a.canStep(-1, sc), "Fit more, one step smaller, now $pct percent", keepOpen = true) { a.scaleStep(-1) },
             Cell("M12 5v14M5 12h14", "Bigger", "\u2039 $pct%", a.canStep(1, sc), "Bigger, one step larger, now $pct percent", keepOpen = true) { a.scaleStep(1) },
             Cell(if (trackpad) TRACKPAD_ICON else TOUCH_ICON, "Touch", if (trackpad) "Trackpad" else "Direct", true, "Touch, ${if (trackpad) "trackpad" else "direct"}", go = a.shared(QuickActions.TOUCH)),
-            if (choice != null) Cell(WINDOW_ICON, "In ${choice.first}", a.touchChoiceState(), true, "Touch in ${choice.first}. ${choice.second}", short = "In app", go = a.shared(QuickActions.TOUCH_IN_APP))
-            else Cell(WINDOW_ICON, "In app", if (trackpad) "Direct only" else "No app yet", false, "Touch in the app, not available", go = {}),
+            // how touch works in the front app's windows (the app is named to the screen reader; on screen the label stays one
+            // short line, never an app's name that reads like another button)
+            if (choice != null) Cell(WINDOW_ICON, "Touch: app windows", a.touchChoiceState(), true, "Touch in ${choice.first}. ${choice.second}", short = "App touch", go = a.shared(QuickActions.TOUCH_IN_APP))
+            else Cell(WINDOW_ICON, "Touch: app windows", if (trackpad) "Direct only" else "No app yet", false, "Touch in the app, not available", short = "App touch", go = {}),
             Cell("M6 12h.01M12 12h.01M18 12h.01", "More", "Quick menu", true, "More, the quick menu", go = { actions.openFullMenu() }),
             // page 2: Android's keyboard's row; it has no meaning for the PC keyboard, so it shows disabled then
             if (pc) Cell(KEYS_ICON, "Extra keys", "Android only", false, "Extra keys, only with Android's keyboard", short = "Keys", go = {})
             else Cell(KEYS_ICON, "Extra keys", if (a.keyRowOn()) "On" else "Off", true, "Extra keys, ${if (a.keyRowOn()) "on" else "off"}", short = "Keys", go = a.shared(QuickActions.EXTRA_KEYS)),
             switchCell(),
+        ) + listOfNotNull(
+            // only on a system with Windows apps installed (the answer kept when the panel opened)
+            if (a.windowsAppsInstalled()) Cell(WINDOWS_APPS_ICON, "Windows apps", null, true, "Windows apps, programs and settings", short = "Win apps") { a.windowsApps() } else null,
         )
     }
 
@@ -428,6 +435,8 @@ class QuickPanel(
         private const val POPUP_ICON = "M3 11h18v9H3zM7 14.5h.01M11 14.5h.01M15 14.5h.01M7 17.5h10M12 8V3M9.5 5.5L12 3l2.5 2.5"
         /** Two windows, one behind the other: "switch windows". */
         private const val SWITCH_ICON = "M7 7V4h14v11h-4M3 8h14v12H3zM3 11.5h14"
+        /** A window frame divided into four panes (the Windows apps icon's shape; unlike the grid of the other buttons' icons): "Windows apps". */
+        private const val WINDOWS_APPS_ICON = "M4 4h16v16H4zM12 4v16M4 12h16"
         private const val WINDOW_ICON = "M3 5h18v14H3zM3 9h18M6.5 7h.01M9.5 7h.01"
         /** An arrow cursor inside corner brackets: "keep the pointer in here". */
         private const val POINTER_ICON = "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5M8.5 8L8.5 16.5L10.8 14.4L12.6 18.2L14.4 17.4L12.6 13.6L15.6 13.6Z"

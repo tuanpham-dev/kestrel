@@ -4,7 +4,7 @@
 #   tools/catalog.sh check [--dir DIR]     exit 1 with the reason when the content differs from the hash in SERIAL
 #   tools/catalog.sh apphash ID [--dir DIR]  sha256 over the files of one app (its definition, the script holding its
 #                                          vendor repository steps, its own script, their key files, flags.sh)
-#   tools/catalog.sh build [--test] [--overlay DIR]... [--serial N] [--fault KIND] [--out DIR]
+#   tools/catalog.sh build [--test] [--overlay DIR]... [--serial N] [--fault KIND] [--bundle-file FILE [--bundle-version V]] [--out DIR]
 #                                          a signed bundle and description in build/catalog/ (see "build" below)
 #   tools/catalog.sh log [-s SERIAL]       the app's catalog log (files/logs/catalog.log) of the connected debug build
 #   tools/catalog.sh check-now [-s SERIAL] [--url URL]
@@ -12,6 +12,9 @@
 #                                          (an empty URL clears it; the default server is the real one, so a test sets one)
 # DIR defaults to the project's catalog, guest/tools/share/apps. SERIAL: line 1 the serial, line 2 the content hash
 # (sha256 over the sorted lines "sha256  path" of every file except SERIAL and, in a staged build, MANIFEST).
+# check and build also check the values of an entry that carries a bundle (bundle-version, bundle-file, bundle-size,
+# bundle-unpacked, bundle-sha256, bundle-url, all six or none; see bundle_check), and build without --test refuses bundle values
+# that differ from windows/package.lock (the file tools/publish-windows.sh uploads).
 set -euo pipefail
 export LC_ALL=C
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -31,6 +34,69 @@ files_hash() { # DIR FILE...
     for f in "$@"; do [ -f "$d/$f" ] || die "$f is missing from $d"; done
     (cd "$d" && printf '%s\n' "$@" | sort -u | xargs -d '\n' sha256sum | sha256sum | cut -d' ' -f1)
 }
+
+# --- bundle values
+BUNDLE_KEYS="bundle-version bundle-file bundle-size bundle-unpacked bundle-sha256 bundle-url"
+LOCK=${KESTREL_WINDOWS_LOCK:-$root/windows/package.lock}   # (the override: the tests of tools/test-catalog.sh)
+app_value() { # FILE KEY: the value of an undotted key (empty when absent)
+    awk -F '\t' -v k="$2" '/^#/ { next } $1 == k { v = $2 } END { print v }' "$1"
+}
+# the values of every entry that carries a bundle: the six keys together, none per distribution, each of the form kestrel-app
+# accepts (a file name without "/", a version of letters, digits, "." and "-", 64 hex digits, numbers without a leading zero, an
+# https address; a test catalog may also name this computer, http://127.0.0.1), the entry's installed path is its folder's VERSION,
+# and it needs engine level 2 or higher
+bundle_check() { # DIR [test]
+    local f k v n id
+    for f in "$1"/*.app; do
+        [ -f "$f" ] || continue
+        id=$(basename "$f" .app)
+        if awk -F '\t' '/^#/ { next } $1 ~ /^(bundle-(version|file|size|unpacked|sha256|url)|about)\./ { f = 1 } END { exit !f }' "$f"; then
+            die "$id.app: the bundle keys and about are the same on every distribution (no .<distribution>)"
+        fi
+        n=0
+        for k in $BUNDLE_KEYS; do [ -z "$(app_value "$f" "$k")" ] || n=$((n + 1)); done
+        [ "$n" = 0 ] && continue
+        [ "$n" = 6 ] || die "$id.app: a bundle needs all of $BUNDLE_KEYS"
+        v=$(app_value "$f" bundle-file)
+        [[ $v =~ ^[A-Za-z0-9._-]+$ && $v != . && $v != .. ]] || die "$id.app: bundle-file '$v' is not a plain file name"
+        v=$(app_value "$f" bundle-version)
+        [[ $v =~ ^[0-9A-Za-z.-]+$ ]] || die "$id.app: bundle-version '$v' has other characters than letters, digits, . and -"
+        v=$(app_value "$f" bundle-sha256)
+        [[ $v =~ ^[0-9a-f]{64}$ ]] || die "$id.app: bundle-sha256 is not 64 hex digits (lower case)"
+        # (no leading zero: the shell reads such a number as octal)
+        for k in bundle-size bundle-unpacked; do
+            v=$(app_value "$f" "$k")
+            [[ $v =~ ^(0|[1-9][0-9]*)$ ]] || die "$id.app: $k '$v' is not a number"
+        done
+        # engine level 1 decides by "needs" alone whether it lists an entry: a bundle must never reach a program that cannot install it
+        v=$(app_value "$f" needs)
+        [[ $v =~ ^[1-9][0-9]*$ ]] && [ "$v" -ge 2 ] || die "$id.app: a bundle entry needs \"needs 2\" or higher, not '$v'"
+        v=$(app_value "$f" bundle-url)
+        if [[ $v =~ ^https://[^/]+ ]]; then :
+        elif [ "${2:-}" = test ] && [[ $v =~ ^http://127\.0\.0\.1(:[0-9]+)?(/|$) ]]; then :
+        else die "$id.app: bundle-url '$v' must start with https://"; fi
+        v=$(app_value "$f" installed)
+        [[ $v =~ ^/opt/kestrel-[a-z0-9-]+/VERSION$ ]] || die "$id.app: a bundle's installed path must be /opt/kestrel-NAME/VERSION, not '$v'"
+    done
+}
+# the bundle values equal windows/package.lock's (a catalog that is published names exactly the published file)
+bundle_lock() { # DIR
+    local f v want k
+    for f in "$1"/*.app; do
+        [ -f "$f" ] || continue
+        [ -n "$(app_value "$f" bundle-file)" ] || continue
+        [ -f "$LOCK" ] || die "$LOCK is missing"
+        # (the lock is shell assignments of plain values: read, never run)
+        for k in "bundle-file WINDOWS_BUNDLE" "bundle-version WINDOWS_BUNDLE_VERSION" "bundle-sha256 WINDOWS_BUNDLE_SHA256" \
+                 "bundle-size WINDOWS_BUNDLE_SIZE" "bundle-unpacked WINDOWS_BUNDLE_UNPACKED" "bundle-url WINDOWS_BUNDLE_URL"; do
+            set -- $k
+            v=$(app_value "$f" "$1")
+            want=$(sed -n "s/^$2=//p" "$LOCK" | head -n 1)
+            [ "$v" = "$want" ] || die "$(basename "$f"): $1 is '$v', windows/package.lock says '$want'"
+        done
+    done
+}
+# --- end bundle values
 
 serial_of() { sed -n 1p "$1/SERIAL"; }
 hash_of() { sed -n 2p "$1/SERIAL"; }
@@ -94,6 +160,7 @@ cmd_check() {
     n=$(serial_of "$DIR"); h=$(hash_of "$DIR")
     case $n in ''|*[!0-9]*) die "SERIAL line 1 is not a number" ;; esac
     [ "$h" = "$(content_hash "$DIR")" ] || die "the catalog changed since serial $n: run tools/catalog.sh bump"
+    bundle_check "$DIR"
     echo "serial $n, content matches"
 }
 
@@ -107,7 +174,7 @@ cmd_apphash() {
 }
 
 # --- build
-# build [--test] [--overlay DIR]... [--serial N] [--fault KIND] [--out DIR]
+# build [--test] [--overlay DIR]... [--serial N] [--fault KIND] [--bundle-file FILE [--bundle-version V]] [--out DIR]
 #   Stages a copy of the catalog (plus overlays: every file of DIR laid over it, DIR/ORDER.add appended to ORDER), writes MANIFEST,
 #   makes catalog-1-SERIAL.zip and catalog-1.txt (line 1 the base64 Ed25519 signature, the rest the JSON it signs), signs with the
 #   catalog key (the test key with --test), verifies with the matching public key. Default --out build/catalog/.
@@ -119,25 +186,31 @@ cmd_apphash() {
 #     extra-file a file in the zip that MANIFEST lacks    (signature and zip hash are right)
 #     byte       one byte of the zip changed after signing (its sha256 differs from the description's)
 #     big        padded to 6 MB, correctly signed         (over the 5 MB limit; this script's own size check is skipped)
+#   --bundle-file FILE (test catalogs only): every bundle entry names FILE, with FILE's real size and sha256, fetched from
+#   http://127.0.0.1:8090/windows (tools/serve.sh serves build/windows there); --bundle-version V sets its bundle-version too (the
+#   version inside FILE). Without --test, the bundle values must equal windows/package.lock's.
 STAGE=
 NEWFILES=()
 BUNDLE_MAX=$((5 * 1024 * 1024))
 
 cmd_build() {
-    local test=0 serial= fault= out=$root/build/catalog overlays=()
+    local test=0 serial= fault= out=$root/build/catalog overlays=() bfile= bver=
     while [ $# -gt 0 ]; do
         case $1 in
             --test) test=1; shift ;;
             --overlay) [ $# -ge 2 ] || die "--overlay needs a folder"; [ -d "$2" ] || die "no overlay folder $2"; overlays+=("$(cd "$2" && pwd)"); shift 2 ;;
             --serial) [ $# -ge 2 ] || die "--serial needs a number"; serial=$2; shift 2 ;;
             --fault) [ $# -ge 2 ] || die "--fault needs a kind"; fault=$2; shift 2 ;;
+            --bundle-file) [ $# -ge 2 ] || die "--bundle-file needs a file"; [ -f "$2" ] || die "no file $2"; bfile=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+            --bundle-version) [ $# -ge 2 ] || die "--bundle-version needs a version"; bver=$2; shift 2 ;;
             --out) [ $# -ge 2 ] || die "--out needs a folder"; out=$2; shift 2 ;;
             *) die "build: unknown argument '$1'" ;;
         esac
     done
-    if [ "$test" = 0 ] && { [ ${#overlays[@]} -gt 0 ] || [ -n "$serial" ] || [ -n "$fault" ]; }; then
-        die "--overlay, --serial and --fault need --test: a catalog with them must never be signed with the real key"
+    if [ "$test" = 0 ] && { [ ${#overlays[@]} -gt 0 ] || [ -n "$serial" ] || [ -n "$fault" ] || [ -n "$bfile" ] || [ -n "$bver" ]; }; then
+        die "--overlay, --serial, --fault and --bundle-file need --test: a catalog with them must never be signed with the real key"
     fi
+    [ -z "$bver" ] || [ -n "$bfile" ] || die "--bundle-version needs --bundle-file"
     case $serial in ''|[0-9]*) ;; *) die "--serial must be a number" ;; esac
     case $serial in *[!0-9]*) die "--serial must be a number" ;; esac
     # (a leading zero is not octal)
@@ -155,7 +228,7 @@ cmd_build() {
     # (the half-written copies in the output folder go too when a step fails between them)
     trap 'rm -rf "$STAGE"; rm -f "${NEWFILES[@]}"' EXIT
     mkdir "$stage/tree"
-    if [ ${#overlays[@]} -eq 0 ] && [ -z "$serial" ]; then
+    if [ ${#overlays[@]} -eq 0 ] && [ -z "$serial" ] && [ -z "$bfile" ]; then
         cmd_check --dir "$CATDIR" >/dev/null
     fi
     cp -R "$CATDIR/." "$stage/tree/"
@@ -177,9 +250,25 @@ cmd_build() {
     [ -z "$badname" ] || die "a name outside [A-Za-z0-9._/-]: $badname"
     if find "$stage/tree" -name '..' -o -name '.*' | grep -q .; then die "a name starting with a dot or '..' in the catalog"; fi
     rm -f "$stage/tree/MANIFEST"
-    # the staged SERIAL: the project's, or (a test catalog with an overlay or --serial) rewritten
+    # a test bundle: its real size and sha256, served by tools/serve.sh
+    if [ -n "$bfile" ]; then
+        local af bsz bsha bn
+        bn=$(basename "$bfile")
+        bsz=$(stat -L -c %s "$bfile"); bsha=$(sha256sum "$bfile" | cut -d' ' -f1)
+        for af in "$stage/tree"/*.app; do
+            [ -n "$(app_value "$af" bundle-file)" ] || continue
+            awk -F '\t' -v OFS='\t' -v f="$bn" -v z="$bsz" -v h="$bsha" -v v="$bver" '
+                /^#/ { print; next }
+                $1 == "bundle-file" { $2 = f } $1 == "bundle-size" { $2 = z } $1 == "bundle-sha256" { $2 = h }
+                $1 == "bundle-url" { $2 = "http://127.0.0.1:8090/windows" } $1 == "bundle-version" && v != "" { $2 = v }
+                { print }' "$af" > "$af.new" && mv "$af.new" "$af"
+        done
+    fi
+    # the bundle values: their form always, and (a catalog for the real key) the lock's values
+    if [ "$test" = 1 ]; then bundle_check "$stage/tree" test; else bundle_check "$stage/tree"; bundle_lock "$stage/tree"; fi
+    # the staged SERIAL: the project's, or (a test catalog with an overlay, --serial or --bundle-file) rewritten
     local n
-    if [ ${#overlays[@]} -gt 0 ] || [ -n "$serial" ]; then
+    if [ ${#overlays[@]} -gt 0 ] || [ -n "$serial" ] || [ -n "$bfile" ]; then
         n=${serial:-$(serial_of "$CATDIR")}
         printf '%s\n%s\n' "$n" "$(content_hash "$stage/tree")" > "$stage/tree/SERIAL"
     else

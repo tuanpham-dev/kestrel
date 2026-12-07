@@ -1,0 +1,31 @@
+win32u: show an emulated display mode at 100%
+
+With mode emulation (EmulateModeset) a program that sets 1280x720 on a 2960x1848
+screen gets its picture fitted by win32u: the monitor's raw DPI is the source's
+DPI times physical / current size. The source's DPI is the system DPI, though,
+so at a desktop scale above 100% (LogPixels 168 at 175%) a DPI-unaware program
+sees the monitor at 1280x720 * 96 / 168 = 731x411; its 1280x720 window is then
+1.75 times larger than the screen, enlarged and cropped instead of fitted.
+
+Windows offers no scale above 100% at such resolutions. While the current mode
+differs from the physical one, the monitor's DPI is now 96: the program sees the
+mode's own size and the picture is scaled by the mode's ratio alone (2960x1665
+centred for 1280x720). At the physical mode nothing changes.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2337,6 +2337,14 @@
+     UINT dpi;
+ 
+     if (!source || !(dpi = source->dpi)) dpi = system_dpi;
++    /* A display mode that differs from the physical one (mode emulation) is shown at 100%, as
++     * Windows offers no higher scale at such resolutions: a program sees the mode's own size,
++     * and its picture is fitted into the screen by the mode's ratio alone. */
++    if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
++        source->current.dmPelsWidth && source->current.dmPelsHeight &&
++        (source->current.dmPelsWidth != source->physical.dmPelsWidth ||
++         source->current.dmPelsHeight != source->physical.dmPelsHeight))
++        dpi = USER_DEFAULT_SCREEN_DPI;
+     if (source && type != MDT_EFFECTIVE_DPI && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+     {
+         scale_x.num = source->physical.dmPelsWidth;

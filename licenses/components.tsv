@@ -19,5 +19,21 @@ bionic	Android C library (bionic) of NDK {version}, linked statically	r30	BSD-st
 signing-keys	Package-signing keys of the app list		Public keys of their owners	https://github.com/tuanpham-dev/kestrel/tree/main/guest/tools/share/apps/keys	yes	texts/signing-keys.txt
 app-icons	App-list icons		Each icon its own (MPL-2.0, BSD-3-Clause, GPL, LGPL, CC-BY-SA-4.0, CC-BY-3.0; some not verified, see the list); logos are their owners' trademarks	https://github.com/tuanpham-dev/kestrel/tree/main/guest/tools/share/apps/icons	yes	../guest/tools/share/apps/icons/SOURCES
 logos	Distribution and desktop logos		Trademarks of their owners; Debian's logo LGPL-3.0-or-later OR CC-BY-SA-3.0; shapes from Simple Icons (CC0-1.0)	https://github.com/simple-icons/simple-icons	yes	texts/logos.txt
+wine	Wine {version}, with Kestrel's patches (windows/patches/wine/), in the Windows apps bundle	11.16	LGPL-2.1-or-later	https://gitlab.winehq.org/wine/wine	no	texts/wine-LICENSE.txt,texts/wine-COPYING.LIB.txt,texts/wine-AUTHORS.txt
+fex	FEX, its ARM64EC module (libarm64ecfex.dll) in the Windows apps bundle	fa55616	MIT	https://github.com/AndreRH/FEX	no	texts/fex-LICENSE.txt
+fmt	{fmt}, in FEX's module	1be298e	MIT	https://github.com/fmtlib/fmt	no	texts/fex-External-fmt-LICENSE.txt
+range-v3	range-v3, in FEX's module	ca1388f	BSL-1.0	https://github.com/ericniebler/range-v3	no	texts/fex-External-range-v3-LICENSE.txt
+rpmalloc	rpmalloc, in FEX's module	1d85c24	0BSD	https://github.com/FEX-Emu/rpmalloc	no	texts/fex-External-rpmalloc-LICENSE.txt
+unordered_dense	unordered_dense, in FEX's module	3234af2	MIT	https://github.com/martinus/unordered_dense	no	texts/fex-External-unordered_dense-LICENSE.txt
+xxhash	xxHash, in FEX's module	e626a72	BSD-2-Clause	https://github.com/Cyan4973/xxHash	no	texts/fex-External-xxhash-LICENSE.txt
+cpp-optparse	cpp-optparse, in FEX's module	9f94388	MIT	https://github.com/Sonicadvance1/cpp-optparse	no	texts/fex-cpp-optparse-LICENSE.txt
+box64	Box64 {version}, its Wine module (wowbox64.dll) in the Windows apps bundle	0.4.4	MIT	https://github.com/ptitSeb/box64	no	texts/box64-LICENSE.txt
+dxvk	DXVK {version}, in the Windows apps bundle	3.2	Zlib	https://github.com/doitsujin/dxvk	no	texts/dxvk-LICENSE.txt
+dxbc-spirv	dxbc-spirv, in DXVK	43d274a	MIT	https://github.com/doitsujin/dxbc-spirv	no	texts/dxvk-subprojects-dxbc-spirv-LICENSE.txt
+libdisplay-info	libdisplay-info, in DXVK	e318319	MIT	https://github.com/doitsujin/libdisplay-info	no	texts/dxvk-subprojects-libdisplay-info-LICENSE.txt
+spirv-headers	SPIR-V headers, in DXVK	04f10f6	MIT	https://github.com/KhronosGroup/SPIRV-Headers	no	texts/dxvk-include-spirv-LICENSE.txt
+vulkan-headers	Vulkan headers, in DXVK	6802bb4	Apache-2.0 OR MIT	https://github.com/KhronosGroup/Vulkan-Headers	no	texts/dxvk-include-vulkan-LICENSE.md.txt
+llvm-mingw	LLVM's C++ and unwind run-time (libc++, libc++abi, libunwind, compiler-rt) of llvm-mingw {version}, linked into FEX's and DXVK's modules	20260826	Apache-2.0 WITH LLVM-exception	https://github.com/mstorsjo/llvm-mingw	no	texts/llvm-mingw-LICENSE.txt
+mingw-w64-runtime	mingw-w64 run-time of llvm-mingw {version}, linked into FEX's and DXVK's modules	20260826	BSD-style (several, see the text)	https://github.com/mingw-w64/mingw-w64	no	texts/mingw-w64-COPYING.MinGW-w64-runtime.txt
 wycheproof	Wycheproof test vectors	65ca494	Apache-2.0	https://github.com/C2SP/wycheproof	no	texts/wycheproof-LICENSE.txt
 test-fixtures	Third-party files in tests/fixtures		Public keys of their owners	https://github.com/tuanpham-dev/kestrel/tree/main/tests/fixtures	no	texts/test-fixtures.txt

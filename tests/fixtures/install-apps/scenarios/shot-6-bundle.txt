@@ -1,0 +1,28 @@
+# Screen 6: the Windows apps row with Update, Open and Remove: side by side on the right of its text while the window has the
+# room, under the text when it has not; its icon centred on the text; in Select mode it says why it cannot be ticked.
+# A screenshot scenario: run in Adwaita light and dark.
+list list-windows.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@click-chip System
+@expect-rows windows-apps
+@expect-button-beside windows-apps
+@snapshot s6-bundle-720
+@resize 600 640
+@wait-idle 200
+@expect-button-below windows-apps
+@snapshot s6-bundle-600
+@resize 360 640
+@wait-idle 200
+@expect-button-below windows-apps
+@snapshot s6-bundle-360
+@resize 720 640
+@wait-idle 200
+@expect-button-beside windows-apps
+@click-chip Media
+@click-select
+@click-chip System
+@snapshot s6-bundle-select-720

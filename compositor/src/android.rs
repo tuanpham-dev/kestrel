@@ -45,6 +45,7 @@ enum Cmd {
     Clipboard(String),
     Paste(String),
     Layout(String),
+    WindowIcon(u32, std::sync::mpsc::Sender<Option<std::sync::Arc<crate::window::OwnIcon>>>),
     Input(crate::input::InputEvent),
     Stop,
 }
@@ -69,6 +70,8 @@ pub(crate) fn host_window_event(ev: crate::backend::WindowEvent) {
         // touch: the touch point id + 1 in w (0: the mouse)
         W::DragStart { root, touch } => (4, root, String::new(), String::new(), touch.map(|t| t + 1).unwrap_or(0), 0, 0),
         W::DragEnd => (5, 0, String::new(), String::new(), 0, 0, 0),
+        // w: 1 to maximize, 0 to restore
+        W::Maximize { id, on } => (7, id, String::new(), String::new(), on as i32, 0, 0),
     };
     let Some((vm, class)) = JVM.get() else { return };
     let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
@@ -361,6 +364,9 @@ fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::Gue
         channel::Event::Msg(Cmd::Clipboard(t)) => state.set_host_clipboard(t),
         channel::Event::Msg(Cmd::Paste(t)) => state.paste_text(t),
         channel::Event::Msg(Cmd::Layout(n)) => state.set_layout(&n),
+        channel::Event::Msg(Cmd::WindowIcon(id, reply)) => {
+            let _ = reply.send(state.windows.iter().find(|w| w.id == id).and_then(|w| w.own_icon.clone()));
+        }
         channel::Event::Msg(Cmd::Stop) | channel::Event::Closed => stop2.set(true),
     })?;
     while !stop.get() {
@@ -528,6 +534,21 @@ pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeAppWindowFocus(_e
 #[no_mangle]
 pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeAppWindowGone(_env: JNIEnv, _class: JClass, id: i32) {
     send(Cmd::AppGone(id as u32));
+}
+
+/// `nativeWindowIcon(id)`: the icon window `id` gave itself (xdg-toplevel-icon), as its width and
+/// height (big-endian 32-bit) and then premultiplied RGBA rows; null when it has none (or the
+/// compositor does not answer within half a second). Called off the UI thread.
+#[no_mangle]
+pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeWindowIcon(env: JNIEnv, _class: JClass, id: i32) -> jni::sys::jbyteArray {
+    let (tx, rx) = std::sync::mpsc::channel();
+    send(Cmd::WindowIcon(id as u32, tx));
+    let Ok(Some(icon)) = rx.recv_timeout(Duration::from_millis(500)) else { return std::ptr::null_mut() };
+    let mut bytes = Vec::with_capacity(8 + icon.rgba.len());
+    bytes.extend((icon.w as i32).to_be_bytes());
+    bytes.extend((icon.h as i32).to_be_bytes());
+    bytes.extend_from_slice(&icon.rgba);
+    env.byte_array_from_slice(&bytes).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]

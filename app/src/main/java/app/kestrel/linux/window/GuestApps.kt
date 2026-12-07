@@ -82,6 +82,8 @@ class GuestApps(private val paths: Paths, private val root: File = paths.rootfs)
             }
         }
         if (kv["Type"] != "Application" || kv["NoDisplay"] == "true" || kv["Hidden"] == "true") return null
+        // an app whose program is not installed (a bundle removed while the user's entries stay) is not offered
+        if (!tryExecPresent(root, kv["TryExec"])) return null
         val name = kv["Name"] ?: return null
         val exec = kv["Exec"] ?: return null
         return App(id, name, kv["Icon"], kv["StartupWMClass"], exec)
@@ -198,6 +200,18 @@ class GuestApps(private val paths: Paths, private val root: File = paths.rootfs)
             false
         }
     }
+}
+
+/**
+ * False when [tryExec] (a desktop file's `TryExec=` value) is an absolute path that is not a file inside the rootfs [root],
+ * resolved there as every other path of the system is ([RootFs.resolve]: links stay inside the root). A program name
+ * without a slash, an empty value or no value at all is not checked (true).
+ */
+internal fun tryExecPresent(root: File, tryExec: String?): Boolean {
+    val t = tryExec?.trim().orEmpty()
+    if (!t.startsWith("/")) return true
+    val f = RootFs.resolve(root, File(root, t.trimStart('/'))) ?: return false
+    return f.isFile
 }
 
 /** The names kestrel-launchd's `!hook NAME` accepts: lowercase letters, digits and dashes. */

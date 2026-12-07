@@ -122,6 +122,9 @@ impl Backend for Headless {
     fn as_any(&mut self) -> &mut dyn std::any::Any {
         self
     }
+    fn holds(&self, buffer: &WlBuffer) -> bool {
+        self.shown.iter().any(|(_, b)| b == buffer)
+    }
     fn dmabuf_device(&self) -> Option<u64> {
         Some(0)
     }

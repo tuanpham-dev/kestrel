@@ -56,4 +56,13 @@ class ImePolicyTest {
         assertFalse(ImePolicy.isFull(40 * 2, 2f))   // the toolbar
         assertFalse(ImePolicy.isFull(0, 2f))
     }
+
+    @Test fun aNestedWindowsProgramsFieldOpensNoKeyboardByItself() {
+        assertFalse(ImePolicy.openForNestedField("supertux2.exe"))
+        assertFalse(ImePolicy.openForNestedField("NPP.8.9.9.1.Installer.x64.EXE"))
+        assertTrue(ImePolicy.openForNestedField("org.kde.kate"))
+        assertTrue(ImePolicy.openForNestedField("desktop:plasma"))
+        assertTrue(ImePolicy.openForNestedField(""))
+        assertTrue(ImePolicy.openForNestedField(null))
+    }
 }

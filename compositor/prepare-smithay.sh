@@ -9,6 +9,7 @@
 #   0006: an Xwayland client made with XWaylandClientData::new has no child: its disconnect does not panic (it aborted the app when Xwayland exited at once)
 #   0007: the XWM flushes its connection after announcing a selection and after asking an X11 owner for its targets (xclip's primary was never asked; a paste raced the new owner)
 #   0008: wl_output.done sent twice per output change to clients with xdg-output 3 (libxfce4windowing before 4.20.6 applied only every second change: xfdesktop's background kept an old size)
+#   0009: xdg-toplevel-icon: a buffer destroyed before its icon is no protocol error (Wine 11 frees an old icon's buffer first, which disconnected it)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REV=9ff2c5a410e91c592e19d6fb126c299308dce119

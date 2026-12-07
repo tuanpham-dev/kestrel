@@ -13,6 +13,7 @@ watch 0 idle
 @key Tab
 @key Tab
 @key Tab
+@key Tab
 @expect-focus btn-gimp
 @key Return
 @sleep 700

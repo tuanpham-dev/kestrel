@@ -6,7 +6,8 @@
 # A scenario is tests/fixtures/install-apps/scenarios/NAME.txt: the stub's answers (kestrel-app-stub, which stands in for
 # kestrel-app) and, in lines that start with @, the steps the window runs on its own main loop (--script). An optional
 # NAME.log holds the requests the stub must have got (list and watch are left out), one per line, in order. A line
-# `#env NAME=VALUE` gives the window an environment variable (test switches); `#helper NAME` runs
+# `#env NAME=VALUE` gives the window an environment variable (test switches); `#args ARG...` gives it arguments (--show ID);
+# `#helper NAME` runs
 # tests/fixtures/install-apps/helpers/NAME.sh beside it (real pointer and key input through xdotool; skipped without it);
 # NAME.watches holds how many times `watch` must have been started. Scenarios called shot-* write screenshots and
 # run twice, in Adwaita light and dark (GTK_THEME), with -light or -dark added to the pictures' names.
@@ -101,6 +102,8 @@ run_scenario() {
     extra=$(sed -n 's/^#env //p' "$FIX/scenarios/$n.txt")
     # `#helper NAME` runs helpers/NAME.sh next to the window in the same display (real pointer and key input: xdotool)
     helper=$(sed -n 's/^#helper //p' "$FIX/scenarios/$n.txt")
+    # `#args ARG...` lines are the window's own arguments, before --script
+    wargs=$(sed -n 's/^#args //p' "$FIX/scenarios/$n.txt")
     if [ -n "$helper" ] && ! command -v xdotool > /dev/null 2>&1; then
         echo "skip scenario-$label: xdotool is not installed"
         return
@@ -112,7 +115,7 @@ run_scenario() {
     env ${theme:+GTK_THEME=$theme} KESTREL_INSTALL_APPS_SHOT_SUFFIX=$suffix KESTREL_INSTALL_APPS_SYNC=$T/sync-$n $extra \
         GDK_BACKEND=x11 GSK_RENDERER=cairo NO_AT_BRIDGE=1 GTK_A11Y=test \
         timeout "$LIMIT" xvfb-run -a -s "-screen 0 1800x1100x24" sh "$T/wrap.sh" "${helper:+$FIX/helpers/$helper.sh}" \
-        python3 -I "$PROG" --script "$FIX/scenarios/$n.txt" > "$T/run-$n.out" 2>&1 || rc=$?
+        python3 -I "$PROG" $wargs --script "$FIX/scenarios/$n.txt" > "$T/run-$n.out" 2>&1 || rc=$?
     if [ "$rc" != 0 ]; then
         echo "--- output of $label (status $rc)"
         grep -v -e 'Gtk-WARNING' -e 'dconf' -e 'Adwaita' "$T/run-$n.out" | head -n 30 || true

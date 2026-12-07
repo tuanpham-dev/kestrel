@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Windows apps
+Comment=Windows programs, their options and settings
+Exec=/opt/kestrel-windows/bin/kestrel-windows-apps
+TryExec=/opt/kestrel-windows/bin/kestrel-windows-apps
+Icon=app.kestrel.WindowsApps
+Categories=X-Kestrel-Windows;
+StartupNotify=true
+StartupWMClass=app.kestrel.WindowsApps
+Terminal=false

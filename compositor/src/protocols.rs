@@ -5,7 +5,8 @@
 //! frame); on the one-window desktop a client keeps its own frame unless it asks for a
 //! server-side one (or is Chromium), and then Kestrel draws a bar (deco.rs); keyboard shortcut
 //! inhibitors are granted, activation requests younger than 10 s raise and focus, fractional
-//! scale is 1, text input is wired to the on-screen keyboard (ime.rs).
+//! scale is 1, text input is wired to the on-screen keyboard (ime.rs); a toplevel's own icon
+//! (xdg-toplevel-icon, pixels only) is kept for windows no desktop entry names.
 
 use smithay::{
     desktop::{layer_map_for_output, LayerSurface as DesktopLayer},
@@ -37,6 +38,7 @@ use smithay::{
         tablet_manager::TabletManagerState,
         text_input::TextInputManagerState,
         xdg_activation::{XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData},
+        xdg_toplevel_icon::{ToplevelIconCachedState, XdgToplevelIconHandler, XdgToplevelIconManager},
     },
 };
 
@@ -60,6 +62,10 @@ pub struct Protocols {
     pub text_input: TextInputManagerState,
     pub presentation: PresentationState,
     pub single_pixel_buffer: SinglePixelBufferState,
+    pub toplevel_icon: XdgToplevelIconManager,
+    /// Toplevels that set an icon, and its pixels copied when it was set, taken in at their next
+    /// commit (the icon is double-buffered).
+    pub icon_pending: Vec<(WlSurface, Option<crate::window::OwnIcon>)>,
     /// KDE decoration objects, told the mode again when per-app mode changes.
     pub kde_decorations: Vec<OrgKdeKwinServerDecoration>,
     /// Surfaces asking the screen to stay on (the Android screen stays awake while any).
@@ -87,6 +93,14 @@ impl Protocols {
             text_input: TextInputManagerState::new::<Kestrel>(dh),
             presentation: PresentationState::new::<Kestrel>(dh, libc::CLOCK_MONOTONIC as u32),
             single_pixel_buffer: SinglePixelBufferState::new::<Kestrel>(dh),
+            toplevel_icon: {
+                let mut m = XdgToplevelIconManager::new::<Kestrel>(dh);
+                for size in crate::window::OWN_ICON_SIZES {
+                    m.add_icon_size(size);
+                }
+                m
+            },
+            icon_pending: Vec::new(),
             idle_inhibitors: Vec::new(),
         }
     }
@@ -236,6 +250,57 @@ impl FractionalScaleHandler for Kestrel {
     }
 }
 
+impl XdgToplevelIconHandler for Kestrel {
+    /// The pixels are copied now: a client may destroy an icon's buffers before the commit that
+    /// applies it (Wine does), and they are not read later.
+    fn set_icon(&mut self, _toplevel: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel, wl_surface: WlSurface) {
+        let buffers: Vec<_> = with_states(&wl_surface, |s| s.cached_state.get::<ToplevelIconCachedState>().pending().buffers().iter().map(|(b, _)| b.clone()).collect());
+        let icon = own_icon_of(&buffers);
+        self.protocols.icon_pending.retain(|(s, _)| s != &wl_surface && s.is_alive());
+        self.protocols.icon_pending.push((wl_surface, icon));
+    }
+}
+
+impl Kestrel {
+    /// A toplevel's own icon (xdg-toplevel-icon), taken in when the commit after `set_icon`
+    /// applies it: the pixels of one of its buffers, copied at `set_icon`. An icon by name only,
+    /// or one with no usable buffer, leaves the window without one.
+    pub(crate) fn apply_toplevel_icon(&mut self, surface: &WlSurface) {
+        let Some(at) = self.protocols.icon_pending.iter().position(|(s, _)| s == surface) else { return };
+        let (_, icon) = self.protocols.icon_pending.swap_remove(at);
+        if let Some(i) = self.window_index(surface) {
+            let icon = icon.map(std::sync::Arc::new);
+            if self.windows[i].own_icon != icon {
+                self.windows[i].own_icon = icon;
+                self.mark_dirty();
+            }
+        }
+    }
+}
+
+/// The icon in one of `buffers` (see [`crate::window::pick_own_icon`]); buffers already destroyed
+/// or not readable are left out.
+fn own_icon_of(buffers: &[smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer]) -> Option<crate::window::OwnIcon> {
+    use smithay::reexports::wayland_server::protocol::wl_shm::Format;
+    use smithay::wayland::shm::with_buffer_contents;
+    // the sizes of the buffers in a format the icon can be read from
+    let usable: Vec<(usize, i32)> = buffers
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.is_alive())
+        .filter_map(|(i, b)| with_buffer_contents(b, |_, _, d| matches!(d.format, Format::Argb8888 | Format::Xrgb8888).then_some((i, d.width))).ok().flatten())
+        .collect();
+    let sides: Vec<i32> = usable.iter().map(|u| u.1).collect();
+    let k = crate::window::pick_own_icon(&sides)?;
+    with_buffer_contents(&buffers[usable[k].0], |ptr, len, d| {
+        let off = usize::try_from(d.offset).ok().filter(|o| *o <= len)?;
+        let px = unsafe { std::slice::from_raw_parts(ptr.add(off), len - off) };
+        crate::window::own_icon_from_shm(px, d.width, d.height, d.stride, d.format == Format::Xrgb8888)
+    })
+    .ok()
+    .flatten()
+}
+
 impl WlrLayerShellHandler for Kestrel {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.protocols.layer_shell
@@ -274,7 +339,10 @@ impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Kestre
         self.update_constraint();
     }
     fn remove_constraint(&mut self, _surface: &WlSurface, _pointer: &PointerHandle<Self>, _why: smithay::wayland::pointer_constraints::ConstraintRemove) {
-        self.update_constraint();
+        // smithay reports a constraint the pointer leaves from inside the pointer's motion, with
+        // the pointer locked: reading its focus here waited on that lock for ever (the compositor
+        // stopped). The update runs once this dispatch is done.
+        self.constraint_recheck = true;
     }
     fn cursor_position_hint(&mut self, _surface: &WlSurface, _pointer: &PointerHandle<Self>, _location: Point<f64, Logical>) {}
 }

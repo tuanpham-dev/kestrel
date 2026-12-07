@@ -1137,7 +1137,7 @@ impl Kestrel {
         // text colours, so they are used only while those stand
         let (colours, text_changed) = theme.unwrap_or_else(|| Colours::android(self.dark)).readable();
         let touch = self.touch;
-        let (_, title_w, title_h, font) = pic_sizes(&layout, k);
+        let (icon_px, title_w, title_h, font) = pic_sizes(&layout, k);
         let asked_icon = feed.asked().icon;
         let tiles: Vec<Tile> = sw
             .entries
@@ -1154,7 +1154,8 @@ impl Kestrel {
                 if let Some(w) = w {
                     // only a picture of this window's app, title and sizes as they are now
                     let e = self.switcher_feed_entry(w);
-                    tile.icon = feed.pic(KIND_ICON, *id).filter(|p| p.tag == icon_tag(&e, asked_icon));
+                    let helper = feed.pic(KIND_ICON, *id).filter(|p| p.tag == icon_tag(&e, asked_icon));
+                    tile.icon = feed.tile_icon(*id, helper, w.own_icon.as_deref(), icon_px.min(crate::switcher_feed::MAX_ICON));
                     // titles are drawn in the theme's text colours: only with its panel colours
                     tile.title_pic = feed
                         .pic(KIND_TITLE, *id)
@@ -1174,7 +1175,7 @@ impl Kestrel {
         let panel_key = hash(&|h| {
             (&sw.entries, layout.first_row, layout.panel.loc.x, layout.panel.loc.y, layout.panel.size.w, layout.panel.size.h, colours, k.to_bits(), generation).hash(h);
             for t in &tiles {
-                (&t.title, &t.app, t.minimized, t.icon.is_some(), t.title_pic.is_some(), t.thumb.is_some()).hash(h);
+                (&t.title, &t.app, t.minimized, t.icon.as_ref().map(|p| p.tag), t.title_pic.is_some(), t.thumb.is_some()).hash(h);
             }
         });
         let mut drew = false;
@@ -1202,7 +1203,7 @@ impl Kestrel {
             out.push(crate::scene::SceneDeco { key: SWITCHER_KEY, root: 0, before: scene.layers.len(), order: 1, dst: layout.panel, crop_w: img.w, img });
         }
         if let (Some(rect), Some(tile)) = (rect, tiles.get(selected)) {
-            let sel_key = hash(&|h| (&tile.title, &tile.app, tile.minimized, rect.size.w, rect.size.h, layout.list, colours, k.to_bits(), generation, (tile.icon.is_some(), tile.title_pic.is_some(), tile.thumb.is_some(), layout.pic_w)).hash(h));
+            let sel_key = hash(&|h| (&tile.title, &tile.app, tile.minimized, rect.size.w, rect.size.h, layout.list, colours, k.to_bits(), generation, (tile.icon.as_ref().map(|p| p.tag), tile.title_pic.is_some(), tile.thumb.is_some(), layout.pic_w)).hash(h));
             if self.switcher.sel_image.as_ref().map(|i| i.0) != Some(sel_key) {
                 let pixels = render_selected(&layout, tile, rect, colours, k);
                 let (w, h) = tile_size(rect, k);

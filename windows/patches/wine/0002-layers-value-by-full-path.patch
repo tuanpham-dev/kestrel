@@ -1,0 +1,88 @@
+win32u: look up a program's AppCompatFlags\Layers value by its full path first
+
+sysparams_init() names the AppCompatFlags\Layers value it reads by the
+lower-cased file name of the program alone, so every program of that name
+(two setup.exe in different folders) shares one value. Windows names the
+value by the program's full path.
+
+The value named by the full image path, lower-cased, is now looked up first,
+in HKCU and then in HKLM; without one, the lookup is the one before: the value
+named by the file name, then the default value, HKCU before HKLM. A path
+longer than a value name can be is not looked up. The trace names the value
+that was found.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -5865,7 +5865,7 @@
+     return ERROR_FILE_NOT_FOUND;
+ }
+ 
+-static char *get_app_compat_flags( const WCHAR *appname )
++static char *get_app_compat_flags( const WCHAR *path, const WCHAR *appname, const WCHAR **found )
+ {
+     char buffer[4096];
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+@@ -5874,7 +5874,24 @@
+     HKEY hkey;
+     UINT i;
+ 
+-    if ((hkey = reg_open_hkcu_key( "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers" )))
++    /* a value named by the program's full path first, as on Windows */
++    *found = path;
++    if (path && (hkey = reg_open_hkcu_key( "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers" )))
++    {
++        if (query_reg_value( hkey, path, value, sizeof(buffer) ) && value->Type == REG_SZ)
++            value_str = (WCHAR *)value->Data;
++        NtClose( hkey );
++    }
++
++    if (path && !value_str && (hkey = reg_open_ascii_key( NULL, "Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers" )))
++    {
++        if (query_reg_value( hkey, path, value, sizeof(buffer) ) && value->Type == REG_SZ)
++            value_str = (WCHAR *)value->Data;
++        NtClose( hkey );
++    }
++
++    if (!value_str) *found = appname;
++    if (!value_str && (hkey = reg_open_hkcu_key( "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers" )))
+     {
+         if ((query_reg_value( hkey, appname, value, sizeof(buffer) ) && value->Type == REG_SZ) ||
+             /* Wine extension: set default application flag using the default key value */
+@@ -5900,7 +5917,8 @@
+ 
+ void sysparams_init(void)
+ {
+-    WCHAR buffer[MAX_PATH+16], *p, *appname;
++    WCHAR buffer[MAX_PATH+16], *p, *appname, *path = NULL;
++    const WCHAR *fullpath, *found;
+     char *app_compat_flags = NULL;
+     DWORD i, dispos, dpi_scaling;
+     WCHAR layout[KL_NAMELENGTH];
+@@ -5969,6 +5987,7 @@
+     /* open the app-specific key */
+ 
+     appname = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer;
++    fullpath = appname;
+     if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
+     if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
+     len = lstrlenW( appname );
+@@ -5982,8 +6001,17 @@
+         buffer[i] = 0;
+         appname = buffer;
+ 
+-        app_compat_flags = get_app_compat_flags( appname );
+-        if (app_compat_flags) TRACE( "Found %s AppCompatFlags %s\n", debugstr_w(appname), debugstr_a(app_compat_flags) );
++        /* the full path, lower-cased; none when it is longer than a value name can be */
++        len = lstrlenW( fullpath );
++        if (len < 16384 && (path = malloc( (len + 1) * sizeof(WCHAR) )))
++        {
++            for (len = 0; fullpath[len]; len++) path[len] = RtlDowncaseUnicodeChar( fullpath[len] );
++            path[len] = 0;
++        }
++
++        app_compat_flags = get_app_compat_flags( path, appname, &found );
++        if (app_compat_flags) TRACE( "Found %s AppCompatFlags %s\n", debugstr_w(found), debugstr_a(app_compat_flags) );
++        free( path );
+ 
+         /* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe\X11 Driver */
+         if ((tmpkey = reg_open_hkcu_key( "Software\\Wine\\AppDefaults" )))

@@ -1,0 +1,2283 @@
+#!/usr/bin/python3
+# Kestrel's Windows apps window: the programs of the user's Windows folder, their options, and the folder's settings.
+#
+#   kestrel-windows-apps                the window (one per user: a second start brings the first one forward)
+#   kestrel-windows-apps --delete-all   deletes every Windows program and its data without a window (the launcher's
+#                                       "Windows apps could not start" -> Delete all): exit 0, or 1 when something stayed
+#   kestrel-windows-apps --selftest     the model's checks, without GTK
+#
+# What it shows and changes:
+#   the list      `kestrel-windows-menu list` (installed programs, then "Opened from files"); reread when the applications
+#                 folder or ~/.config/kestrel/windows changes, and the running state every 3 s while the window is shown
+#                 (`kestrel-wine status`, the processes of the Windows folder and kestrel-wine's per-start files)
+#   Open          `kestrel-wine run HASH`;  Uninstall: the program's own uninstaller (the registry's Uninstall keys, matched
+#                 by the deepest install or uninstaller folder) with its arguments through `kestrel-wine installer`;
+#                 Forget: `kestrel-windows-menu forget HASH`
+#   the options   Size (Automatic / Enlarged / Game: full resolution), Renderer (DXVK / Wine OpenGL) and Windows theme
+#                 (Follow desktop / Light) of each program, written to options.tsv the moment they change (KEY, size,
+#                 renderer, theme; a temporary file renamed over it); they apply at the program's next start, so a
+#                 running program shows "Restart to apply"
+#   Settings      the size of Windows programs (the `settings` file: "size follow" or "size N"), Open Windows folder, Licences
+#                 (a window listing the bundle's components, share/licenses/<component>/, each with its licence texts), and
+#                 Delete all Windows programs and data
+#   Stop all      `kestrel-wine stop`, after one question naming how many programs are open
+#   Delete all    stops everything, removes the menu entries (Kestrel's, the task-list aliases and Wine's own for this
+#                 folder), deletes the Windows folder with a walker that never follows a link (a link is removed, never what
+#                 it names, so the Documents, Downloads, ... folders of the Linux home are untouched) and refuses any path
+#                 whose real folder is outside the Windows folder, and clears options.tsv, asked, programs.tsv and
+#                 recent.tsv; `settings` stays. The folder's own records (.kestrel-dpi, .kestrel-layers, ...) go with it.
+#
+# Two halves, like Kestrel's Install apps window: the model (pure Python, no GTK import: --selftest and --delete-all run
+# anywhere) and the GTK 4 view. Its colours are the desktop theme's, light or dark, and follow a change of the theme while
+# it is open (kestrel-gtk-theme.py: GTK 4 cannot read the GTK 3 theme itself; the same style sheet gives Kestrel's windows
+# their title bar, buttons and scrollbars), and it draws with GTK's cairo renderer. Buttons are 36 px high (the title bar's
+# 30 px); under 480 px a row's buttons sit under its name; the window is never taller than the screen (its list scrolls).
+#
+# Test mode (KESTREL_WINDOWS_APPS_TEST=1; refused without it): KESTREL_WINE_CMD and KESTREL_WINDOWS_MENU_CMD name the
+# programs used instead of the ones beside this file, and --shot PREFIX [--width N] renders the window's states to
+# PREFIX-*.png and exits.
+
+import fcntl
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TEST = os.environ.get("KESTREL_WINDOWS_APPS_TEST") == "1"
+TOUCH = 36  # every button's total height, theme padding and border included
+MIN_BUTTON_WIDTH = 88  # a button is at least this wide (a dialog's, Back, the Settings page's)
+OPEN_WIDTH = 72  # a row's Open
+SECOND_WIDTH = 84  # a row's Uninstall or Forget
+GEAR_WIDTH = 40  # the Settings button (a gear)
+GEAR_ICONS = ("preferences-system-symbolic", "emblem-system-symbolic", "applications-system-symbolic")
+ROW = 56  # a row's least height
+ICON = 36  # a row's icon
+ARROW, ARROW_HEIGHT = 24, 48  # the arrow that opens a row's options (over 44 px at any scale's rounding)
+INDENT = ARROW + 12 + ICON + 12  # the options and a narrow row's buttons start under the name
+LABEL_COLUMN = 120  # "Size", "Renderer", "Windows theme"
+NARROW = 480  # under this width a row's buttons sit under its name
+CAP = 900  # the content is at most this wide and centred in a wider window
+TICK = 3  # seconds between two looks at the running programs
+APP_ID = "app.kestrel.WindowsApps"
+
+TITLE = "Windows apps"
+EMPTY_TEXT = "No Windows programs yet. Run an installer here, or open an .exe file in the file manager."
+FROM_FILES = "Opened from files"
+RESTART_LINE = "Applies after Windows programs are restarted"
+RESTART_TO_APPLY = "Restart to apply"
+DELETE_LABEL = "Delete all Windows programs and data"
+# the bundle's licence texts: share/licenses beside this program's bin/
+LICENCES_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "share", "licenses"))
+if TEST and os.environ.get("KESTREL_WINDOWS_APPS_LICENCES"):
+    LICENCES_DIR = os.environ["KESTREL_WINDOWS_APPS_LICENCES"]
+DELETE_QUESTION = ("This deletes every Windows program installed here and its settings and saved data inside the Windows folder. "
+                   "Open Windows programs will be closed. Files in your Linux folders stay.")
+SIZE_VALUES = ("auto", "enlarged", "game")
+SIZE_NAMES = {"auto": "Automatic", "enlarged": "Enlarged", "game": "Game: full resolution"}
+# the names in a row's state line
+SIZE_SHORT = {"auto": "Automatic", "enlarged": "Enlarged", "game": "Game"}
+GAME_HINT = ("For games that run fullscreen at the screen's full resolution. Menus and text in the game will be small. "
+             "A game set to a lower resolution is best left at Automatic.")
+SIZE_HINTS = {"auto": "Sharp at Kestrel's size.",
+              "enlarged": "For old programs that look broken at high DPI: drawn at 100% and enlarged, a little soft.",
+              "game": GAME_HINT}
+RENDERER_VALUES = ("dxvk", "opengl")
+RENDERER_NAMES = {"dxvk": "DXVK", "opengl": "Wine OpenGL"}
+# the Windows theme of a program: the desktop's light or dark look (auto) or always the light one (light), for programs
+# whose own colours do not suit a dark one; the launcher reads it from options.tsv's fourth field
+THEME_VALUES = ("auto", "light")
+THEME_NAMES = {"auto": "Follow desktop", "light": "Light"}
+THEME_HINT = "For programs whose own colours are hard to read on dark."
+# (name, column of options.tsv (0 is the key), values, default), in the order of a program's options tuple
+OPTIONS = [("size", 1, SIZE_VALUES, "auto"), ("renderer", 2, RENDERER_VALUES, "dxvk"), ("theme", 3, THEME_VALUES, "auto")]
+DEFAULT_OPTIONS = tuple(o[3] for o in OPTIONS)
+
+
+def option_names():
+    return [o[0] for o in OPTIONS]
+SETTING_VALUES = ("follow",) + tuple(str(n) for n in range(100, 301, 25))
+# folders an uninstaller or an install location may not be matched by alone: every program is below them
+COMMON_FOLDERS = ("c:", "c:\\program files", "c:\\program files (x86)", "c:\\windows", "c:\\windows\\system32",
+                  "c:\\windows\\syswow64", "c:\\programdata", "c:\\users", "z:")
+UNINSTALL_KEYS = ("software\\microsoft\\windows\\currentversion\\uninstall\\",
+                  "software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall\\")
+
+
+def log(msg):
+    print("kestrel-windows-apps: " + msg, file=sys.stderr)
+
+
+def helper(env_name, name):
+    """A helper beside this file (in the bundle: /opt/kestrel-windows/bin), or in test mode the one an environment variable names."""
+    if TEST and os.environ.get(env_name):
+        return os.path.abspath(os.environ[env_name])
+    return os.path.join(HERE, name)
+
+
+KESTREL_WINE = helper("KESTREL_WINE_CMD", "kestrel-wine")
+MENU_CMD = helper("KESTREL_WINDOWS_MENU_CMD", "kestrel-windows-menu")
+
+
+def load_menu():
+    """kestrel-windows-menu (beside this file) as a module: its places, Windows paths, desktop-file and list helpers."""
+    import importlib.machinery
+    import importlib.util
+    sys.dont_write_bytecode = True  # nothing is written beside the helpers
+    path = os.path.join(HERE, "kestrel-windows-menu")
+    loader = importlib.machinery.SourceFileLoader("kestrel_windows_menu", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+menu = load_menu()
+
+
+def load_look():
+    """The desktop theme's look (kestrel-gtk-theme.py): the bundle's copy in share/ (in a checkout the guest tools'
+    guest/tools/lib); None when it cannot be read."""
+    import importlib.machinery
+    import importlib.util
+    sys.dont_write_bytecode = True  # nothing is written beside the helpers
+    for path in (os.path.join(HERE, "..", "share", "kestrel-gtk-theme.py"),
+                 os.path.join(HERE, "..", "tools", "lib", "kestrel-gtk-theme.py")):
+        if not os.path.isfile(path):
+            continue
+        try:
+            loader = importlib.machinery.SourceFileLoader("kestrel_gtk_theme", path)
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+        except Exception as e:  # the window still opens, in GTK's own colours
+            log("the theme's look could not be read: %s" % e)
+            return None
+    return None
+
+
+def home_places():
+    """The user's places, always the Windows folder kestrel-wine uses (a WINEPREFIX in the environment is ignored: Delete all
+    must never reach another folder); None without a usable HOME."""
+    home = os.environ.get("HOME", "")
+    if not home or not os.path.isabs(home) or os.path.realpath(home) == "/":
+        return None
+    return menu.Places(home)
+
+
+def helper_env():
+    """The environment of the helpers this window starts: the caller's, without a WINEPREFIX of its own."""
+    env = dict(os.environ)
+    env.pop("WINEPREFIX", None)
+    return env
+
+
+# ---- the model: no GTK in it ----
+class Program:
+    """One row: an installed program (kind "installed") or one opened from a file (kind "file")."""
+
+    def __init__(self, kind, hash_, key, path, name, args="", icon=""):
+        self.kind = kind
+        self.hash = hash_
+        self.key = key
+        self.path = path
+        self.name = name
+        self.args = args
+        self.icon = icon
+        self.uninstaller = None  # its uninstaller: (Windows path, arguments) (installed programs only)
+
+    def folder(self):
+        """The folder shown under a program opened from a file: the Linux folder for a Z: path, else the Windows folder."""
+        d = self.path.replace("/", "\\").rsplit("\\", 1)[0]
+        if len(d) >= 2 and d[1] == ":" and d[0] in "zZ":
+            return d[2:].replace("\\", "/") or "/"
+        return d
+
+    def __repr__(self):
+        return "Program(%s %s %s)" % (self.kind, self.hash, self.name)
+
+
+def parse_list(text):
+    """The lines of `kestrel-windows-menu list` as programs: installed ones first, then those opened from files (a hash
+    already listed as installed is not repeated)."""
+    out, seen = [], set()
+    for line in text.splitlines():
+        f = line.split("\t")
+        if f[0] == "installed" and len(f) >= 7 and f[1]:
+            p = Program("installed", f[1], f[2], f[3], f[5] or menu.exe_name(f[3]), f[4], f[6])
+        elif f[0] == "file" and len(f) >= 5 and f[1]:
+            p = Program("file", f[1], f[2], f[3], f[4] or menu.exe_name(f[3]))
+        else:
+            continue
+        if p.hash in seen:
+            continue
+        seen.add(p.hash)
+        out.append(p)
+    return out
+
+
+def read_options(path):
+    """options.tsv as {KEY: (size, renderer, theme)}; a missing or bad value is the default; later fields are ignored."""
+    out = {}
+    for r in menu.read_tsv(path):
+        if not r or not r[0]:
+            continue
+        out[r[0]] = tuple(r[c] if len(r) > c and r[c] in values else d for _, c, values, d in OPTIONS)
+    return out
+
+
+def options_text(opts):
+    """options.tsv's text: one line per program whose options are not all the default, sorted by key; each option in its
+    column (a column between them empty), nothing after the last one that is not the default."""
+    lines = []
+    for k, vals in sorted(opts.items()):
+        if tuple(vals) == DEFAULT_OPTIONS:
+            continue
+        row = [k] + [""] * max(o[1] for o in OPTIONS)
+        for (_, c, _, d), v in zip(OPTIONS, vals):
+            row[c] = v
+        while len(row) > 3 and row[-1] in ("",) + tuple(o[3] for o in OPTIONS if o[1] == len(row) - 1):
+            row.pop()
+        lines.append("\t".join(row) + "\n")
+    return "".join(lines)
+
+
+def write_options(path, opts):
+    text = options_text(opts)
+    if not text and not os.path.exists(path):
+        return
+    menu.write_atomic(path, text)
+
+
+def read_size_setting(path):
+    """The `settings` file's size: "follow" (also for a missing file or a bad value) or "100" ... "300"."""
+    v = "follow"
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0] == "size":
+                    v = p[1]
+    except OSError:
+        pass
+    return v if v in SETTING_VALUES else "follow"
+
+
+def write_size_setting(path, value):
+    """Replaces the size line of `settings` (other lines kept), written through a temporary file."""
+    if value not in SETTING_VALUES:
+        raise ValueError(value)
+    lines = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln.rstrip("\n") for ln in f if ln.split()[:1] != ["size"]]
+    except OSError:
+        pass
+    menu.write_atomic(path, "\n".join(lines + ["size " + value]) + "\n")
+
+
+def setting_label(v):
+    return "Follow Kestrel" if v == "follow" else v + "%"
+
+
+def percent_of(dpi):
+    """A DPI as the percent of 96, rounded to whole percent (168 -> 175)."""
+    return int(dpi * 100 / 96.0 + 0.5) if dpi > 0 else 0
+
+
+def size_line(setting, wanted_dpi):
+    """The footer: "Size of Windows programs: Follow Kestrel (175%)" or "Size of Windows programs: 150%"."""
+    if setting == "follow":
+        pct = percent_of(wanted_dpi)
+        return "Size of Windows programs: Follow Kestrel" + (" (%d%%)" % pct if pct else "")
+    return "Size of Windows programs: %s%%" % setting
+
+
+def parse_status(text):
+    """`kestrel-wine status`: (open programs, stale) or (None, False) when unreadable."""
+    p = text.split()
+    if not p or not p[0].isdigit():
+        return None, False
+    return int(p[0]), "stale" in p[1:]
+
+
+def parse_dpi(text):
+    """`kestrel-wine dpi`: (wanted, written); 0 for an unreadable value."""
+    p = text.split()
+    vals = [int(x) if x.isdigit() else 0 for x in p[:2]]
+    return tuple(vals + [0] * (2 - len(vals)))
+
+
+def stop_question(n):
+    return "Stop 1 Windows program?" if n == 1 else "Stop %d Windows programs?" % n
+
+
+def state_line(opts, running, pending):
+    """A row's state: "Running", the options that differ from the default, then "Restart to apply" (an option changed while
+    the program runs)."""
+    parts = ["Running"] if running or pending else []
+    shown = {"size": ("Size: ", SIZE_SHORT), "renderer": ("Renderer: ", RENDERER_NAMES), "theme": ("Theme: ", THEME_NAMES)}
+    for (name, _, _, d), v in zip(OPTIONS, opts):
+        if v != d:
+            parts.append(shown[name][0] + shown[name][1][v])
+    if pending:
+        parts.append(RESTART_TO_APPLY)
+    return " · ".join(parts)
+
+
+class Model:
+    """The rows, their options and running state, and the changes made while a program runs."""
+
+    def __init__(self, places):
+        self.places = places
+        self.programs = []
+        self.opts = {}
+        self.running = set()  # keys of running programs
+        self.pending = {}  # key -> {option: value when first changed while running}
+        self.expanded = None  # the hash of the row whose options are open
+        self.open_count = None  # `kestrel-wine status`: programs open (None: not known yet)
+        self.stale = False
+        self.wanted_dpi = 0
+        self.setting = "follow"
+
+    def load(self, list_text):
+        self.programs = parse_list(list_text)
+        self.opts = read_options(self.places.options)
+        self.setting = read_size_setting(os.path.join(self.places.conf, "settings"))
+        if self.expanded not in {p.hash for p in self.programs}:
+            self.expanded = None
+
+    def installed(self):
+        return [p for p in self.programs if p.kind == "installed"]
+
+    def from_files(self):
+        return [p for p in self.programs if p.kind == "file"]
+
+    def empty(self):
+        return not self.programs
+
+    def options(self, key):
+        return self.opts.get(key, DEFAULT_OPTIONS)
+
+    def set_running(self, keys):
+        self.running = set(keys)
+        for k in list(self.pending):
+            if k not in self.running:
+                del self.pending[k]
+
+    def set_option(self, key, which, value):
+        """Writes one option at once; a change while the program runs is remembered until it ends (or is undone)."""
+        names = option_names()
+        if which not in names or value not in OPTIONS[names.index(which)][2]:
+            raise ValueError(value)
+        i = names.index(which)
+        old = self.options(key)[i]
+        if value == old:
+            return False
+        # reread first: kestrel-windows-menu forget may have changed the file
+        self.opts = read_options(self.places.options)
+        vals = list(self.opts.get(key, DEFAULT_OPTIONS))
+        vals[i] = value
+        self.opts[key] = tuple(vals)
+        write_options(self.places.options, self.opts)
+        if key in self.running:
+            p = self.pending.setdefault(key, {})
+            if which not in p:
+                p[which] = old
+            elif p[which] == value:
+                del p[which]
+            if not p:
+                del self.pending[key]
+        return True
+
+    def is_pending(self, key, which=None):
+        p = self.pending.get(key, {})
+        return bool(p) if which is None else which in p
+
+    def state(self, prog):
+        return state_line(self.options(prog.key), prog.key in self.running, self.is_pending(prog.key))
+
+    def toggle(self, h):
+        self.expanded = None if self.expanded == h else h
+
+    def footer(self):
+        return size_line(self.setting, self.wanted_dpi)
+
+    def restart_offered(self):
+        return bool(self.stale and self.open_count)
+
+
+# ---- running programs ----
+def running_keys(prefix, proc="/proc", uid=None):
+    """The keys of the programs running in this Windows folder: processes of this user whose environment names the folder
+    as WINEPREFIX; Wine shows a program's full Windows path as its first argument."""
+    want = {b"WINEPREFIX=" + os.fsencode(prefix), b"WINEPREFIX=" + os.fsencode(os.path.realpath(prefix))}
+    uid = os.getuid() if uid is None else uid
+    out = set()
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        base = os.path.join(proc, pid)
+        try:
+            if os.stat(base).st_uid != uid:
+                continue
+            with open(os.path.join(base, "environ"), "rb") as f:
+                env = set(f.read().split(b"\0"))
+            if not env & want:
+                continue
+            with open(os.path.join(base, "cmdline"), "rb") as f:
+                arg0 = f.read().split(b"\0")[0].decode("utf-8", "replace")
+        except OSError:
+            continue
+        if len(arg0) > 3 and arg0[1:3] == ":\\":
+            out.add(arg0.lower())
+    return out
+
+
+def run_hashes(rundir, prefix, proc="/proc", uid=None, now=None):
+    """The programs kestrel-wine started that still run: its per-start files (named by pid; the first line the program's hash).
+    A file counts while its pid is a process of this user whose environment names the folder as WINEPREFIX, or in its first
+    minute while the pid is this user's (the program may not be Wine yet): a session that ended without removing a file
+    leaves a pid that another program, or another user's, may have again."""
+    want = {b"WINEPREFIX=" + os.fsencode(prefix), b"WINEPREFIX=" + os.fsencode(os.path.realpath(prefix))}
+    uid = os.getuid() if uid is None else uid
+    now = time.time() if now is None else now
+    out = set()
+    try:
+        names = os.listdir(rundir)
+    except OSError:
+        return out
+    for n in names:
+        if not n.isdigit():
+            continue
+        path, base = os.path.join(rundir, n), os.path.join(proc, n)
+        try:
+            young = now - os.stat(path).st_mtime < 60
+            if os.stat(base).st_uid != uid:
+                continue
+            try:
+                with open(os.path.join(base, "environ"), "rb") as f:
+                    ours = bool(set(f.read().split(b"\0")) & want)
+            except OSError:
+                ours = False
+            if not (ours or young):
+                continue
+            with open(path, encoding="utf-8") as f:
+                h = f.readline().strip()
+        except OSError:
+            continue
+        if h:
+            out.add(h)
+    return out
+
+
+# ---- uninstallers: the registry's Uninstall keys ----
+def reg_unescape(s):
+    """A string of Wine's registry files: \\\\ \\" \\n \\t \\r \\0 and \\xHHHH escapes."""
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c != "\\" or i + 1 >= len(s):
+            out.append(c)
+            i += 1
+            continue
+        n = s[i + 1]
+        if n == "x":
+            j = i + 2
+            while j < len(s) and j < i + 6 and s[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j > i + 2:
+                out.append(chr(int(s[i + 2:j], 16)))
+                i = j
+                continue
+        out.append({"n": "\n", "t": "\t", "r": "\r", "0": "\0", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}.get(n, n))
+        i += 2
+    return "".join(out)
+
+
+def _quoted(s, start):
+    """The quoted string that starts at s[start] ('"'): (raw content, index after the closing quote) or (None, len)."""
+    i = start + 1
+    while i < len(s):
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == '"':
+            return s[start + 1:i], i + 1
+        i += 1
+    return None, len(s)
+
+
+def uninstall_entries(text):
+    """The Uninstall keys of a Wine registry file's text: list of {value name (lower case): string value}."""
+    out, cur = [], None
+    for line in text.splitlines():
+        if line.startswith("["):
+            end = line.rfind("]")
+            name = reg_unescape(line[1:end] if end > 0 else line[1:]).lower()
+            cur = None
+            for k in UNINSTALL_KEYS:
+                if name.startswith(k) and "\\" not in name[len(k):] and len(name) > len(k):
+                    cur = {}
+                    out.append(cur)
+            continue
+        if cur is None or not line.startswith('"'):
+            continue
+        raw, pos = _quoted(line, 0)
+        if raw is None or pos >= len(line) or line[pos] != "=":
+            continue
+        rest = line[pos + 1:]
+        if rest.startswith("str(2):"):
+            rest = rest[7:]
+        if not rest.startswith('"'):
+            continue
+        val, _ = _quoted(rest, 0)
+        if val is not None:
+            cur[reg_unescape(raw).lower()] = reg_unescape(val)
+    return out
+
+
+def norm_folder(p):
+    return p.strip().strip('"').replace("/", "\\").rstrip("\\").lower()
+
+
+def command_exe(cmd):
+    """The program a command line starts: the quoted first word, else everything up to and including ".exe"."""
+    return command_split(cmd)[0]
+
+
+def command_split(cmd):
+    """A command line as (program, arguments): the quoted first word, else everything up to and including ".exe"; the
+    arguments are the rest, as one string (Windows programs split their own command line)."""
+    cmd = cmd.strip()
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        return (cmd[1:end], cmd[end + 1:].strip()) if end > 0 else ("", "")
+    i = cmd.lower().find(".exe")
+    if i >= 0:
+        return cmd[:i + 4], cmd[i + 4:].strip()
+    parts = cmd.split(" ", 1)
+    return parts[0], (parts[1].strip() if len(parts) > 1 else "")
+
+
+def windows_args(s):
+    """A Windows command line's arguments as a list, split as Windows programs split theirs (the rules of kestrel-wine's
+    split_args): spaces outside quotes part them, 2N backslashes before a quote are N and the quote counts, 2N+1 are N and
+    a literal quote, "" inside quotes is a quote."""
+    out, arg, have, q, i, n = [], "", False, False, 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            b = 0
+            while i < n and s[i] == "\\":
+                b += 1
+                i += 1
+            if i < n and s[i] == '"':
+                arg += "\\" * (b // 2)
+                if b % 2:
+                    arg += '"'
+                    i += 1
+            else:
+                arg += "\\" * b
+            have = True
+            continue
+        if c == '"':
+            if q and i + 1 < n and s[i + 1] == '"':
+                arg += '"'
+                i += 2
+                continue
+            q = not q
+            have = True
+            i += 1
+            continue
+        if not q and c in " \t":
+            if have:
+                out.append(arg)
+            arg, have = "", False
+            i += 1
+            continue
+        arg += c
+        have = True
+        i += 1
+    if have:
+        out.append(arg)
+    return out
+
+
+def under(path, folder):
+    """True when the program at PATH (lower case Windows path) is in FOLDER or below it, and FOLDER is not one every program
+    is below (the drive, Program Files, Windows)."""
+    if not folder or folder in COMMON_FOLDERS:
+        return False
+    d = path.rsplit("\\", 1)[0]
+    return d == folder or d.startswith(folder + "\\")
+
+
+def find_uninstaller(entries, program_path, exists=lambda p: True):
+    """The uninstaller of the program at PROGRAM_PATH as (Windows path, arguments), from Uninstall entries: the entry whose
+    install folder or whose uninstaller's folder holds the program, the deepest of these folders winning, else the entry
+    whose icon is the program. Only an .exe started without msiexec; None when none fits. The arguments are those of the
+    UninstallString ("Foo.exe /uninstall" started without them would start the program itself)."""
+    path = program_path.replace("/", "\\").lower()
+    folder_tests = (
+        lambda e: norm_folder(e.get("installlocation", "")),
+        lambda e: norm_folder(command_exe(e.get("uninstallstring", ""))).rsplit("\\", 1)[0])
+    icon_test = lambda e: path.rsplit("\\", 1)[0] if norm_folder(e.get("displayicon", "").split(",")[0]) == path else ""
+    for tests in (folder_tests, (icon_test,)):
+        best, best_len = None, -1
+        for e in entries:
+            exe, args = command_split(e.get("uninstallstring", ""))
+            if not exe.lower().endswith(".exe") or menu.exe_name(exe).lower() == "msiexec.exe":
+                continue
+            for test in tests:
+                folder = test(e)
+                if folder and under(path, folder) and len(folder) > best_len and exists(exe):
+                    best, best_len = (exe, args), len(folder)
+        if best:
+            return best
+    return None
+
+
+def read_uninstall_entries(prefix):
+    out = []
+    for f in ("system.reg", "user.reg"):
+        try:
+            with open(os.path.join(prefix, f), encoding="utf-8", errors="replace") as fh:
+                out += uninstall_entries(fh.read())
+        except OSError:
+            pass
+    return out
+
+
+# ---- licences ----
+# the bundle's components by their folder in share/licenses (a part of one, such as fex/External/fmt, is "FEX: fmt")
+LICENCE_NAMES = {"wine": "Wine", "fex": "FEX", "box64": "Box64", "dxvk": "DXVK", "llvm-mingw": "LLVM MinGW runtime"}
+LICENCE_ORDER = ("wine", "fex", "box64", "dxvk", "llvm-mingw")
+LICENCE_CAP = 1 << 20  # a licence file is shown up to this many bytes
+
+
+def licence_file_order(name):
+    """The order of a component's files: its LICENSE (or LICENCE) first, then COPYING files, then the others (AUTHORS)."""
+    up = name.upper()
+    return (0 if up.startswith("LICEN") else 1 if up.startswith("COPY") else 2, name.lower())
+
+
+def licence_components(root):
+    """[(name, folder under ROOT, [file names])]: every folder under ROOT that holds files (links are neither followed nor
+    shown; licence files before others such as AUTHORS), the components of LICENCE_ORDER first, then the others by name; a
+    component before its parts."""
+    out = []
+    for dirpath, dirs, files in os.walk(root):
+        dirs.sort()
+        rel = os.path.relpath(dirpath, root)
+        names = sorted((f for f in files if not os.path.islink(os.path.join(dirpath, f))
+                        and os.path.isfile(os.path.join(dirpath, f))),
+                       key=licence_file_order)
+        if rel == "." or not names:
+            continue
+        top = rel.split(os.sep)[0]
+        base = LICENCE_NAMES.get(top, top)
+        out.append((base if rel == top else "%s: %s" % (base, os.path.basename(rel)), rel, names))
+
+    def order(c):
+        top = c[1].split(os.sep)[0]
+        return (LICENCE_ORDER.index(top) if top in LICENCE_ORDER else len(LICENCE_ORDER), top, c[1] != top, c[1].lower())
+    return sorted(out, key=order)
+
+
+def licence_text(root, folder, files):
+    """The texts of FILES in ROOT/FOLDER, each under its file name; a long file is cut at LICENCE_CAP."""
+    parts = []
+    for f in files:
+        try:
+            with open(os.path.join(root, folder, f), "rb") as fh:
+                data = fh.read(LICENCE_CAP + 1)
+            text = data[:LICENCE_CAP].decode("utf-8", "replace") + ("\n[...]" if len(data) > LICENCE_CAP else "")
+        except OSError as e:
+            text = "(it could not be read: %s)" % e.strerror
+        parts.append("%s\n\n%s" % (f, text.rstrip("\n")))
+    return "\n\n\n".join(parts) + "\n"
+
+
+# ---- Delete all ----
+class Refused(Exception):
+    pass
+
+
+def inside(real, root_real):
+    return real == root_real or real.startswith(root_real.rstrip(os.sep) + os.sep)
+
+
+def delete_tree(root):
+    """Deletes ROOT and everything below it without following any link: a link is removed, never what it names; a folder is
+    entered only by a handle opened without following links, and only when its real path is inside ROOT's. ROOT itself
+    being a link removes the link alone. Returns the paths that could not be deleted."""
+    left = []
+    if not os.path.lexists(root):
+        return left
+    if os.path.islink(root) or not os.path.isdir(root):
+        try:
+            os.unlink(root)
+        except OSError:
+            left.append(root)
+        return left
+    root_real = os.path.realpath(root)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(root, flags)
+    except OSError:
+        return [root]
+    try:
+        _empty(fd, root, root_real, flags, left)
+    finally:
+        os.close(fd)
+    try:
+        os.rmdir(root)
+    except OSError:
+        left.append(root)
+    return left
+
+
+def _retry(fd, op):
+    """op(); once more after giving the folder (fd) write permission when it was refused."""
+    try:
+        op()
+    except PermissionError:
+        os.fchmod(fd, 0o700)
+        op()
+
+
+def _empty(fd, path, root_real, flags, left):
+    if not inside(os.path.realpath(path), root_real):
+        raise Refused(path)
+    try:
+        with os.scandir(fd) as it:
+            entries = [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+    except OSError:
+        left.append(path)
+        return
+    for name, is_dir in entries:
+        child = os.path.join(path, name)
+        try:
+            if is_dir:
+                try:
+                    cfd = os.open(name, flags, dir_fd=fd)
+                except PermissionError:
+                    os.chmod(name, 0o700, dir_fd=fd)
+                    cfd = os.open(name, flags, dir_fd=fd)
+                try:
+                    _empty(cfd, child, root_real, flags, left)
+                finally:
+                    os.close(cfd)
+                _retry(fd, lambda: os.rmdir(name, dir_fd=fd))
+            else:
+                _retry(fd, lambda: os.unlink(name, dir_fd=fd))
+        except Refused:
+            left.append(child)
+        except OSError:
+            left.append(child)
+
+
+entry_prefix = menu.entry_prefix
+
+
+def remove_entries(places):
+    """The menu entries of this Windows folder: Kestrel's (kestrel-windows-HASH.desktop), the task-list aliases, and the
+    entries Wine made for this folder (others' entries, and files without Kestrel's marks, stay). True when one went."""
+    changed = False
+    try:
+        names = os.listdir(places.apps)
+    except OSError:
+        names = []
+    for f in names:
+        full = os.path.join(places.apps, f)
+        if not f.endswith(".desktop") or os.path.islink(full) or not os.path.isfile(full):
+            continue
+        entry = menu.read_desktop(full) or []
+        if (f.startswith(menu.PREFIX) and menu.value(entry, menu.KEY_FIELD) is not None) or \
+                menu.value(entry, menu.ALIAS_FIELD) is not None:
+            os.unlink(full)
+            changed = True
+    mine = os.path.realpath(places.prefix)
+    for d, dirs, files in os.walk(places.wine_apps, topdown=False):
+        for f in files:
+            full = os.path.join(d, f)
+            if f.endswith(".desktop") and not os.path.islink(full):
+                pfx = entry_prefix(menu.read_desktop(full) or [])
+                if pfx is not None and os.path.realpath(pfx) == mine:
+                    os.unlink(full)
+                    changed = True
+        if d != places.wine_apps:
+            try:
+                os.rmdir(d)  # only when empty
+            except OSError:
+                pass
+    return changed
+
+
+def take_lock(path, wait):
+    """kestrel-wine's lock (it is held while the folder is set up), waiting at most WAIT seconds: the fd, or None."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() > end:
+                os.close(fd)
+                return None
+            time.sleep(0.2)
+
+
+def stop_all(timeout=30):
+    try:
+        subprocess.run([KESTREL_WINE, "stop"], env=helper_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+DELETING = ".kestrel-deleting"  # the Windows folder's name while Delete all removes it
+
+
+def delete_all(places, lock_wait=None):
+    """Delete all: stop, the menu entries, the Windows folder (and an interrupted set-up's), the lists and options; the
+    size setting stays. The folder is first renamed to PREFIX.kestrel-deleting, so a Delete all cut off half way leaves no
+    half folder that kestrel-wine would take for a Windows folder: the next Delete all, or kestrel-wine's next set-up,
+    removes what is left. lock_wait: seconds to wait for kestrel-wine's lock (None: do not take it; the launcher's error
+    path calls this while it holds the lock). Returns (ok, message)."""
+    stop_all()
+    lock = None
+    if lock_wait is not None:
+        lock = take_lock(places.lock, lock_wait)
+        if lock is None:
+            return False, "Windows apps are being set up. Try again when that is done."
+    try:
+        left = []
+        gone = places.prefix + DELETING
+        if os.path.lexists(places.prefix):
+            if os.path.lexists(gone):  # an earlier Delete all that was cut off
+                left += delete_tree(gone)
+            try:
+                os.rename(places.prefix, gone)
+            except OSError:
+                left += delete_tree(places.prefix)
+        changed = remove_entries(places)
+        for root in (gone, places.prefix + ".kestrel-new"):
+            left += delete_tree(root)
+        for f in ("options.tsv", "asked", "programs.tsv", "recent.tsv"):
+            try:
+                os.unlink(os.path.join(places.conf, f))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                left.append(os.path.join(places.conf, f))
+        if changed:
+            try:
+                subprocess.run(["update-desktop-database", places.apps], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if left:
+            for p in left[:20]:
+                log("not deleted: " + p)
+            return False, "Some files could not be deleted."
+        return True, ""
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+# ---- self-test ----
+def selftest():
+    import tempfile
+
+    def eq(what, a, b):
+        if a != b:
+            print("selftest FAILED: %s: %r != %r" % (what, a, b), file=sys.stderr)
+            sys.exit(1)
+
+    lst = ("installed\taaaa000000000001\tc:\\program files\\notepad++\\notepad++.exe\tC:\\Program Files\\Notepad++\\notepad++.exe"
+           "\t\tNotepad++\tnpp.0\n"
+           "installed\taaaa000000000002\tc:\\program files\\7-zip\\7zfm.exe\tC:\\Program Files\\7-Zip\\7zFM.exe\t-x\t\t\n"
+           "file\tbbbb000000000001\tz:\\home\\u\\games\\a b\\game.exe\tZ:\\home\\u\\games\\a b\\game.exe\tgame.exe\n"
+           "file\taaaa000000000001\tc:\\x.exe\tC:\\x.exe\tx.exe\n"
+           "bad line\n")
+    ps = parse_list(lst)
+    eq("list kinds", [p.kind for p in ps], ["installed", "installed", "file"])
+    eq("list name", ps[0].name, "Notepad++")
+    eq("list name from the exe", ps[1].name, "7zFM.exe")
+    eq("list args", ps[1].args, "-x")
+    eq("file folder (Z: as Linux)", ps[2].folder(), "/home/u/games/a b")
+    eq("file folder (C:)", Program("file", "h", "k", "C:\\Games\\x.exe", "x").folder(), "C:\\Games")
+
+    d = tempfile.mkdtemp()
+    try:
+        places = menu.Places(d)
+        os.makedirs(places.conf)
+        with open(places.options, "w") as f:
+            f.write("c:\\a.exe\tenlarged\topengl\twayland\nc:\\b.exe\tbogus\tdxvk\n")
+        eq("options read (an unknown theme is auto)", read_options(places.options),
+           {"c:\\a.exe": ("enlarged", "opengl", "auto"), "c:\\b.exe": ("auto", "dxvk", "auto")})
+        m = Model(places)
+        m.load(lst)
+        eq("default options", m.options(ps[0].key), DEFAULT_OPTIONS)
+        eq("set option", m.set_option(ps[0].key, "size", "enlarged"), True)
+        eq("set again is no change", m.set_option(ps[0].key, "size", "enlarged"), False)
+        eq("round trip", read_options(places.options)[ps[0].key], ("enlarged", "dxvk", "auto"))
+        eq("Game round trip", (m.set_option(ps[0].key, "size", "game"), read_options(places.options)[ps[0].key]),
+           (True, ("game", "dxvk", "auto")))
+        eq("Game in the state line", state_line(("game", "dxvk", "auto"), False, False), "Size: Game")
+        eq("theme in the state line", state_line(("auto", "dxvk", "light"), False, False), "Theme: Light")
+        # the theme: the fourth field, kept when another option changes, a line of its own when only it differs
+        eq("theme set", m.set_option(ps[1].key, "theme", "light"), True)
+        eq("theme alone is written", "%s\tauto\tdxvk\tlight\n" % ps[1].key in open(places.options).read(), True)
+        m.set_option(ps[1].key, "size", "enlarged")
+        eq("theme kept when the size changes", read_options(places.options)[ps[1].key], ("enlarged", "dxvk", "light"))
+        m.set_option(ps[1].key, "theme", "auto")
+        eq("auto theme leaves no fourth field", "%s\tenlarged\tdxvk\n" % ps[1].key in open(places.options).read(), True)
+        m.set_option(ps[1].key, "size", "auto")
+        eq("all default again: no line", ps[1].key in open(places.options).read(), False)
+        try:
+            m.set_option(ps[1].key, "theme", "dark")
+            eq("bad theme refused", True, False)
+        except ValueError:
+            pass
+        with open(places.options + ".t", "w") as f:
+            f.write("c:\\o.exe\tenlarged\topengl\nc:\\p.exe\tauto\tdxvk\tlight\textra\n")
+        eq("old three-field lines and later fields", read_options(places.options + ".t"),
+           {"c:\\o.exe": ("enlarged", "opengl", "auto"), "c:\\p.exe": ("auto", "dxvk", "light")})
+        eq("old lines written back unchanged", options_text(read_options(places.options + ".t")),
+           "c:\\o.exe\tenlarged\topengl\nc:\\p.exe\tauto\tdxvk\tlight\n")
+        os.remove(places.options + ".t")
+        with open(places.options + ".t", "w") as f:
+            f.write("c:\\g.exe\tGame\tdxvk\nc:\\h.exe\tgames\topengl\n")
+        eq("a size it does not know is Automatic", read_options(places.options + ".t"),
+           {"c:\\g.exe": ("auto", "dxvk", "auto"), "c:\\h.exe": ("auto", "opengl", "auto")})
+        os.remove(places.options + ".t")
+        m.set_option(ps[0].key, "size", "enlarged")
+        eq("defaults are not written", "c:\\b.exe" in open(places.options).read(), False)
+        m.set_option(ps[0].key, "size", "auto")
+        eq("back to default drops the line", ps[0].key in open(places.options).read(), False)
+        eq("no temporary file left", sorted(os.listdir(places.conf)), ["options.tsv"])
+        # Restart to apply: only for a change while the program runs, gone when undone or when it ends
+        eq("state default", m.state(ps[0]), "")
+        m.set_running({ps[0].key})
+        eq("state running", m.state(ps[0]), "Running")
+        m.set_option(ps[0].key, "size", "enlarged")
+        eq("state changed while running", m.state(ps[0]), "Running · Size: Enlarged · Restart to apply")
+        eq("pending names the option", (m.is_pending(ps[0].key, "size"), m.is_pending(ps[0].key, "renderer")), (True, False))
+        m.set_option(ps[0].key, "theme", "light")
+        eq("theme changed while running", m.state(ps[0]), "Running · Size: Enlarged · Theme: Light · Restart to apply")
+        m.set_option(ps[0].key, "theme", "auto")
+        m.set_option(ps[0].key, "size", "auto")
+        eq("undone: running again", m.state(ps[0]), "Running")
+        m.set_option(ps[0].key, "renderer", "opengl")
+        m.set_running(set())
+        eq("ended: options only", m.state(ps[0]), "Renderer: Wine OpenGL")
+        m.set_option(ps[1].key, "size", "enlarged")
+        eq("not running: no restart", m.state(ps[1]), "Size: Enlarged")
+        try:
+            m.set_option(ps[1].key, "size", "huge")
+            eq("bad value refused", True, False)
+        except ValueError:
+            pass
+        # settings
+        sp = os.path.join(places.conf, "settings")
+        eq("setting default", read_size_setting(sp), "follow")
+        with open(sp, "w") as f:
+            f.write("other 1\nsize 150\n")
+        eq("setting read", read_size_setting(sp), "150")
+        write_size_setting(sp, "follow")
+        eq("setting written, other lines kept", open(sp).read(), "other 1\nsize follow\n")
+        with open(sp, "w") as f:
+            f.write("size 130\n")
+        eq("setting off the steps", read_size_setting(sp), "follow")
+    finally:
+        import shutil
+        shutil.rmtree(d)
+
+    eq("size follow", size_line("follow", 168), "Size of Windows programs: Follow Kestrel (175%)")
+    eq("size follow 100", size_line("follow", 96), "Size of Windows programs: Follow Kestrel (100%)")
+    eq("size follow unknown", size_line("follow", 0), "Size of Windows programs: Follow Kestrel")
+    eq("size fixed", size_line("250", 240), "Size of Windows programs: 250%")
+    eq("percent 250", percent_of(240), 250)
+    eq("setting labels", [setting_label(v) for v in SETTING_VALUES[:3]], ["Follow Kestrel", "100%", "125%"])
+    eq("setting steps", SETTING_VALUES[-1], "300")
+    eq("status", parse_status("2 stale\n"), (2, True))
+    eq("status plain", parse_status("0\n"), (0, False))
+    eq("status bad", parse_status(""), (None, False))
+    eq("dpi", parse_dpi("168 144\n"), (168, 144))
+    eq("dpi bad", parse_dpi("x"), (0, 0))
+    eq("stop one", stop_question(1), "Stop 1 Windows program?")
+    eq("stop two", stop_question(2), "Stop 2 Windows programs?")
+
+    reg = r'''WINE REGISTRY Version 2
+;; All keys relative to \\Machine
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall] 1700000000
+"Bogus"="C:\\unins.exe"
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\7-Zip] 1700000000
+#time=1da
+"DisplayIcon"="C:\\Program Files\\7-Zip\\7zFM.exe"
+"InstallLocation"="C:\\Program Files\\7-Zip\\"
+"UninstallString"="\"C:\\Program Files\\7-Zip\\Uninstall.exe\""
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Notepad++] 1700000000
+"DisplayIcon"="C:\\Program Files\\Notepad++\\notepad++.exe"
+"UninstallString"="C:\\Program Files\\Notepad++\\uninstall.exe"
+
+[Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Audacity_is1] 1700000000
+"InstallLocation"=str(2):"C:\\Program Files (x86)\\Audacity\\"
+"UninstallString"="\"C:\\Program Files (x86)\\Audacity\\unins000.exe\""
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{1234}] 1700000000
+"InstallLocation"="C:\\Program Files\\MsiApp\\"
+"UninstallString"="MsiExec.exe /X{1234}"
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Broad] 1700000000
+"InstallLocation"="C:\\Program Files\\"
+"UninstallString"="C:\\Program Files\\broad-unins.exe"
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Caf\xe9] 1700000000
+"InstallLocation"="C:\\Caf\xe9\\"
+"UninstallString"="\"C:\\Caf\xe9\\un.exe\" /S"
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Suite] 1700000000
+"InstallLocation"="C:\\Suite\\"
+"UninstallString"="C:\\Suite\\unins.exe"
+
+[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SuiteTool] 1700000000
+"UninstallString"="C:\\Suite\\Tool\\Update.exe --uninstall -s"
+'''
+    es = uninstall_entries(reg)
+    eq("uninstall entries", len(es), 8)
+    eq("unescape quotes", es[0]["uninstallstring"], '"C:\\Program Files\\7-Zip\\Uninstall.exe"')
+    eq("unescape hex", reg_unescape("Caf\\xe9 \\x4e2d"), "Caf\xe9 \u4e2d")
+    fu = find_uninstaller
+    eq("by install folder", fu(es, "C:\\Program Files\\7-Zip\\7zFM.exe"), ("C:\\Program Files\\7-Zip\\Uninstall.exe", ""))
+    eq("by install folder, below it", fu(es, "C:\\Program Files\\7-Zip\\bin\\x.exe"),
+       ("C:\\Program Files\\7-Zip\\Uninstall.exe", ""))
+    eq("by the uninstaller's folder", fu(es, "C:\\Program Files\\Notepad++\\notepad++.exe"),
+       ("C:\\Program Files\\Notepad++\\uninstall.exe", ""))
+    eq("wow64 key, str(2)", fu(es, "C:\\Program Files (x86)\\Audacity\\Audacity.exe"),
+       ("C:\\Program Files (x86)\\Audacity\\unins000.exe", ""))
+    eq("the deepest folder wins, an uninstaller's folder over a wider install folder",
+       fu(es, "C:\\Suite\\Tool\\tool.exe"), ("C:\\Suite\\Tool\\Update.exe", "--uninstall -s"))
+    eq("the install folder for the rest of it", fu(es, "C:\\Suite\\main.exe"), ("C:\\Suite\\unins.exe", ""))
+    eq("msiexec is not offered", fu(es, "C:\\Program Files\\MsiApp\\app.exe"), None)
+    eq("Program Files alone never matches", fu(es, "C:\\Program Files\\Other\\o.exe"), None)
+    eq("non-ASCII path, arguments kept", fu(es, "C:\\Caf\xe9\\c.exe"), ("C:\\Caf\xe9\\un.exe", "/S"))
+    eq("a missing uninstaller is not offered", fu(es, "C:\\Program Files\\7-Zip\\7zFM.exe", lambda p: False), None)
+    eq("nothing for a file elsewhere", fu(es, "Z:\\home\\u\\game.exe"), None)
+    eq("command exe quoted", command_exe('"C:\\a b\\u.exe" /S'), "C:\\a b\\u.exe")
+    eq("command exe bare", command_exe("C:\\a b\\u.exe /S"), "C:\\a b\\u.exe")
+    eq("command split quoted", command_split('"C:\\a b\\u.exe" /S /D="x y"'), ("C:\\a b\\u.exe", '/S /D="x y"'))
+    eq("command split bare", command_split("C:\\a\\Update.exe --uninstall"), ("C:\\a\\Update.exe", "--uninstall"))
+    eq("command split alone", command_split('"C:\\a\\u.exe"'), ("C:\\a\\u.exe", ""))
+    eq("windows args", windows_args('/S /D="C:\\a b" "" x\\\\"y z"'), ["/S", "/D=C:\\a b", "", "x\\y z"])
+    eq("windows args none", windows_args("  "), [])
+
+    # running programs: a fake /proc (this user's processes) and kestrel-wine's per-start files
+    d = tempfile.mkdtemp()
+    try:
+        pfx = os.path.join(d, "pfx")
+        for pid, env, arg0 in (("11", "WINEPREFIX=" + pfx, "C:\\Program Files\\Notepad++\\notepad++.exe"),
+                               ("12", "WINEPREFIX=/elsewhere", "C:\\other.exe"),
+                               ("13", "WINEPREFIX=" + pfx, "/opt/kestrel-windows/wine/bin/wineserver"),
+                               ("14", "HOME=/x", "C:\\no-prefix.exe")):
+            os.makedirs(os.path.join(d, "proc", pid))
+            with open(os.path.join(d, "proc", pid, "environ"), "wb") as f:
+                f.write(b"A=1\0" + env.encode() + b"\0")
+            with open(os.path.join(d, "proc", pid, "cmdline"), "wb") as f:
+                f.write(arg0.encode() + b"\0arg\0")
+        eq("running keys", running_keys(pfx, os.path.join(d, "proc")), {"c:\\program files\\notepad++\\notepad++.exe"})
+        eq("running keys of another user", running_keys(pfx, os.path.join(d, "proc"), uid=os.getuid() + 1), set())
+        rd = os.path.join(d, "run")
+        os.makedirs(rd)
+        for pid, h in (("11", "1111222233334444"), ("12", "2222000000000000"), ("14", "4444000000000000"),
+                       ("4194303", "dead000000000000"), ("x", "nope")):
+            with open(os.path.join(rd, pid), "w") as f:
+                f.write(h + "\n")
+        fp = os.path.join(d, "proc")
+        later = time.time() + 120
+        eq("per-start files of programs of the folder", run_hashes(rd, pfx, fp, now=later), {"1111222233334444"})
+        eq("per-start files of another user's pids", run_hashes(rd, pfx, fp, uid=os.getuid() + 1, now=later), set())
+        eq("per-start files in their first minute", run_hashes(rd, pfx, fp),
+           {"1111222233334444", "2222000000000000", "4444000000000000"})
+    finally:
+        import shutil
+        shutil.rmtree(d)
+
+    eq("inside", (inside("/a/b", "/a/b"),inside("/a/b/c", "/a/b"), inside("/a/bc", "/a/b"), inside("/a", "/a/b")),
+       (True, True, False, False))
+    # licences: the components by their folders, the texts under their file names
+    import tempfile as _tf
+    d = _tf.mkdtemp()
+    try:
+        for rel, body in (("zzz/NOTICE", "z"), ("fex/External/fmt/LICENSE", "fmt"), ("wine/LICENSE", "lgpl"),
+                          ("wine/AUTHORS", "people"), ("fex/LICENSE", "mit"), ("box64/LICENSE", "b"), ("empty/sub/x", "")):
+            os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+            with open(os.path.join(d, rel), "w") as f:
+                f.write(body)
+        os.symlink("/etc/passwd", os.path.join(d, "wine", "LINK"))
+        comps = licence_components(d)
+        eq("licence components", [(n, f) for n, f, _ in comps],
+           [("Wine", "wine"), ("FEX", "fex"), ("FEX: fmt", "fex/External/fmt"), ("Box64", "box64"),
+            ("empty: sub", "empty/sub"), ("zzz", "zzz")])
+        eq("licence files first (no links)", comps[0][2], ["LICENSE", "AUTHORS"])
+        eq("licence file order", sorted(["AUTHORS", "COPYING.LIB", "LICENSE", "COPYING.MinGW-w64-runtime.txt", "LICENSE.TXT",
+                                         "NOTICE"], key=licence_file_order),
+           ["LICENSE", "LICENSE.TXT", "COPYING.LIB", "COPYING.MinGW-w64-runtime.txt", "AUTHORS", "NOTICE"])
+        eq("licence text", licence_text(d, "wine", ["AUTHORS", "LICENSE"]), "AUTHORS\n\npeople\n\n\nLICENSE\n\nlgpl\n")
+        eq("licence missing", licence_text(d, "wine", ["GONE"]).startswith("GONE\n\n(it could not be read"), True)
+        eq("no licences folder", licence_components(os.path.join(d, "nothing")), [])
+    finally:
+        import shutil
+        shutil.rmtree(d)
+    print("selftest ok")
+
+
+# ---- the view ----
+# the window's own CSS: sizes only, after the shared style sheet of Kestrel's windows (colours, title bar, buttons, chosen
+# segments, scrollbars)
+CSS = """
+.kestrel-touch { min-height: 0; padding-top: 0; padding-bottom: 0; }
+button.kestrel-list-row { background: none; border: none; border-radius: 0; box-shadow: none; min-height: 40px;
+  padding: 8px 12px; }
+button.kestrel-list-row:active { background-color: alpha(currentColor, 0.12); }
+"""
+
+
+def usage():
+    print("usage: kestrel-windows-apps [--delete-all | --selftest]", file=sys.stderr)
+    return 2
+
+
+def main(argv):
+    if argv == ["--selftest"]:
+        selftest()
+        return 0
+    if argv == ["--delete-all"]:
+        places = home_places()
+        if places is None:
+            log("HOME is not set")
+            return 2
+        ok, msg = delete_all(places)
+        if not ok:
+            log(msg)
+        return 0 if ok else 1
+    shot, shot_width = None, 0
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--shot" and args and TEST:
+            shot = args.pop(0)
+        elif a == "--width" and args and TEST:
+            shot_width = int(args.pop(0))
+        else:
+            return usage()
+    places = home_places()
+    if places is None:
+        log("HOME is not set")
+        return 2
+
+    # GTK's cairo renderer: its GL renderers garble glyphs and leave checkered tiles on Kestrel's GPU
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        gi.require_version("Graphene", "1.0")
+        from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
+        ok = Gtk.init_check() is not False and Gdk.Display.get_default() is not None
+    except (ImportError, ValueError):
+        ok = False
+    if not ok:
+        log("there is no display to open the window on")
+        return 1
+
+    def label(text="", **kw):
+        """A plain-text label that wraps (also inside a long word, such as a file name)."""
+        kw.setdefault("xalign", 0)
+        lab = Gtk.Label(label=text, use_markup=False, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, **kw)
+        return lab
+
+    def bold(lab, scale=1.0):
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+        if scale != 1.0:
+            attrs.insert(Pango.attr_scale_new(scale))
+        lab.set_attributes(attrs)
+        return lab
+
+    def touch(widget, width=MIN_BUTTON_WIDTH):
+        """A control that is TOUCH px high in total (and at least WIDTH wide; -1: its own width); the CSS class takes the
+        vertical padding away so the text fits at any theme."""
+        widget.add_css_class("kestrel-touch")
+        widget.set_size_request(width, TOUCH)
+        return widget
+
+    def button(text, cls=None, width=MIN_BUTTON_WIDTH):
+        b = touch(Gtk.Button(label=text), width)
+        if cls:
+            b.add_css_class(cls)
+        return b
+
+    def iter_children(w):
+        c = w.get_first_child()
+        while c is not None:
+            yield c
+            c = c.get_next_sibling()
+
+    def set_a11y(widget, text):
+        widget.update_property([Gtk.AccessibleProperty.LABEL], [text])
+
+    def margins(w, n):
+        for side in ("start", "end", "top", "bottom"):
+            getattr(w, "set_margin_" + side)(n)
+        return w
+
+    class Dialog(Gtk.Window):
+        """A question over the main window: heading, body, buttons (label, style class or None, callback or None). A click
+        closes it and then calls the callback; Escape is the first button (Cancel)."""
+
+        def __init__(self, app, heading, body, buttons):
+            super().__init__(transient_for=app.win, modal=True, destroy_with_parent=True, resizable=False,
+                             title=heading or TITLE)
+            close_only(self)
+            self.app = app
+            box = margins(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12), 18)
+            self.set_child(box)
+            if heading:
+                box.append(bold(label(heading, max_width_chars=44), 1.15))
+            if body:
+                box.append(label(body, width_chars=30, max_width_chars=48))
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+            row.set_margin_top(6)
+            box.append(row)
+            self.first = None
+            for lab, cls, cb in buttons:
+                b = button(lab, cls)
+                b.connect("clicked", self.on_click, cb)
+                row.append(b)
+                self.first = self.first or b
+            ctl = Gtk.ShortcutController()
+            ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
+                                              Gtk.CallbackAction.new(lambda *a: self.close() or True)))
+            self.add_controller(ctl)
+            self.connect("close-request", lambda *a: app.dialogs.remove(self) if self in app.dialogs else None)
+            app.dialogs.append(self)
+            self.present()
+            if self.first is not None:
+                self.first.grab_focus()
+
+        def on_click(self, b, cb):
+            self.close()
+            if cb is not None:
+                cb()
+
+    def close_only(win):
+        """A title bar with the close button only (a small window or a question: nothing to minimise or maximise)."""
+        bar = Gtk.HeaderBar()
+        bar.set_decoration_layout(":close")
+        win.set_titlebar(bar)
+
+    class Licences(Gtk.Window):
+        """The licences of the bundle's components: a list of them; a tap shows that component's licence texts, read-only,
+        with Back to the list."""
+
+        def __init__(self, app):
+            super().__init__(transient_for=app.win, destroy_with_parent=True, title="Licences")
+            close_only(self)
+            self.set_default_size(560, View.fit_height(600))
+            self.comps = licence_components(LICENCES_DIR)
+            self.stack = Gtk.Stack()
+            self.set_child(self.stack)
+            # the list
+            lst = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+            lst.add_css_class("kestrel-list")
+            lst.set_overlay_scrolling(False)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            intro = label("Windows apps is made of these programs and libraries. Tap one for its licence.")
+            intro.add_css_class("dim-label")
+            margins(intro, 12)
+            box.append(intro)
+            box.append(Gtk.Separator())
+            for i, (name, folder, files) in enumerate(self.comps):
+                row = Gtk.Button()
+                row.add_css_class("kestrel-list-row")
+                row.set_name("licence-%d" % i)
+                inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                inner.append(bold(label(name)))
+                what = label(", ".join(files))
+                what.add_css_class("dim-label")
+                inner.append(what)
+                row.set_child(inner)
+                row.connect("clicked", lambda *a, n=i: self.show(n))
+                set_a11y(row, "Licence of " + name)
+                box.append(row)
+                box.append(Gtk.Separator())
+            lst.set_child(Clamp(box, CAP))
+            self.stack.add_named(lst, "list")
+            # one component's texts
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            for side in ("start", "end"):
+                getattr(bar, "set_margin_" + side)(12)
+            for side in ("top", "bottom"):
+                getattr(bar, "set_margin_" + side)(10)
+            back = button("Back")
+            back.connect("clicked", lambda *a: self.show_list())
+            bar.append(back)
+            self.heading = bold(label("", valign=Gtk.Align.CENTER, hexpand=True), 1.15)
+            bar.append(self.heading)
+            page.append(bar)
+            page.append(Gtk.Separator())
+            self.text_scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+            self.text_scroll.add_css_class("kestrel-list")
+            self.text_scroll.set_overlay_scrolling(False)
+            self.text = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            for side in ("left", "right", "top", "bottom"):
+                getattr(self.text, "set_" + side + "_margin")(12)
+            set_a11y(self.text, "Licence text")
+            self.text_scroll.set_child(self.text)
+            page.append(self.text_scroll)
+            self.stack.add_named(page, "text")
+            ctl = Gtk.ShortcutController()
+            ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"), Gtk.CallbackAction.new(self.escape)))
+            self.add_controller(ctl)
+
+        def show(self, i):
+            name, folder, files = self.comps[i]
+            self.heading.set_text(name)
+            self.text.get_buffer().set_text(licence_text(LICENCES_DIR, folder, files))
+            self.text_scroll.get_vadjustment().set_value(0)
+            self.stack.set_visible_child_name("text")
+
+        def show_list(self):
+            self.stack.set_visible_child_name("list")
+
+        def escape(self, *a):
+            if self.stack.get_visible_child_name() == "text":
+                self.show_list()
+            else:
+                self.close()
+            return True
+
+    class Clamp(Gtk.Widget):
+        """A child at most `cap` wide, centred in a wider space."""
+        __gtype_name__ = "KestrelWindowsClamp"
+
+        def __init__(self, child, cap):
+            super().__init__()
+            self.cap = cap
+            self.child = child
+            self.set_hexpand(True)
+            child.set_parent(self)
+
+        def do_measure(self, orientation, for_size):
+            if orientation == Gtk.Orientation.VERTICAL and for_size > 0:
+                for_size = min(for_size, self.cap)
+            mn, nat, _, _ = self.child.measure(orientation, for_size)
+            if orientation == Gtk.Orientation.HORIZONTAL:
+                nat = max(mn, min(nat, self.cap))
+            return mn, nat, -1, -1
+
+        def do_size_allocate(self, width, height, baseline):
+            w = min(width, self.cap)
+            r = Gdk.Rectangle()
+            r.x, r.y, r.width, r.height = (width - w) // 2, 0, w, height
+            self.child.size_allocate(r, baseline)
+
+        def do_dispose(self):
+            if self.child is not None:
+                self.child.unparent()
+                self.child = None
+            Gtk.Widget.do_dispose(self)
+
+    def choice(names, values, current, on_change):
+        """A segmented choice: linked toggle buttons, one of them active (the selection blue), chosen with one tap."""
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.START)
+        box.add_css_class("linked")
+        first, buttons = None, {}
+        for v in values:
+            b = touch(Gtk.ToggleButton(label=names[v]), -1)
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.set_active(v == current)
+            b.connect("toggled", lambda btn, val=v: on_change(val) if btn.get_active() else None)
+            box.append(b)
+            buttons[v] = b
+        return box, buttons
+
+    def tilde(path):
+        """PATH with the home folder written as ~."""
+        home = os.environ.get("HOME", "").rstrip("/")
+        if home and (path == home or path.startswith(home + "/")):
+            return "~" + path[len(home):]
+        return path
+
+    class RowW:
+        """One program's widgets: the arrow that opens its options, its icon, name and state line, Open and Uninstall (or
+        Forget), and under it, when open, its Size and Renderer."""
+
+        def __init__(self, view, prog):
+            self.view = view
+            self.app = view.app
+            self.hash = prog.hash
+            self.updating = False
+            self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.box.add_css_class("kestrel-row")
+            self.box.set_name("row-" + prog.hash)
+            self.outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            for side in ("start", "end"):
+                getattr(self.outer, "set_margin_" + side)(12)
+            for side in ("top", "bottom"):
+                getattr(self.outer, "set_margin_" + side)(4)
+            self.outer.set_size_request(-1, ROW - 8)
+            self.box.append(self.outer)
+            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, hexpand=True)
+            self.outer.append(head)
+            self.chev = Gtk.Button(label="▸", valign=Gtk.Align.CENTER)
+            self.chev.add_css_class("kestrel-flat")  # no hover tint: after a tap it would stay until the pointer moves
+            self.chev.set_size_request(ARROW, ARROW_HEIGHT)
+            self.chev.set_name("arrow-" + prog.hash)
+            self.chev.connect("clicked", lambda *a: self.app.toggle(self.hash))
+            head.append(self.chev)
+            self.icon_box = Gtk.Box(valign=Gtk.Align.CENTER)
+            self.icon_box.set_size_request(ICON, ICON)
+            head.append(self.icon_box)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True, valign=Gtk.Align.CENTER)
+            head.append(text)
+            self.name = bold(label())
+            text.append(self.name)
+            # the state line: the folder of a program opened from a file, then its state; dim, or orange with "Restart to apply"
+            self.state = label(visible=False)
+            self.state.set_name("state-" + prog.hash)
+            text.append(self.state)
+            self.buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+            self.open = button("Open", width=OPEN_WIDTH)
+            self.open.connect("clicked", lambda *a: self.app.open_program(self.hash))
+            self.buttons.append(self.open)
+            self.second = button("Uninstall" if prog.kind == "installed" else "Forget", width=SECOND_WIDTH)
+            self.second.connect("clicked", lambda *a: self.app.second_action(self.hash))
+            self.buttons.append(self.second)
+            self.outer.append(self.buttons)
+            # the options, under the row when it is open
+            self.opts = Gtk.Grid(column_spacing=0, row_spacing=10, visible=False)
+            self.opts.set_margin_bottom(14)
+            self.opts.set_margin_top(4)
+            self.box.append(self.opts)
+            self.size_box, self.size_btns = choice(SIZE_NAMES, SIZE_VALUES, "auto", lambda v: self.on_option("size", v))
+            self.rend_box, self.rend_btns = choice(RENDERER_NAMES, RENDERER_VALUES, "dxvk",
+                                                   lambda v: self.on_option("renderer", v))
+            self.theme_box, self.theme_btns = choice(THEME_NAMES, THEME_VALUES, "auto", lambda v: self.on_option("theme", v))
+            self.theme_hint = label(THEME_HINT)
+            for cls in ("dim-label", "kestrel-small"):
+                self.theme_hint.add_css_class(cls)
+            self.size_hint = label(SIZE_HINTS["auto"])
+            self.size_hint.set_name("hint-" + prog.hash)
+            for cls in ("dim-label", "kestrel-small"):
+                self.size_hint.add_css_class(cls)
+            self.opt_rows = []
+            # ("Restart to apply" is in the row's state line only)
+            for title, box, hint in (("Size", self.size_box, self.size_hint), ("Renderer", self.rend_box, None),
+                                     ("Windows theme", self.theme_box, self.theme_hint)):
+                t = Gtk.Label(label=title, use_markup=False, xalign=0, valign=Gtk.Align.CENTER)  # short: never wrapped
+                t.add_css_class("dim-label")
+                self.opt_rows.append((t, box, hint))
+            self.box.append(Gtk.Separator())
+            click = Gtk.GestureClick()
+            click.connect("released", self.on_click)
+            self.outer.add_controller(click)
+            self.outer.set_focusable(True)
+            ctl = Gtk.ShortcutController()
+            ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Return|KP_Enter|space"),
+                                              Gtk.CallbackAction.new(lambda *a: self.app.toggle(self.hash) or True)))
+            self.outer.add_controller(ctl)
+            self.narrow = None
+            self.update(prog)
+            self.set_narrow(view.narrow)
+
+        def set_narrow(self, narrow):
+            if narrow == self.narrow:
+                return
+            self.narrow = narrow
+            self.outer.set_orientation(Gtk.Orientation.VERTICAL if narrow else Gtk.Orientation.HORIZONTAL)
+            self.outer.set_spacing(8 if narrow else 12)
+            self.buttons.set_halign(Gtk.Align.START if narrow else Gtk.Align.END)
+            self.buttons.set_margin_start(INDENT if narrow else 0)
+            # options: title above the choice when narrow, beside it (in a column of LABEL_COLUMN) otherwise; narrow, the
+            # choices stand one under the other and the options start at the row's edge, so the three sizes fit a phone
+            self.opts.set_margin_start(12 if narrow else 12 + INDENT)
+            self.opts.set_margin_end(12)
+            for box in (self.size_box, self.rend_box, self.theme_box):
+                box.set_orientation(Gtk.Orientation.VERTICAL if narrow else Gtk.Orientation.HORIZONTAL)
+                (box.add_css_class if narrow else box.remove_css_class)("vertical")
+                box.set_halign(Gtk.Align.FILL if narrow else Gtk.Align.START)
+                for b in iter_children(box):
+                    b.set_hexpand(narrow)
+            for t, box, hint in self.opt_rows:
+                t.set_size_request(-1 if narrow else LABEL_COLUMN, -1)
+                if t.get_parent() is not None:
+                    for w in (t, box, hint):
+                        if w is not None:
+                            self.opts.remove(w)
+            r = 0
+            for t, box, hint in self.opt_rows:
+                if narrow:
+                    self.opts.attach(t, 0, r, 1, 1)
+                    self.opts.attach(box, 0, r + 1, 1, 1)
+                    r += 2
+                    if hint is not None:
+                        self.opts.attach(hint, 0, r, 1, 1)
+                        r += 1
+                else:
+                    self.opts.attach(t, 0, r, 1, 1)
+                    self.opts.attach(box, 1, r, 1, 1)
+                    r += 1
+                    if hint is not None:
+                        self.opts.attach(hint, 1, r, 1, 1)
+                        r += 1
+
+        def on_click(self, g, n, x, y):
+            w = self.outer.pick(x, y, Gtk.PickFlags.DEFAULT)
+            while w is not None and w is not self.outer:
+                if isinstance(w, Gtk.Button):
+                    return
+                w = w.get_parent()
+            self.app.toggle(self.hash)
+
+        def on_option(self, which, value):
+            if not self.updating:
+                self.app.set_option(self.hash, which, value)
+
+        def set_icon(self, prog):
+            key = (prog.kind, prog.icon, prog.name)
+            if getattr(self, "icon_key", None) == key:
+                return
+            self.icon_key = key
+            child = self.icon_box.get_first_child()
+            if child is not None:
+                self.icon_box.remove(child)
+            theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+            pic = None
+            name = prog.icon
+            try:
+                if name and os.path.isabs(name) and os.path.isfile(name):
+                    pic = Gtk.Image.new_from_paintable(Gdk.Texture.new_from_filename(name))
+                elif name and theme.has_icon(name):
+                    pic = Gtk.Image.new_from_icon_name(name)
+                elif prog.kind == "file" and theme.has_icon("application-x-executable"):
+                    pic = Gtk.Image.new_from_icon_name("application-x-executable")
+            except GLib.Error:
+                pic = None
+            if pic is not None:
+                pic.set_pixel_size(ICON)
+            else:
+                pic = Gtk.Label(label=prog.name[:1].upper(), use_markup=False, xalign=0.5)
+                pic.set_size_request(ICON, ICON)
+                pic.add_css_class("title-3")
+            self.icon_box.append(pic)
+
+        def update(self, prog):
+            m = self.app.model
+            self.updating = True
+            self.set_icon(prog)
+            self.name.set_text(prog.name)
+            st = m.state(prog)
+            parts = [x for x in (tilde(prog.folder()) if prog.kind == "file" else "", st) if x]
+            if not parts and prog.kind == "installed":
+                parts = ["Installed"]
+            self.state.set_text(" · ".join(parts))
+            self.state.set_visible(bool(parts))
+            pending = m.is_pending(prog.key)
+            (self.state.add_css_class if pending else self.state.remove_css_class)("kestrel-warn")
+            (self.state.remove_css_class if pending else self.state.add_css_class)("dim-label")
+            self.second.set_visible(prog.kind == "file" or bool(prog.uninstaller))
+            set_a11y(self.open, "Open " + prog.name)
+            set_a11y(self.second, "%s %s" % (self.second.get_label(), prog.name))
+            size, rend, theme = m.options(prog.key)
+            self.size_btns[size].set_active(True)
+            self.rend_btns[rend].set_active(True)
+            self.theme_btns[theme].set_active(True)
+            self.size_hint.set_text(SIZE_HINTS[size])
+            expanded = m.expanded == prog.hash
+            self.opts.set_visible(expanded)
+            self.chev.set_label("▾" if expanded else "▸")
+            set_a11y(self.chev, ("Hide the options of " if expanded else "Show the options of ") + prog.name)
+            self.updating = False
+
+    class View(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title=TITLE)
+            self.set_default_size(shot_width or 720, self.fit_height(640))
+            self.app = app
+            self.narrow = False
+            self.rows = {}
+            self.order = None
+            # the desktop theme's colours and the sizes of Kestrel's GTK 4 windows (kestrel-gtk-theme.py), reloaded when the
+            # theme or light/dark changes; this window's own sizes after them
+            display = Gdk.Display.get_default()
+            look = load_look()
+            self.live = None
+            if look is not None:
+                try:
+                    self.live = look.Live(Gtk, Gio, GLib, display, extra=CSS)
+                except Exception as e:  # the window still opens, in GTK's own colours
+                    log("the theme's look could not be loaded: %s" % e)
+            if self.live is None:
+                css = Gtk.CssProvider()
+                css.load_from_data(CSS.encode())
+                Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.stack = Gtk.Stack()
+            self.set_child(self.stack)
+
+            # -- the list page: Run installer... on the left (the main action), Stop all and Settings on the right
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            for side in ("start", "end"):
+                getattr(self.bar, "set_margin_" + side)(12)
+            for side in ("top", "bottom"):
+                getattr(self.bar, "set_margin_" + side)(10)
+            self.run_btn = button("Run installer...", "suggested-action", width=-1)
+            self.run_btn.connect("clicked", lambda *a: app.run_installer())
+            self.bar.append(self.run_btn)
+            self.bar.append(Gtk.Box(hexpand=True))
+            self.stop_btn = button("Stop all", width=-1)
+            self.stop_btn.connect("clicked", lambda *a: app.ask_stop())
+            self.bar.append(self.stop_btn)
+            self.settings_btn = touch(Gtk.Button(), GEAR_WIDTH)
+            self.settings_btn.set_name("settings")
+            gear = next((n for n in GEAR_ICONS if Gtk.IconTheme.get_for_display(display).has_icon(n)), None)
+            if gear is not None:
+                self.settings_btn.set_icon_name(gear)
+                self.settings_btn.add_css_class("kestrel-icon-button")
+                self.settings_btn.set_tooltip_text("Settings")
+            else:
+                self.settings_btn.set_label("Settings")
+            set_a11y(self.settings_btn, "Settings")
+            self.settings_btn.connect("clicked", lambda *a: self.show_settings())
+            self.bar.append(self.settings_btn)
+            page.append(Clamp(self.bar, CAP))
+            page.append(Gtk.Separator())
+            self.scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+            self.scroll.add_css_class("kestrel-list")
+            self.scroll.set_overlay_scrolling(False)  # the scrollbar takes its own room and never covers the buttons
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.scroll.set_child(Clamp(content, CAP))
+            page.append(self.scroll)
+            self.empty = label(EMPTY_TEXT, visible=False, max_width_chars=60)
+            margins(self.empty, 18)
+            self.empty.set_name("empty")
+            content.append(self.empty)
+            self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            content.append(self.list_box)
+            self.files_head = label(FROM_FILES, visible=False)
+            self.files_head.add_css_class("kestrel-section")
+            self.files_head.set_margin_start(12)
+            self.files_head.set_margin_top(14)
+            self.files_head.set_margin_bottom(6)
+            content.append(self.files_head)
+            self.files_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            content.append(self.files_box)
+            # the footer, in the title bar's colour: the size, and Restart when it does not match the running programs
+            foot_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            foot_bar.add_css_class("kestrel-bar")
+            foot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side in ("start", "end"):
+                getattr(foot, "set_margin_" + side)(12)
+            for side in ("top", "bottom"):
+                getattr(foot, "set_margin_" + side)(10)
+            self.size_label = label("")
+            self.size_label.set_name("size-line")
+            self.size_label.add_css_class("dim-label")
+            foot.append(self.size_label)
+            self.stale_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, visible=False)
+            self.stale_label = label(RESTART_LINE, hexpand=True, valign=Gtk.Align.CENTER)
+            self.stale_row.append(self.stale_label)
+            self.restart_btn = button("Restart")
+            self.restart_btn.connect("clicked", lambda *a: app.restart())
+            self.restart_btn.set_valign(Gtk.Align.CENTER)
+            self.stale_row.append(self.restart_btn)
+            foot.append(self.stale_row)
+            self.busy = label("", visible=False)
+            foot.append(self.busy)
+            foot_bar.append(Clamp(foot, CAP))
+            page.append(foot_bar)
+            self.stack.add_named(page, "list")
+
+            # -- the settings page: the size, the folder, the licences, and Delete all last
+            sp = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            sbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            for side in ("start", "end"):
+                getattr(sbar, "set_margin_" + side)(12)
+            for side in ("top", "bottom"):
+                getattr(sbar, "set_margin_" + side)(10)
+            back = button("Back")
+            back.connect("clicked", lambda *a: self.show_list())
+            sbar.append(back)
+            sbar.append(bold(label("Settings", valign=Gtk.Align.CENTER, hexpand=True), 1.15))
+            sp.append(Clamp(sbar, CAP))
+            sp.append(Gtk.Separator())
+            sbody = margins(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12), 12)
+            sscroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+            sscroll.add_css_class("kestrel-list")
+            sscroll.set_overlay_scrolling(False)
+            sscroll.set_child(Clamp(sbody, CAP))
+            sp.append(sscroll)
+            sbody.append(bold(label("Size of Windows programs")))
+            sbody.append(label("The size of text and controls in Windows programs. It applies when Windows programs start "
+                               "with none running."))
+            self.size_drop = touch(Gtk.DropDown.new_from_strings([setting_label(v) for v in SETTING_VALUES]), 200)
+            self.size_drop.set_halign(Gtk.Align.START)
+            self.size_drop.connect("notify::selected", self.on_size_choice)
+            set_a11y(self.size_drop, "Size of Windows programs")
+            sbody.append(self.size_drop)
+            sbody.append(Gtk.Separator())
+            folder = button("Open Windows folder")
+            folder.set_halign(Gtk.Align.START)
+            folder.connect("clicked", lambda *a: app.open_folder())
+            sbody.append(folder)
+            sbody.append(Gtk.Separator())
+            lic = button("Licences")
+            lic.set_halign(Gtk.Align.START)
+            lic.connect("clicked", lambda *a: app.open_licences())
+            set_a11y(lic, "Licences of Wine, FEX, Box64, DXVK and the libraries they hold")
+            sbody.append(lic)
+            sbody.append(label("Wine, FEX, Box64, DXVK and the libraries they hold."))
+            sbody.append(Gtk.Separator())
+            self.delete_btn = button(DELETE_LABEL, "destructive-action")
+            self.delete_btn.set_halign(Gtk.Align.START)
+            self.delete_btn.connect("clicked", lambda *a: app.ask_delete())
+            sbody.append(self.delete_btn)
+            sbody.append(label("Files in your Linux folders, such as Documents, stay."))
+            self.stack.add_named(sp, "settings")
+            self.choosing = False
+            self.connect("realize", self.on_realize)
+
+        @staticmethod
+        def fit_height(want):
+            """WANT, or less on a screen that is lower (logical pixels): the window, its title bar and the panels fit."""
+            try:
+                mons = Gdk.Display.get_default().get_monitors()
+                h = min(mons.get_item(i).get_geometry().height for i in range(mons.get_n_items()))
+            except (AttributeError, TypeError, ValueError):
+                return want
+            return max(320, min(want, int(h * 0.8) - 40)) if h > 0 else want
+
+        def on_realize(self, *a):
+            surface = self.get_surface()
+            if surface is not None:
+                surface.connect("layout", lambda s, w, h: GLib.idle_add(self.check_width))
+
+        def check_width(self):
+            w = self.get_width()
+            if w > 0 and (w < NARROW) != self.narrow:
+                self.narrow = w < NARROW
+                for r in self.rows.values():
+                    r.set_narrow(self.narrow)
+            return False
+
+        def show_settings(self):
+            self.refresh()
+            self.stack.set_visible_child_name("settings")
+
+        def show_list(self):
+            self.stack.set_visible_child_name("list")
+
+        def on_size_choice(self, drop, *a):
+            if self.choosing:
+                return
+            i = drop.get_selected()
+            if 0 <= i < len(SETTING_VALUES):
+                self.app.set_size(SETTING_VALUES[i])
+
+        def refresh(self):
+            m = self.app.model
+            progs = {p.hash: p for p in m.programs}
+            for h in list(self.rows):
+                if h not in progs or (self.rows[h].second.get_label() == "Forget") != (progs[h].kind == "file"):
+                    r = self.rows.pop(h)
+                    if r.box.get_parent() is not None:
+                        r.box.get_parent().remove(r.box)
+                    self.order = None
+            for p in m.programs:
+                r = self.rows.get(p.hash)
+                if r is None:
+                    self.rows[p.hash] = RowW(self, p)
+                else:
+                    r.update(p)
+            # rows in list order; put back only when the order changed (a refresh keeps focus and scrolling)
+            order = [(p.kind, p.hash) for p in m.programs]
+            if order != self.order:
+                self.order = order
+                for box in (self.list_box, self.files_box):
+                    c = box.get_first_child()
+                    while c is not None:
+                        n = c.get_next_sibling()
+                        box.remove(c)
+                        c = n
+                for p in m.programs:
+                    (self.list_box if p.kind == "installed" else self.files_box).append(self.rows[p.hash].box)
+            self.files_head.set_visible(bool(m.from_files()))
+            self.empty.set_visible(m.empty())
+            n = m.open_count or 0
+            folder = os.path.isdir(self.app.places.prefix)
+            self.stop_btn.set_visible(not m.empty() or n > 0)
+            self.settings_btn.set_visible(not m.empty() or folder)
+            self.size_label.set_text(m.footer())
+            self.stale_row.set_visible(m.restart_offered())
+            busy = self.app.busy
+            self.busy.set_text(busy)
+            self.busy.set_visible(bool(busy))
+            for b in (self.run_btn, self.stop_btn, self.settings_btn, self.delete_btn, self.restart_btn):
+                b.set_sensitive(not busy)
+            self.choosing = True
+            self.size_drop.set_selected(SETTING_VALUES.index(m.setting))
+            self.choosing = False
+
+    class App(Gtk.Application):
+        def __init__(self):
+            flags = Gio.ApplicationFlags.NON_UNIQUE if TEST else Gio.ApplicationFlags.DEFAULT_FLAGS
+            super().__init__(application_id=APP_ID, flags=flags)
+            self.places = places
+            self.model = Model(places)
+            self.win = None
+            self.dialogs = []
+            self.children = set()
+            self.monitors = []
+            self.reload_timer = 0
+            self.ticking = False
+            self.busy = ""
+            self.deleting = False  # Delete all runs: the window does not close
+            self.close_wanted = False
+            self.uninstall_cache = (None, [])
+            self.licences = None  # the Licences window while it is open
+
+        def do_activate(self):
+            if self.win is not None:
+                self.win.unminimize()
+                self.win.present()
+                return
+            self.win = View(self)
+            self.win.connect("close-request", self.on_close)
+            self.reload()
+            self.watch_files()
+            self.spawn([MENU_CMD, "sync"], on_done=lambda *a: self.reload())
+            GLib.timeout_add_seconds(TICK, self.tick)
+            self.win.present()
+            GLib.idle_add(lambda: self.tick() and False)
+            if shot:
+                GLib.timeout_add(600, self.shots)
+
+        def on_close(self, *a):
+            if self.deleting:  # Delete all runs to its end; the window closes then
+                if not self.close_wanted:
+                    self.close_wanted = True
+                    self.message("Windows programs and data are being deleted. The window closes when that is done.")
+                return True
+            for d in list(self.dialogs):
+                d.close()
+            for mon in self.monitors:
+                mon.cancel()
+            return False
+
+        # -- children
+        def spawn(self, argv, on_done=None, out=False):
+            """A helper with an argument list; on_done(ok, stdout) when it ends (helpers that start a program run until
+            that program ends; the window may be closed before)."""
+            flags = Gio.SubprocessFlags.STDOUT_PIPE if out else Gio.SubprocessFlags.STDOUT_SILENCE
+            try:
+                launcher = Gio.SubprocessLauncher.new(flags)
+                launcher.set_environ([k + "=" + v for k, v in helper_env().items()])
+                proc = launcher.spawnv(argv)
+            except GLib.Error as e:
+                log("cannot start %s: %s" % (argv[0], e.message))
+                if on_done:
+                    on_done(False, "")
+                return None
+            self.children.add(proc)
+
+            def done(p, res):
+                self.children.discard(p)
+                text = ""
+                try:
+                    if out:
+                        _, text, _ = p.communicate_utf8_finish(res)
+                    else:
+                        p.wait_finish(res)
+                    good = p.get_successful()
+                except GLib.Error:
+                    good = False
+                if on_done:
+                    on_done(good, text or "")
+            if out:
+                proc.communicate_utf8_async(None, None, done)
+            else:
+                proc.wait_async(None, done)
+            return proc
+
+        # -- the list
+        def reload(self):
+            buf = []
+
+            class W:
+                def write(self, s):
+                    buf.append(s)
+            menu.list_programs(self.places, out=W())
+            self.model.load("".join(buf))
+            self.find_uninstallers(force=True)
+            self.look_running()
+            if self.win is not None:
+                self.win.refresh()
+
+        def find_uninstallers(self, force=False):
+            """Each installed program's uninstaller; looked for again when the registry files changed (Wine writes them a
+            moment after an installer ends, often after the menu entries). True when something changed."""
+            old = self.uninstall_cache[0]
+            entries = self.uninstall_entries()
+            if not force and self.uninstall_cache[0] == old:
+                return False
+            changed = False
+            for p in self.model.installed():
+                u = find_uninstaller(entries, p.path, lambda w: menu.unix_path(self.places, w) is not None)
+                changed |= u != p.uninstaller
+                p.uninstaller = u
+            return changed
+
+        def uninstall_entries(self):
+            stamp = []
+            for f in ("system.reg", "user.reg"):
+                try:
+                    st = os.stat(os.path.join(self.places.prefix, f))
+                    stamp.append((st.st_mtime_ns, st.st_size))
+                except OSError:
+                    stamp.append(None)
+            if self.uninstall_cache[0] != stamp:
+                self.uninstall_cache = (stamp, read_uninstall_entries(self.places.prefix))
+            return self.uninstall_cache[1]
+
+        def schedule_reload(self, *a):
+            if self.reload_timer:
+                GLib.source_remove(self.reload_timer)
+            self.reload_timer = GLib.timeout_add(300, self.do_reload)
+
+        def do_reload(self):
+            self.reload_timer = 0
+            self.reload()
+            return False
+
+        def watch_files(self):
+            for d in (self.places.apps, self.places.conf):
+                try:
+                    os.makedirs(d, exist_ok=True)
+                    mon = Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+                except (OSError, GLib.Error):
+                    continue
+                mon.connect("changed", self.on_changed)
+                self.monitors.append(mon)
+
+        def on_changed(self, mon, f, other, event):
+            name = (other or f).get_basename() or ""
+            if name.endswith(".desktop") or name in ("programs.tsv", "recent.tsv", "options.tsv", "settings"):
+                self.schedule_reload()
+
+        # -- running state, every TICK s while the window is shown
+        def shown(self):
+            if self.win is None or not self.win.get_visible():
+                return False
+            surf = self.win.get_surface()
+            try:
+                return not (surf is not None and surf.get_state() & Gdk.ToplevelState.MINIMIZED)
+            except (AttributeError, TypeError):
+                return True
+
+        def look_running(self):
+            rundir = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "kestrel-windows") if os.environ.get("XDG_RUNTIME_DIR") else ""
+            keys = running_keys(self.places.prefix)
+            hashes = run_hashes(rundir, self.places.prefix) if rundir else set()
+            keys |= {p.key for p in self.model.programs if p.hash in hashes}
+            self.model.set_running(keys)
+
+        def tick(self):
+            if self.win is None:
+                return False
+            if self.ticking or not self.shown():
+                return True
+            self.ticking = True
+            self.look_running()
+            self.find_uninstallers()
+
+            def on_status(ok, text):
+                n, stale = parse_status(text)
+                self.model.open_count, self.model.stale = n, stale
+
+                def on_dpi(ok2, text2):
+                    self.model.wanted_dpi = parse_dpi(text2)[0]
+                    self.ticking = False
+                    self.win.refresh()
+                self.spawn([KESTREL_WINE, "dpi"], on_dpi, out=True)
+            self.spawn([KESTREL_WINE, "status"], on_status, out=True)
+            return True
+
+        # -- actions
+        def program(self, h):
+            for p in self.model.programs:
+                if p.hash == h:
+                    return p
+            return None
+
+        def toggle(self, h):
+            self.model.toggle(h)
+            self.win.refresh()
+
+        def set_option(self, h, which, value):
+            p = self.program(h)
+            if p is None:
+                return
+            try:
+                self.model.set_option(p.key, which, value)
+            except OSError as e:
+                self.message("The option could not be saved: %s" % e.strerror)
+            self.win.refresh()
+
+        def set_size(self, value):
+            try:
+                write_size_setting(os.path.join(self.places.conf, "settings"), value)
+            except OSError as e:
+                self.message("The size could not be saved: %s" % e.strerror)
+            self.model.setting = read_size_setting(os.path.join(self.places.conf, "settings"))
+            self.tick_now()
+
+        def tick_now(self):
+            self.ticking = False
+            self.tick()
+
+        def open_program(self, h):
+            self.spawn([KESTREL_WINE, "run", h])
+
+        def second_action(self, h):
+            p = self.program(h)
+            if p is None:
+                return
+            if p.kind == "file":
+                self.spawn([MENU_CMD, "forget", h], on_done=lambda *a: self.reload())
+                return
+            unix = menu.unix_path(self.places, p.uninstaller[0]) if p.uninstaller else None
+            if unix is None:
+                self.message("The uninstaller of %s was not found." % p.name)
+                self.reload()
+                return
+            self.spawn([KESTREL_WINE, "installer", unix] + windows_args(p.uninstaller[1]),
+                       on_done=lambda *a: self.schedule_reload())
+
+        def run_installer(self):
+            start = None
+            for d in ("Downloads", ""):
+                if os.path.isdir(os.path.join(self.places.home, d)):
+                    start = Gio.File.new_for_path(os.path.join(self.places.home, d))
+                    break
+            filt = Gtk.FileFilter()
+            filt.set_name("Windows programs and installers (.exe, .msi)")
+            for pat in ("*.exe", "*.msi", "*.EXE", "*.MSI", "*.Exe", "*.Msi"):
+                filt.add_pattern(pat)
+            for mt in ("application/x-ms-dos-executable", "application/x-msdos-program",
+                       "application/vnd.microsoft.portable-executable", "application/x-msi", "application/x-ms-installer"):
+                filt.add_mime_type(mt)
+            if hasattr(Gtk, "FileDialog"):
+                dlg = Gtk.FileDialog(title="Run installer", modal=True)
+                filters = Gio.ListStore.new(Gtk.FileFilter)
+                filters.append(filt)
+                dlg.set_filters(filters)
+                dlg.set_default_filter(filt)
+                if start is not None:
+                    dlg.set_initial_folder(start)
+
+                def picked(d, res):
+                    try:
+                        f = d.open_finish(res)
+                    except GLib.Error:
+                        return
+                    if f is not None and f.get_path():
+                        self.spawn([KESTREL_WINE, "installer", f.get_path()])
+                dlg.open(self.win, None, picked)
+                return
+            chooser = Gtk.FileChooserNative.new("Run installer", self.win, Gtk.FileChooserAction.OPEN, "Run", "Cancel")
+            chooser.add_filter(filt)
+            if start is not None:
+                chooser.set_current_folder(start)
+
+            def resp(c, r):
+                if r == Gtk.ResponseType.ACCEPT and c.get_file() is not None and c.get_file().get_path():
+                    self.spawn([KESTREL_WINE, "installer", c.get_file().get_path()])
+                self._chooser = None
+            chooser.connect("response", resp)
+            self._chooser = chooser
+            chooser.show()
+
+        def ask_stop(self):
+            def counted(ok, text):
+                n, _ = parse_status(text)
+                if not n:
+                    self.stop()
+                    return
+                Dialog(self, stop_question(n), "", [("Cancel", None, None), ("Stop all", "suggested-action", self.stop)])
+            self.spawn([KESTREL_WINE, "status"], counted, out=True)
+
+        def stop(self):
+            self.busy = "Stopping Windows programs..."
+            self.win.refresh()
+
+            def done(*a):
+                self.busy = ""
+                self.tick_now()
+            self.spawn([KESTREL_WINE, "stop"], done)
+
+        def restart(self):
+            self.model.pending.clear()
+            self.spawn([KESTREL_WINE, "restart"], lambda *a: self.tick_now())
+
+        def open_folder(self):
+            d = os.path.join(self.places.prefix, "drive_c")
+            if not os.path.isdir(d):
+                self.message("The Windows folder is made when the first Windows program starts.")
+                return
+            self.spawn(["xdg-open", d])
+
+        def open_licences(self):
+            if not licence_components(LICENCES_DIR):
+                self.message("The licence texts were not found.")
+                return
+            if self.licences is None:
+                self.licences = Licences(self)
+                self.licences.connect("close-request", lambda *a: setattr(self, "licences", None) or False)
+            self.licences.present()
+
+        def ask_delete(self):
+            Dialog(self, DELETE_LABEL + "?", DELETE_QUESTION,
+                   [("Cancel", None, None), ("Delete all", "destructive-action", self.delete)])
+
+        def delete(self):
+            import threading
+            self.busy = "Deleting Windows programs and data..."
+            self.deleting = True
+            self.hold()  # the application stays while the delete runs
+            self.win.show_list()
+            self.win.refresh()
+            result = {}
+
+            def work():
+                try:
+                    result["r"] = delete_all(self.places, lock_wait=15)
+                except Exception as e:  # never leave the window busy
+                    result["r"] = (False, "Deleting stopped: %s" % e)
+                GLib.idle_add(finished)
+
+            def finished():
+                self.busy = ""
+                self.deleting = False
+                self.release()
+                if self.close_wanted:
+                    self.close_wanted = False
+                    for d in list(self.dialogs):
+                        d.close()
+                    self.win.close()
+                    return False
+                self.model.pending.clear()
+                self.model.expanded = None
+                self.reload()
+                self.tick_now()
+                ok, msg = result.get("r", (False, ""))
+                if not ok:
+                    self.message(msg)
+                return False
+            threading.Thread(target=work, daemon=True).start()
+
+        def message(self, text):
+            Dialog(self, "", text, [("Close", None, None)])
+
+        # -- test mode: the window's states as pictures
+        def shots(self):
+            def snap(w, name):
+                width, height = w.get_width(), w.get_height()
+                paintable = Gtk.WidgetPaintable.new(w)
+                s = Gtk.Snapshot()
+                paintable.snapshot(s, width, height)
+                node = s.to_node()
+                if node is None:
+                    return
+                tex = w.get_native().get_renderer().render_texture(node, Graphene.Rect().init(0, 0, width, height))
+                tex.save_to_png("%s-%s.png" % (shot, name))
+            def drop_list():
+                c = self.win.size_drop.get_first_child()
+                while c is not None and not isinstance(c, Gtk.Popover):
+                    c = c.get_next_sibling()
+                return c
+
+            def popup():
+                if drop_list() is not None:
+                    drop_list().popup()
+
+            def popover():
+                c = drop_list()
+                if c is not None:
+                    snap(c, "dropdown")
+                    c.popdown()
+
+            def theme(name):
+                # the theme changes while the window is open, as XFCE's or GNOME's settings change it
+                Gtk.Settings.get_default().set_property("gtk-theme-name", name)
+            steps = []
+            progs = self.model.installed()
+            if progs:
+                steps.append(lambda: self.toggle(progs[0].hash))
+                steps.append(lambda: self.set_option(progs[0].hash, "size", "enlarged"))  # (running: Restart to apply)
+            steps.append(lambda: snap(self.win, "list"))
+            other = os.environ.get("KESTREL_WINDOWS_APPS_SHOT_THEME", "")
+            if other:
+                steps.append(lambda: theme(other))
+                steps.append(lambda: None)  # (the style sheet reloads 150 ms after the change)
+                steps.append(lambda: snap(self.win, "list-switched"))
+            steps.append(lambda: self.win.show_settings())
+            steps.append(lambda: snap(self.win, "settings"))
+            steps.append(popup)
+            steps.append(popover)
+            steps.append(self.open_licences)
+            steps.append(lambda: snap(self.licences, "licences") if self.licences else None)
+            steps.append(lambda: self.licences.show(0) if self.licences and self.licences.comps else None)
+            steps.append(lambda: snap(self.licences, "licence") if self.licences else None)
+            steps.append(lambda: self.licences.close() if self.licences else None)
+            steps.append(lambda: (self.win.show_list(), Dialog(self, stop_question(2), "", [("Cancel", None, None), ("Stop all", "suggested-action", None)])))
+            steps.append(lambda: snap(self.dialogs[-1], "stop"))
+            steps.append(lambda: (self.dialogs[-1].close(), self.ask_delete()))
+            steps.append(lambda: snap(self.dialogs[-1], "delete"))
+            steps.append(lambda: self.quit())
+
+            def step():
+                if steps:
+                    steps.pop(0)()
+                    return True
+                return False
+            GLib.timeout_add(400, step)
+            return False
+
+    app = App()
+    app.run([sys.argv[0]])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

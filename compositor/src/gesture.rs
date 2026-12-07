@@ -72,8 +72,8 @@ pub enum Handling {
     Skip,
     /// A window that takes no touch (GNOME's viewer): everything goes out as mouse.
     Pointer,
-    /// A header bar of a nested desktop's window: one finger goes as the mouse (as `Pointer`), a second one
-    /// makes two fingers (scroll, pinch) as in `Kestrel`.
+    /// A header bar of a nested desktop's window, or a window whose app takes no touch (Wine's): one finger
+    /// goes as the mouse (as `Pointer`), a second one makes two fingers (scroll, pinch) as in `Kestrel`.
     Header,
 }
 

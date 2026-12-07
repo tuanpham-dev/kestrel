@@ -1,5 +1,6 @@
 package app.kestrel.linux
 
+import app.kestrel.linux.session.AppCatalog.State as CatState
 import app.kestrel.linux.ui.DesktopInstall
 import app.kestrel.linux.ui.DesktopInstall.Line
 import org.junit.Assert.assertEquals
@@ -119,7 +120,7 @@ class DesktopInstallTest {
     }
 
     @Test fun endOfAnOperationFromTheFiles() {
-        val S = app.kestrel.linux.session.AppCatalog.State.entries.associateBy { it.name }
+        val S = CatState.entries.associateBy { it.name }
         assertTrue(DesktopInstall.opHolds("install", S.getValue("INSTALLED")))
         assertTrue(DesktopInstall.opHolds("install", S.getValue("NEEDS_PATCH")))
         assertTrue(!DesktopInstall.opHolds("install", S.getValue("NOT_INSTALLED")))
@@ -280,5 +281,72 @@ class DesktopInstallTest {
         assertNull("older than 15 s", DesktopInstall.runningLineOf(line, 1_000, 1_000 + 16_000))
         assertNull("done is not running", DesktopInstall.runningLineOf("v2 done app:vlc#t1\n", 1_000, 1_001))
         assertNull("empty", DesktopInstall.runningLineOf("", 1_000, 1_001))
+    }
+
+    // ---- bundle entries: the open Windows programs, the buttons, the question
+
+    @Test fun windowsOpenLine() {
+        assertEquals(0, DesktopInstall.parseWindowsOpen("v2 state windows#ab12 0", "ab12"))
+        assertEquals(3, DesktopInstall.parseWindowsOpen("v2 state windows#ab12 3\n", "ab12"))
+        // only the answer to this request: another token's, or the untokened line of an older installer, is not it
+        assertNull(DesktopInstall.parseWindowsOpen("v2 state windows#zz99 3", "ab12"))
+        assertNull(DesktopInstall.parseWindowsOpen("v2 state windows 3", "ab12"))
+        assertNull(DesktopInstall.parseWindowsOpen("v2 state windows#ab12", "ab12"))
+        assertNull(DesktopInstall.parseWindowsOpen("v2 state windows#ab12 -1", "ab12"))
+        assertNull(DesktopInstall.parseWindowsOpen("v2 state windows#ab12 x", "ab12"))
+        assertNull(DesktopInstall.parseWindowsOpen("v2 state windows#ab12 1 2", "ab12"))
+        assertNull(DesktopInstall.parseWindowsOpen("v2 state app:gimp#ab12 installed", "ab12"))
+        assertNull(DesktopInstall.parseWindowsOpen("v2 running app:windows-apps download 1 1 2 x", "ab12"))
+        assertNull(DesktopInstall.parseWindowsOpen("", "ab12"))
+        // the line is no status of any request
+        assertNull(DesktopInstall.parseAny("v2 state windows#ab12 2"))
+    }
+
+    @Test fun downloadPartDoesNotBreak() {
+        val p = DesktopInstall.downloadPart("90 MB")
+        assertEquals(" \u00b7\u00a090\u00a0MB\u00a0download", p)
+        // the only place a line may break is before the dot
+        assertEquals(1, p.count { it == ' ' })
+        assertEquals(" \u00b7\u00a01.2\u00a0GB\u00a0download", DesktopInstall.downloadPart("1.2\u00a0GB"))
+    }
+
+    @Test fun selectReasonPerState() {
+        assertEquals("Installed", DesktopInstall.selectReason(CatState.INSTALLED, "Debian"))
+        assertEquals("Update separately", DesktopInstall.selectReason(CatState.UPDATE, "Debian"))
+        assertEquals("Patch separately", DesktopInstall.selectReason(CatState.NEEDS_PATCH, "Debian"))
+        assertEquals("Not on Arch Linux", DesktopInstall.selectReason(CatState.NOT_AVAILABLE, "Arch Linux"))
+        assertEquals("", DesktopInstall.selectReason(CatState.NOT_INSTALLED, "Debian"))
+        // a bundle is installed on its own
+        assertEquals("Install separately", DesktopInstall.selectReason(CatState.NOT_INSTALLED, "Debian", bundle = true))
+        assertEquals("Installed", DesktopInstall.selectReason(CatState.INSTALLED, "Debian", bundle = true))
+    }
+
+    @Test fun bundleButtonsPerState() {
+        val s = CatState.values().associateWith { DesktopInstall.bundleButtons(it, true) }
+        assertEquals(listOf("Update", "Open", "Remove"), s[CatState.UPDATE])
+        assertEquals(listOf("Open", "Remove"), s[CatState.INSTALLED])
+        assertEquals(emptyList<String>(), s[CatState.NOT_INSTALLED])
+        assertEquals(emptyList<String>(), s[CatState.NOT_AVAILABLE])
+        assertEquals(emptyList<String>(), s[CatState.NEEDS_PATCH])
+        // no Open while the system is stopped (or its installer predates bundles)
+        assertEquals(listOf("Update", "Remove"), DesktopInstall.bundleButtons(CatState.UPDATE, false))
+        assertEquals(listOf("Remove"), DesktopInstall.bundleButtons(CatState.INSTALLED, false))
+    }
+
+    @Test fun updateCountsAsInstalled() {
+        val st = CatState.values().filter { DesktopInstall.isInstalled(it) }.toSet()
+        assertEquals(setOf(CatState.INSTALLED, CatState.NEEDS_PATCH, CatState.UPDATE), st)
+        assertFalse(DesktopInstall.isInstalled(null))
+        // an install that leaves a newer bundle listed did not hold; a removal of an updatable one did not either
+        assertFalse(DesktopInstall.opHolds("install", CatState.UPDATE))
+        assertFalse(DesktopInstall.opHolds("remove", CatState.UPDATE))
+    }
+
+    @Test fun windowsQuestionTexts() {
+        assertEquals("1 Windows program is open. Stop it and continue?", DesktopInstall.windowsQuestion(1))
+        assertEquals("2 Windows programs are open. Stop them and continue?", DesktopInstall.windowsQuestion(2))
+        assertEquals("12 Windows programs are open. Stop them and continue?", DesktopInstall.windowsQuestion(12))
+        // no answer from the installer: the count is not known, so the question still comes
+        assertEquals("Windows programs may be open. Stop them and continue?", DesktopInstall.windowsQuestion(null))
     }
 }

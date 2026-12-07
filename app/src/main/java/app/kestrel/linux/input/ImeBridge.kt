@@ -511,6 +511,7 @@ object ImeBridge {
 
     /** Typing mode for an X11 text area in window [r], if it has Android's focus. */
     private fun openForX11(r: Int) {
+        if (!ImePolicy.openForNestedField(app.kestrel.linux.Compositor.focusApp?.appId)) return
         val v = viewFor(r) ?: return
         if (pc()) {
             if (active || !v.hasWindowFocus() || !ImePolicy.openOnFieldPc(auto, hardwareKeyboard(v), true)) return
@@ -1250,6 +1251,14 @@ object ImePolicy {
      */
     @Suppress("UNUSED_PARAMETER")
     fun openOnField(auto: Boolean, hardwareKeyboard: Boolean, tapped: Boolean = true): Boolean = auto && tapped
+
+    /**
+     * A nested desktop's input method (KDE's kestrel-im) says a text field has the focus, but not whose: when the app in
+     * front is a Windows program ([frontApp] is Wine's app id, the program's .exe name), the keyboard does not open by
+     * itself, nor on the next tap. Wine enables a field for every window that takes the keyboard (a game, the next page of
+     * an installer); the keyboard is then opened by hand.
+     */
+    fun openForNestedField(frontApp: String?): Boolean = frontApp?.lowercase()?.endsWith(".exe") != true
 
     /** The PC keyboard opens by itself for a field the pop-up asked for, never while a hardware keyboard is in use. */
     fun openOnFieldPc(auto: Boolean, hardwareKeyboard: Boolean, tapped: Boolean = true): Boolean = auto && tapped && !hardwareKeyboard

@@ -521,6 +521,10 @@ impl Backend for AndroidBackend {
     fn mode(&self) -> ((i32, i32), i32) {
         (self.size, self.refresh)
     }
+    /// A client buffer shown directly is released when the display is done with it.
+    fn holds(&self, buffer: &WlBuffer) -> bool {
+        self.surfaces.values().any(|s| matches!(&s.shown, Some(Shown::Client(_, wl)) if wl == buffer))
+    }
 
     fn dmabuf_device(&self) -> Option<u64> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -801,9 +805,14 @@ impl Backend for AndroidBackend {
                         // BT.709, limited range (what VA-API decoders give players); others: unset
                         unsafe { sys::ASurfaceTransaction_setBufferDataSpace(t, sc, if video { ADATASPACE_BT709 } else { 0 }) };
                     }
-                    if let Some(prev) = s.shown.replace(shown) {
-                        let r = self.release_of(&layer.surface, prev);
-                        releases.push((sc, r));
+                    match s.shown.replace(shown) {
+                        // the same client buffer attached again: still shown, released once when replaced
+                        Some(Shown::Client(_, wl)) if matches!(&s.shown, Some(Shown::Client(_, now)) if *now == wl) => {}
+                        Some(prev) => {
+                            let r = self.release_of(&layer.surface, prev);
+                            releases.push((sc, r));
+                        }
+                        None => {}
                     }
                 }
             }

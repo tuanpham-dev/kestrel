@@ -1,0 +1,28 @@
+win32u: keep the application's structures when a swapchain is created with present scaling
+
+When the swapchain's size differs from the window's client rect on the host
+(DPI virtualisation, or an emulated display mode such as 1280x720 on a
+2960x1848 screen), win32u_vkCreateSwapchainKHR() adds
+VkSwapchainPresentScalingCreateInfoEXT to the host create info. It did so by
+making the scaling structure the whole pNext chain, so every structure the
+application had chained was dropped.
+
+DXVK creates its swapchain with VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR and
+the VkImageFormatListCreateInfo that flag requires. Without the list, Mesa's
+wsi_configure_image() reads the view format count through a null pointer and
+the program ends with an exception in vkCreateSwapchainKHR right after it
+changes the display mode.
+
+The scaling structure is now put in front of the application's chain.
+
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1861,6 +1861,8 @@
+         physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
+     {
+         scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
++        /* in front of the application's own structures, which must stay in the chain */
++        scaling.pNext = create_info_host.pNext;
+         create_info_host.pNext = &scaling;
+     }
+ 

@@ -1,0 +1,111 @@
+shell32: a Start menu pinned list that reports success
+
+Inno Setup's uninstaller unpins a program's Start menu shortcut through
+IStartMenuPinnedList (CLSID_StartMenuPin) before it deletes the shortcut, and
+when the object cannot be created it ends with "Some elements could not be
+removed", although everything was removed.
+
+shell32 now registers CLSID_StartMenuPin with a minimal IStartMenuPinnedList
+whose RemoveFromList succeeds: Wine has no pinned Start menu items to remove.
+
+--- a/dlls/shell32/shell32_classes.idl
++++ b/dlls/shell32/shell32_classes.idl
+@@ -199,3 +199,9 @@
+     threading(apartment),
+     uuid(2d3468c1-36a7-43b6-ac24-d3f02fd9607a)
+ ] coclass EnumerableObjectCollection {}
++
++[
++    helpstring("Start Menu Pin"),
++    threading(apartment),
++    uuid(a2a9545d-a0c2-42b4-9708-a0b2badd77c8)
++] coclass StartMenuPin {}
+--- a/dlls/shell32/shellole.c
++++ b/dlls/shell32/shellole.c
+@@ -47,6 +47,10 @@
+ 
+ extern INT WINAPI SHStringFromGUIDW(REFGUID guid, LPWSTR lpszDest, INT cchMax);  /* shlwapi.24 */
+ static HRESULT WINAPI ShellImageDataFactory_Constructor(IUnknown *outer, REFIID riid, void **obj);
++static HRESULT WINAPI StartMenuPin_Constructor(IUnknown *outer, REFIID riid, void **obj);
++
++/* the Start menu's pinned list (Windows 7 and later); Wine has no pinned items */
++static const GUID CLSID_StartMenuPin = {0xa2a9545d, 0xa0c2, 0x42b4, {0x97, 0x08, 0xa0, 0xb2, 0xba, 0xdd, 0x77, 0xc8}};
+ 
+ /**************************************************************************
+  * Default ClassFactory types
+@@ -88,6 +92,7 @@
+ 	{&CLSID_FileOperation, IFileOperation_Constructor},
+ 	{&CLSID_ActiveDesktop, ActiveDesktop_Constructor},
+ 	{&CLSID_EnumerableObjectCollection, EnumerableObjectCollection_Constructor},
++	{&CLSID_StartMenuPin, StartMenuPin_Constructor},
+ 	{NULL, NULL}
+ };
+ 
+@@ -1339,3 +1344,67 @@
+ 
+     return IShellImageDataFactory_QueryInterface(&ShellImageDataFactory, riid, obj);
+ }
++
++/*************************************************************************
++ * StartMenuPin: IStartMenuPinnedList
++ *
++ * Wine has no pinned Start menu items, so removing an item from the list
++ * always succeeds. Uninstallers (Inno Setup's among them) unpin a shortcut
++ * before they delete it and report a failure when the object is missing.
++ */
++static const GUID IID_IStartMenuPinnedList = {0x4cd19ada, 0x25a5, 0x4a32, {0xb3, 0xb7, 0x34, 0x7b, 0xee, 0x5b, 0xe3, 0x6b}};
++
++typedef struct IStartMenuPinnedList IStartMenuPinnedList;
++typedef struct
++{
++    HRESULT (WINAPI *QueryInterface)(IStartMenuPinnedList *iface, REFIID riid, void **obj);
++    ULONG (WINAPI *AddRef)(IStartMenuPinnedList *iface);
++    ULONG (WINAPI *Release)(IStartMenuPinnedList *iface);
++    HRESULT (WINAPI *RemoveFromList)(IStartMenuPinnedList *iface, IShellItem *item);
++} IStartMenuPinnedListVtbl;
++struct IStartMenuPinnedList { const IStartMenuPinnedListVtbl *lpVtbl; };
++
++static HRESULT WINAPI StartMenuPin_QueryInterface(IStartMenuPinnedList *iface, REFIID riid, void **obj)
++{
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IStartMenuPinnedList))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    TRACE("no interface %s\n", debugstr_guid(riid));
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI StartMenuPin_AddRef(IStartMenuPinnedList *iface)
++{
++    return 2;
++}
++
++static ULONG WINAPI StartMenuPin_Release(IStartMenuPinnedList *iface)
++{
++    return 1;
++}
++
++static HRESULT WINAPI StartMenuPin_RemoveFromList(IStartMenuPinnedList *iface, IShellItem *item)
++{
++    TRACE("(%p)\n", item);
++    return S_OK;
++}
++
++static const IStartMenuPinnedListVtbl StartMenuPinVtbl =
++{
++    StartMenuPin_QueryInterface,
++    StartMenuPin_AddRef,
++    StartMenuPin_Release,
++    StartMenuPin_RemoveFromList,
++};
++
++static IStartMenuPinnedList start_menu_pin = { &StartMenuPinVtbl };
++
++static HRESULT WINAPI StartMenuPin_Constructor(IUnknown *outer, REFIID riid, void **obj)
++{
++    TRACE("(%p, %s, %p)\n", outer, debugstr_guid(riid), obj);
++    if (outer) return CLASS_E_NOAGGREGATION;
++    return StartMenuPin_QueryInterface(&start_menu_pin, riid, obj);
++}

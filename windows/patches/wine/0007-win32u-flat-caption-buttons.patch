@@ -1,0 +1,176 @@
+win32u: flat caption buttons with flat menus
+
+Wine draws a window's minimise, maximise and close buttons as raised 3D buttons
+in the dialog colour (COLOR_BTNFACE), 4 pixels smaller than the caption; visual
+styles do not reach the caption. With a dark visual style the buttons stay
+light boxes on a dark caption.
+
+While flat menus are on (SPI_GETFLATMENU, set by visual-style themes) the
+buttons are now flat: each fills the caption's full height and SM_CXSIZE, in
+the caption colour (the gradient's end colour with gradient captions), with its
+Marlett glyph at two fifths of the button in the caption text colour; a pressed
+button is a quarter of the way to the text colour, a disabled glyph halfway to
+the caption colour. The close button's hit-test area and the title's room
+follow the same width. Tool windows and the classic look (flat menus off) are
+unchanged.
+
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -1464,6 +1464,79 @@
+     return retval;
+ }
+ 
++/* With flat menus on (the look of visual-style themes) the caption buttons are flat as well: each one
++ * fills the whole caption height and SM_CXSIZE, in the caption's own colour, with its glyph in the
++ * caption text colour; a pressed one is a little closer to the text colour. */
++static BOOL flat_caption_buttons(void)
++{
++    BOOL flat = FALSE;
++    NtUserSystemParametersInfo( SPI_GETFLATMENU, 0, &flat, 0 );
++    return flat;
++}
++
++static COLORREF blend_color( COLORREF from, COLORREF to, int percent )
++{
++    return RGB( GetRValue( from ) + (GetRValue( to ) - GetRValue( from )) * percent / 100,
++                GetGValue( from ) + (GetGValue( to ) - GetGValue( from )) * percent / 100,
++                GetBValue( from ) + (GetBValue( to ) - GetBValue( from )) * percent / 100 );
++}
++
++static void draw_flat_caption_button( HWND hwnd, HDC dc, const RECT *rect, UINT type, BOOL down, BOOL grayed )
++{
++    BOOL active = (win_get_flags( hwnd ) & WIN_NCACTIVATED) != 0, gradient = FALSE;
++    LOGFONTW lf = { 0 };
++    WCHAR str[] = {0, 0};
++    DWORD prev_align, prev_bk;
++    COLORREF bg, fg, prev_color;
++    HFONT prev_font, font;
++    HBRUSH brush;
++    SIZE size;
++    int height;
++
++    static const WCHAR marlettW[] = {'M','a','r','l','e','t','t',0};
++
++    NtUserSystemParametersInfo( SPI_GETGRADIENTCAPTIONS, 0, &gradient, 0 );
++    if (gradient) bg = get_sys_color( active ? COLOR_GRADIENTACTIVECAPTION : COLOR_GRADIENTINACTIVECAPTION );
++    else bg = get_sys_color( active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION );
++    fg = get_sys_color( active ? COLOR_CAPTIONTEXT : COLOR_INACTIVECAPTIONTEXT );
++    if (down) bg = blend_color( bg, fg, 25 );
++    if (grayed) fg = blend_color( fg, bg, 55 );
++
++    brush = NtGdiCreateSolidBrush( bg, NULL );
++    fill_rect( dc, rect, brush );
++    NtGdiDeleteObjectApp( brush );
++
++    switch (type)
++    {
++    case DFCS_CAPTIONCLOSE:    str[0] = 0x72; break;
++    case DFCS_CAPTIONMIN:      str[0] = 0x30; break;
++    case DFCS_CAPTIONMAX:      str[0] = 0x31; break;
++    case DFCS_CAPTIONRESTORE:  str[0] = 0x32; break;
++    default: return;
++    }
++
++    height = min( rect->right - rect->left, rect->bottom - rect->top ) * 2 / 5;
++    lf.lfHeight = -max( height, 6 );
++    lf.lfWeight = FW_NORMAL;
++    lf.lfCharSet = SYMBOL_CHARSET;
++    lf.lfPitchAndFamily = FIXED_PITCH | FF_DONTCARE;
++    memcpy( lf.lfFaceName, marlettW, sizeof(marlettW) );
++    font = NtGdiHfontCreate( &lf, sizeof(lf), 0, 0, NULL );
++    NtGdiGetAndSetDCDword( dc, NtGdiSetTextAlign, TA_TOP | TA_LEFT, &prev_align );
++    NtGdiGetAndSetDCDword( dc, NtGdiSetBkMode, TRANSPARENT, &prev_bk );
++    NtGdiGetDCDword( dc, NtGdiGetTextColor, &prev_color );
++    prev_font = NtGdiSelectFont( dc, font );
++    NtGdiGetTextExtentExW( dc, str, 1, 0, NULL, NULL, &size, 0 );
++    NtGdiGetAndSetDCDword( dc, NtGdiSetTextColor, fg, NULL );
++    NtGdiExtTextOutW( dc, (rect->left + rect->right - size.cx) / 2, (rect->top + rect->bottom - size.cy) / 2,
++                      0, NULL, str, 1, NULL, 0 );
++    NtGdiSelectFont( dc, prev_font );
++    NtGdiGetAndSetDCDword( dc, NtGdiSetTextColor, prev_color, NULL );
++    NtGdiGetAndSetDCDword( dc, NtGdiSetTextAlign, prev_align, NULL );
++    NtGdiGetAndSetDCDword( dc, NtGdiSetBkMode, prev_bk, NULL );
++    NtGdiDeleteObjectApp( font );
++}
++
+ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+ {
+     RECT rect;
+@@ -1487,6 +1560,13 @@
+         rect.bottom = rect.top + bmp_height;
+         rect.right = rect.left + bmp_width;
+     }
++    else if (flat_caption_buttons())
++    {
++        rect.left = rect.right - get_system_metrics( SM_CXSIZE );
++        rect.bottom = rect.top + get_system_metrics( SM_CYSIZE );
++        draw_flat_caption_button( hwnd, hdc, &rect, flags, down, grayed );
++        return;
++    }
+     else
+     {
+         rect.left = rect.right - get_system_metrics( SM_CXSIZE );
+@@ -1514,6 +1594,13 @@
+ 
+     get_inside_rect( hwnd, COORDS_WINDOW, &rect, style, ex_style );
+     if (style & WS_SYSMENU) rect.right -= get_system_metrics( SM_CXSIZE );
++    if (flat_caption_buttons())
++    {
++        rect.left = rect.right - get_system_metrics( SM_CXSIZE );
++        rect.bottom = rect.top + get_system_metrics( SM_CYSIZE );
++        draw_flat_caption_button( hwnd, hdc, &rect, flags, down, grayed );
++        return;
++    }
+     rect.left = rect.right - get_system_metrics( SM_CXSIZE );
+     rect.bottom = rect.top + get_system_metrics( SM_CYSIZE ) - 2;
+     rect.top += 2;
+@@ -1536,6 +1623,15 @@
+     flags = (style & WS_MINIMIZE) ? DFCS_CAPTIONRESTORE : DFCS_CAPTIONMIN;
+ 
+     get_inside_rect( hwnd, COORDS_WINDOW, &rect, style, ex_style );
++    if (flat_caption_buttons())
++    {
++        if (style & WS_SYSMENU) rect.right -= get_system_metrics( SM_CXSIZE );
++        if (style & (WS_MAXIMIZEBOX|WS_MINIMIZEBOX)) rect.right -= get_system_metrics( SM_CXSIZE );
++        rect.left = rect.right - get_system_metrics( SM_CXSIZE );
++        rect.bottom = rect.top + get_system_metrics( SM_CYSIZE );
++        draw_flat_caption_button( hwnd, hdc, &rect, flags, down, grayed );
++        return;
++    }
+     if (style & WS_SYSMENU)
+         rect.right -= get_system_metrics( SM_CXSIZE );
+     if (style & (WS_MAXIMIZEBOX|WS_MINIMIZEBOX))
+@@ -1588,7 +1684,8 @@
+         /* Draw a grayed close button if disabled or if SC_CLOSE is not there */
+         draw_close_button( hwnd, hdc, FALSE,
+                            (state & (MF_DISABLED | MF_GRAYED)) || (state == 0xFFFFFFFF) );
+-        r.right -= get_system_metrics( SM_CYCAPTION ) - 1;
++        if (flat_caption_buttons() && !(ex_style & WS_EX_TOOLWINDOW)) r.right -= get_system_metrics( SM_CXSIZE );
++        else r.right -= get_system_metrics( SM_CYCAPTION ) - 1;
+ 
+         if ((style & WS_MAXIMIZEBOX) || (style & WS_MINIMIZEBOX))
+         {
+@@ -2007,7 +2104,10 @@
+                 /* Check close button */
+                 if (style & WS_SYSMENU)
+                 {
+-                    rects.window.left += get_system_metrics( SM_CYCAPTION );
++                    if (flat_caption_buttons() && !(ex_style & WS_EX_TOOLWINDOW))
++                        rects.window.left += get_system_metrics( SM_CXSIZE );
++                    else
++                        rects.window.left += get_system_metrics( SM_CYCAPTION );
+                     if (pt.x < rects.window.left) return HTCLOSE;
+                 }
+ 
+@@ -2035,7 +2135,10 @@
+                 /* Check close button */
+                 if (style & WS_SYSMENU)
+                 {
+-                    rects.window.right -= get_system_metrics( SM_CYCAPTION );
++                    if (flat_caption_buttons() && !(ex_style & WS_EX_TOOLWINDOW))
++                        rects.window.right -= get_system_metrics( SM_CXSIZE );
++                    else
++                        rects.window.right -= get_system_metrics( SM_CYCAPTION );
+                     if (pt.x > rects.window.right) return HTCLOSE;
+                 }
+ 

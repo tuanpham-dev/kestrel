@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- (after the svg tag: a file's type is told by an "<svg" in its first 256 bytes, and a comment before it
+       hid it from the image loaders) Kestrel's Windows apps: a window frame with four panes, drawn for Kestrel (the Install apps entry's icon; the quick-panel
+       button draws the same frame and panes as lines). A blue tile, its four white panes on a 24 x 24 grid scaled by 3.2. -->
+  <rect x="8" y="8" width="112" height="112" rx="22" fill="#2F6FBF"/>
+  <rect x="32" y="32" width="28.8" height="28.8" rx="4.8" fill="#FFFFFF"/>
+  <rect x="67.2" y="32" width="28.8" height="28.8" rx="4.8" fill="#FFFFFF"/>
+  <rect x="32" y="67.2" width="28.8" height="28.8" rx="4.8" fill="#FFFFFF"/>
+  <rect x="67.2" y="67.2" width="28.8" height="28.8" rx="4.8" fill="#FFFFFF"/>
+</svg>

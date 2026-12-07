@@ -1,0 +1,55 @@
+winewayland: lock the pointer only for a small clip
+
+With a hidden cursor and a cursor clip, the Wayland driver locks the pointer
+and switches to relative motion, ignoring absolute motion. A fullscreen game
+that draws its own cursor and clips the system one to its window is then
+driven by relative motion only. A tap on a touch screen, which the compositor
+turns into a jump of the pointer to the finger, moves nothing: the click lands
+where the pointer was (the menu item under it), not where the finger is.
+
+The pointer is now locked (with relative motion) only when the hidden cursor is
+clipped to an area of at most 16x16 pixels, as SDL's relative mode does for
+mouse-look; a larger clip confines the pointer, which keeps following absolute
+motion. Relative mode is tied to the lock.
+
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -862,7 +862,7 @@
+                                               BOOL force_lock)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
+-    BOOL needs_relative, needs_lock, needs_confine, is_visible;
++    BOOL needs_relative, needs_lock, needs_confine, is_visible, is_point;
+     static unsigned int once;
+ 
+     if (!process_wayland.zwp_pointer_constraints_v1)
+@@ -873,10 +873,18 @@
+     }
+ 
+     is_visible = pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1;
++    /* A hidden cursor clipped to a small area (SDL's relative mode clips to a few pixels at the
++     * window's centre) is mouse-look: the pointer is locked and moves by relative motion. A hidden
++     * cursor clipped to the window (a fullscreen game that draws its own cursor) is only confined,
++     * so the pointer keeps following absolute motion: a touch or tablet tap, which the compositor
++     * turns into a jump of the pointer, lands where it is and not where the pointer was. */
++    is_point = confine_rect &&
++               confine_rect->right - confine_rect->left <= 16 &&
++               confine_rect->bottom - confine_rect->top <= 16;
+     needs_lock = wl_surface &&
+-                 ((confine_rect && !is_visible) || force_lock) &&
++                 ((confine_rect && !is_visible && is_point) || force_lock) &&
+                  pointer->wl_pointer;
+-    needs_confine = wl_surface && confine_rect && is_visible && !force_lock &&
++    needs_confine = wl_surface && confine_rect && (is_visible || !is_point) && !force_lock &&
+                     pointer->wl_pointer;
+ 
+     if (!needs_confine && pointer->zwp_confined_pointer_v1)
+@@ -952,7 +960,7 @@
+         }
+     }
+ 
+-    needs_relative = !is_visible && pointer->constraint_hwnd &&
++    needs_relative = !is_visible && pointer->zwp_locked_pointer_v1 && pointer->constraint_hwnd &&
+                      pointer->constraint_hwnd == pointer->focused_hwnd;
+ 
+     if (needs_relative && !pointer->relative_mode && pointer->zwp_relative_pointer_v1)

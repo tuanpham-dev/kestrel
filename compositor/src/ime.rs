@@ -32,24 +32,48 @@ pub enum ImeEvent {
 /// on an app a text field it enables counts as asked for by that press.
 pub const FIELD_TAP_MS: u128 = 1500;
 
+/// How far above or below a caret (logical pixels, at least its own height) a press still counts as on its line.
+const CARET_SLACK: f64 = 24.0;
+
+/// A text field an app enabled: the host window it is in and its content type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Field {
+    root: u32,
+    purpose: u32,
+    hint: u32,
+}
+
 impl Kestrel {
     /// A press or release at `p` (touch, mouse button, pen tip): its app may enable a text field
     /// in answer (see [`ImeEvent::Show`]).
     pub(crate) fn note_press(&mut self, p: smithay::utils::Point<f64, Logical>) {
         use smithay::reexports::wayland_server::Resource;
         let client = self.surface_under(p).and_then(|(s, _)| self.dh.get_client(s.id()).ok());
-        self.last_press = client.map(|c| (c.id(), std::time::Instant::now()));
+        self.last_press = client.map(|c| (c.id(), std::time::Instant::now(), p));
     }
 
     /// Whether the focused app was pressed on within [`FIELD_TAP_MS`].
     fn focus_tapped(&self) -> bool {
         use smithay::reexports::wayland_server::Resource;
-        let Some((id, at)) = &self.last_press else { return false };
+        let Some((id, at, _)) = &self.last_press else { return false };
         if at.elapsed().as_millis() > FIELD_TAP_MS {
             return false;
         }
         let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
         focus.and_then(|s| self.dh.get_client(s.id()).ok()).is_some_and(|c| c.id() == *id)
+    }
+
+    /// Whether the last press on the focused app landed on the line of `caret` (output coordinates): a
+    /// Windows program shows a caret wherever its focus goes, so a press counts for the caret only when
+    /// it was on that text (a tap into a field or a text area moves the caret to the tap); a press on a
+    /// button that opens a page with a text box, or on a list beside a field, does not.
+    fn press_on_caret(&self, caret: Rectangle<f64, Logical>) -> bool {
+        let Some((_, _, at)) = &self.last_press else { return false };
+        if caret.size.h <= 0.0 {
+            return false; // no caret (Wine's empty rectangle when a window takes the keyboard)
+        }
+        let slack = caret.size.h.max(CARET_SLACK);
+        at.y >= caret.loc.y - slack && at.y <= caret.loc.y + caret.size.h + slack
     }
 
     /// The compositor acts as the seat's input method (no zwp_input_method_v2 client).
@@ -386,16 +410,69 @@ impl Kestrel {
     }
 }
 
+impl Kestrel {
+    fn show_field(&mut self, f: Field, tapped: bool) {
+        self.ime_on = true;
+        self.ime_event(ImeEvent::Show { root: f.root, purpose: f.purpose, hint: f.hint, tapped });
+    }
+
+    /// The enabled field says where it is (its text or its cursor): a field held back since its
+    /// enable is shown now, tapped by a press as before; one shown bare is shown again as tapped
+    /// when a press on its app came just before (a Windows program's caret after a tap: Wine
+    /// enables a field for every window that takes the keyboard, a real one shows a caret) and,
+    /// when the caret is known, landed on the caret's line ([`Kestrel::press_on_caret`]).
+    fn field_located(&mut self, caret: Option<Rectangle<f64, Logical>>) {
+        if let Some(f) = self.ime_pending.take() {
+            let tapped = self.focus_tapped();
+            self.show_field(f, tapped);
+        } else if self.ime_bare.is_some() && self.focus_tapped() && caret.is_none_or(|c| self.press_on_caret(c)) {
+            let f = self.ime_bare.take().unwrap();
+            self.show_field(f, true);
+        }
+    }
+
+    /// After each dispatch: a field enabled with neither text nor cursor. From an app that never
+    /// asked for touch (Wine's Wayland driver, which enables a field for every window that takes
+    /// the keyboard) it is shown untapped, so the keyboard stays down until the field shows a
+    /// cursor after a press, or is opened by hand. Other apps (SDL, browsers, Qt) may enable a
+    /// field on a tap without ever saying where it is: a press on them just before counts at once.
+    ///
+    /// A nested desktop (KDE Plasma, GNOME) takes touch itself and passes on the fields of the
+    /// apps inside it: when its helper says the front app is a Windows program (Wine's app id is
+    /// the program's .exe name), the field is held back as for Wine on Kestrel's own display, so
+    /// focus moving to a button of an installer's next page brings no keyboard.
+    pub fn ime_flush(&mut self) {
+        if let Some(f) = self.ime_pending.take() {
+            let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
+            if focus.is_some_and(|s| self.client_takes_touch(&s)) && !self.nested_front_is_windows_program() {
+                let tapped = self.focus_tapped();
+                self.show_field(f, tapped);
+            } else {
+                self.show_field(f, false);
+                self.ime_bare = Some(f);
+            }
+        }
+    }
+
+    /// The keyboard focus moved: no field of the old focus is shown later.
+    pub(crate) fn ime_forget(&mut self) {
+        self.ime_pending = None;
+        self.ime_bare = None;
+    }
+}
+
 impl TextInputActivation for Kestrel {
+    /// The field is shown once the client's commit is done (its text and cursor come after the
+    /// enable in the same commit), or at the end of the dispatch ([`Kestrel::ime_flush`]).
     fn activated(&mut self, content_type: Option<(ContentHint, ContentPurpose)>) {
         let (hint, purpose) = content_type.unwrap_or((ContentHint::empty(), ContentPurpose::Normal));
         let root = self.focused_root();
-        let tapped = self.focus_tapped();
-        self.ime_on = true;
-        self.ime_event(ImeEvent::Show { root, purpose: purpose as u32, hint: hint.bits(), tapped });
+        self.ime_bare = None;
+        self.ime_pending = Some(Field { root, purpose: purpose as u32, hint: hint.bits() });
     }
 
     fn deactivated(&mut self) {
+        self.ime_forget();
         if self.ime_on {
             self.ime_on = false;
             self.ime_event(ImeEvent::Hide);
@@ -403,13 +480,22 @@ impl TextInputActivation for Kestrel {
     }
 
     fn surrounding_text(&mut self, text: &str, cursor: u32, anchor: u32) {
+        self.field_located(None);
         self.ime_event(ImeEvent::Surrounding { text: text.to_string(), cursor, anchor });
     }
 
     fn cursor_rectangle(&mut self, rect: Rectangle<i32, Logical>) {
-        let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else { return };
+        let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {
+            self.field_located(None);
+            return;
+        };
         // surface-local → output, then relative to its host window
         let origin = self.windows.iter().find(|w| w.is(&focus)).map(|w| w.loc - w.geometry_offset()).unwrap_or_default();
+        let caret = Rectangle::new(
+            ((origin.x + rect.loc.x) as f64, (origin.y + rect.loc.y) as f64).into(),
+            (rect.size.w as f64, rect.size.h as f64).into(),
+        );
+        self.field_located(Some(caret));
         let k = self.scale();
         let px = |v: i32| (v as f64 * k).round() as i32;
         let root = self.focused_root();

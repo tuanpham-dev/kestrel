@@ -1,0 +1,112 @@
+uxtheme, win32u: a theme colour variant per process from the environment
+
+The visual style's colour variant and the system colours are read once per
+user, so every program has the same look. Some programs hard-code colours that
+only work with a light theme (black text on their own tabs, dark blue icons),
+and need the light variant while the others keep a dark one.
+
+A process whose environment sets WINE_THEME_COLOR=<name> now uses the theme's
+colour variant <name> (when the theme has one) and the system colours of
+HKCU\Control Panel\Colors\<name> (when that key exists), letters and digits
+only. uxtheme takes the variant without applying it, so nothing is written to
+the registry and no WM_SYSCOLORCHANGE is sent: the programs already running
+keep their look. Without the variable nothing changes.
+
+--- a/dlls/uxtheme/system.c
++++ b/dlls/uxtheme/system.c
+@@ -167,6 +167,27 @@
+     else
+         TRACE("Failed to open theme registry key\n");
+ 
++    /* A colour variant of the theme chosen for this process (and the processes it starts) by its
++     * environment: used without being applied or saved, so the other programs keep theirs */
++    if (bThemeActive)
++    {
++        WCHAR variant[ARRAY_SIZE(szCurrentColor)];
++        DWORD len = GetEnvironmentVariableW( L"WINE_THEME_COLOR", variant, ARRAY_SIZE(variant) );
++
++        if (len && len < ARRAY_SIZE(variant) &&
++            SUCCEEDED(MSSTYLES_OpenThemeFile( szCurrentTheme, variant,
++                                              szCurrentSize[0] ? szCurrentSize : NULL, &pt )))
++        {
++            lstrcpynW( szCurrentColor, pt->pszSelectedColor, ARRAY_SIZE(szCurrentColor) );
++            lstrcpynW( szCurrentSize, pt->pszSelectedSize, ARRAY_SIZE(szCurrentSize) );
++            MSSTYLES_SetActiveTheme( pt, FALSE );
++            TRACE("Theme active: %s %s %s (from the environment)\n", debugstr_w(szCurrentTheme),
++                  debugstr_w(szCurrentColor), debugstr_w(szCurrentSize));
++            MSSTYLES_CloseThemeFile( pt );
++            return;
++        }
++    }
++
+     if(bThemeActive) {
+         /* Make sure the theme requested is actually valid */
+         hr = MSSTYLES_OpenThemeFile(szCurrentTheme,
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -4885,13 +4885,65 @@
+     return enabled;
+ }
+ 
++/* The colour set named by the process environment's WINE_THEME_COLOR (as uxtheme's colour
++ * variant of the theme), "Control Panel\Colors\<name>", or NULL: a program started with it keeps
++ * its own system colours while the others keep theirs */
++static HKEY open_colors_variant_key(void)
++{
++    static const WCHAR nameW[] = {'W','I','N','E','_','T','H','E','M','E','_','C','O','L','O','R','='};
++    const RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
++    const WCHAR *env = params->Environment, *end;
++    char path[64] = "Control Panel\\Colors\\";
++    size_t len = strlen( path ), i;
++
++    if (!env) return NULL;
++    end = (const WCHAR *)((const char *)env + params->EnvironmentSize);
++    while (env < end && *env)
++    {
++        size_t n = wcslen( env );
++        if (n > ARRAY_SIZE(nameW) && !memcmp( env, nameW, sizeof(nameW) ))
++        {
++            const WCHAR *val = env + ARRAY_SIZE(nameW);
++            for (i = 0; val[i]; i++)
++            {
++                /* letters and digits only: a key name, never a path */
++                if (len + 1 >= sizeof(path) || val[i] > 0x7f ||
++                    !((val[i] >= 'a' && val[i] <= 'z') || (val[i] >= 'A' && val[i] <= 'Z') ||
++                      (val[i] >= '0' && val[i] <= '9'))) return NULL;
++                path[len++] = val[i];
++            }
++            if (!i) return NULL;
++            path[len] = 0;
++            return reg_open_hkcu_key( path );
++        }
++        env += n + 1;
++    }
++    return NULL;
++}
++
+ /* retrieve the cached base keys for a given entry */
+ static BOOL get_base_keys( enum parameter_key index, HKEY *base_key, HKEY *volatile_key )
+ {
+     static HKEY base_keys[NB_PARAM_KEYS];
+     static HKEY volatile_keys[NB_PARAM_KEYS];
++    static BOOL variant_checked;
+     HKEY key;
+ 
++    if (index == COLORS_KEY && !variant_checked)
++    {
++        if ((key = open_colors_variant_key()))
++        {
++            /* the variant's colours alone: no volatile values of the shared set over them */
++            if (InterlockedCompareExchangePointer( (void **)&base_keys[index], key, 0 )) NtClose( key );
++            else if ((key = reg_create_ascii_key( volatile_base_key, "Control Panel\\Colors\\Variant",
++                                                   REG_OPTION_VOLATILE, NULL )))
++            {
++                if (InterlockedCompareExchangePointer( (void **)&volatile_keys[index], key, 0 )) NtClose( key );
++            }
++        }
++        variant_checked = TRUE;
++    }
++
+     if (!base_keys[index] && base_key)
+     {
+         if (!(key = reg_create_ascii_key( hkcu_key, parameter_key_names[index], 0, NULL )))

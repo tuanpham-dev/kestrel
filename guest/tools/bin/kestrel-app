@@ -4,8 +4,10 @@
 # Kestrel app.
 #
 #   kestrel-app list [--full]        ID<TAB>STATE<TAB>NAME for every app, in ORDER's order; --full adds CATEGORY, ICON (the icon
-#                                    file's path, empty when there is none) and LINE (the app's line; on Arch Linux it ends with
-#                                    " · Also updates the system"): the Install apps window reads the list this way
+#                                    file's path, empty when there is none), LINE (the app's line; on Arch Linux it ends with
+#                                    " · Also updates the system"), ABOUT (the "about" key, empty when absent) and BUNDLE (a bundle's
+#                                    download in bytes, bundle-size; empty for other entries): the Install apps window reads the list
+#                                    this way
 #   kestrel-app check ID             prints the state; exit status 0 for "installed"
 #   kestrel-app install ID ID...     two or more apps as one operation (the page's Select mode); prints each app's result at
 #                                    the end; needs a Linux that was started after this version (its installer announces it)
@@ -19,7 +21,10 @@
 #   kestrel-app watch                one line per change of the installer's state, for a window (tab separated, see watch_lines);
 #                                    never writes; ends when its reader has gone (KESTREL_APP_WATCH_TICK, KESTREL_APP_WATCH_ONCE=1)
 #   kestrel-app cancel               stops the running download of an app or a selection, whoever started it
-#   STATE: unavailable (no package here) | missing | unpatched (installed, Kestrel's options not applied) | installed
+#   kestrel-app running-windows      the number of open Windows programs of every user, asked of the installer (Linux must be
+#                                    running; exit status 1 when it does not answer: the count is not known); KESTREL_APP_WINDOWS_WAIT=SECONDS (10)
+#   STATE: unavailable (no package here) | missing | unpatched (installed, Kestrel's options not applied) | installed |
+#          update (a bundle entry whose catalog bundle-version is newer than the installed one; it counts as installed)
 # Steps for kestrel-desktopd and the session (root; they act only on catalog ids and the catalog's files):
 #   __pkgs ID                        the packages of ID on this distribution (a query, no root needed)
 #   __repo-setup ID | __repo-remove ID     the vendor repository entry and key (recipes in share/apps/*.sh)
@@ -32,6 +37,16 @@
 #   __setup                          Ubuntu: snapd pin and Mozilla's repository (files only, no network); __mesa-dpkg's file
 #   __mesa-dpkg                      Debian, Ubuntu: dpkg skips /opt/kestrel/mesa while the app's Mesa is mounted there
 #   __distro                         debian | ubuntu | fedora | arch
+# Bundle entries (an entry with "bundle-file": one download unpacked to the folder of its "installed" path, /opt/kestrel-NAME):
+#   __bundle-need ID                 the bytes an install needs on disk (a query)
+#   __bundle-file ID                 "PATH SIZE": where __bundle-fetch puts the file and its size (a query)
+#   (every __bundle-* step exits with status 3 for an entry that is not a bundle, 1 when a catalog value is not valid; remove,
+#   stop and running read only the installed path, so a bundle whose download values are not valid now can still be removed)
+#   __bundle-fetch ID                download into /var/cache/kestrel/ID (resumed from a .part file) and check its sha256
+#   __bundle-unpack ID               stop its programs, unpack beside the installed one, swap, install the desktop files
+#   __bundle-remove ID               stop its programs, delete the folder, the desktop files and the recorded MIME lines
+#   __bundle-running [ID]            the number of open Windows programs (the caller's; everybody's for root; a query)
+#   __bundle-stop ID                 ends every process that runs from the bundle's wine/ folder
 #   catalog [--hash]                 "built-in SERIAL" or "downloaded SERIAL" (which list this run reads); --hash: the content
 #                                    hash recorded with the serial (line 2 of SERIAL)
 # The catalog folder, resolved once per run to its physical path:
@@ -45,6 +60,8 @@
 # no reader knows is ignored. Two keys are read here: "needs N" (the engine level this program has must be at least N, read from
 # ../share/catalog-engine or ../CATALOG_ENGINE, 1 when neither is there: a higher entry is neither listed nor valid) and
 # "retired 1" (list shows it only while it is installed or unpatched; install refuses it, __pkgs only while it is not installed: "ID is no longer offered").
+# A bundle entry adds the keys bundle-version, bundle-file, bundle-size, bundle-unpacked (bytes on disk), bundle-sha256 and
+# bundle-url (the folder the file is fetched from: bundle-url/bundle-file); "about" is a longer description (list --full).
 # Test switches, honoured only with KESTREL_APP_TEST=1: KESTREL_APP_ROOT=DIR prefixes every system path,
 # KESTREL_APP_FAKE_PM=DIR answers the package manager's queries from files (see tools/test-kestrel-app.sh),
 # KESTREL_APP_GPG=NAME names the gpg program, KESTREL_APP_RPM=NAME the rpm program (none by default),
@@ -110,7 +127,7 @@ case $LEVEL in ''|*[!0-9]*) LEVEL=1 ;; esac
 STATE_DIR=$R/var/lib/kestrel/apps
 
 usage() {
-    echo "usage: kestrel-app list [--full] | check ID | install ID... | patch ID | remove [-y] ID | size ID... | plan-remove ID | watch | cancel" >&2
+    echo "usage: kestrel-app list [--full] | check ID | install ID... | patch ID | remove [-y] ID | size ID... | plan-remove ID | watch | cancel | running-windows" >&2
     exit 2
 }
 
@@ -145,8 +162,7 @@ retired_id() { [ "$(get "$1" retired)" = 1 ]; }
 # 0 when the app is listed: it is not retired, or it is installed or unpatched still
 offered() { # ID
     retired_id "$1" || return 0
-    case $(state "$1") in installed|unpatched) return 0 ;; esac
-    return 1
+    is_installed_state "$(state "$1")"
 }
 need_offered() {
     offered "$1" || { echo "kestrel-app: $1 is no longer offered" >&2; exit 1; }
@@ -177,15 +193,64 @@ any_exists() {
     for p in "$@"; do exists "$p" && return 0; done
     return 1
 }
-state() { # ID: unavailable | missing | unpatched | installed (installed wins over unavailable)
+state() { # ID: unavailable | missing | unpatched | installed | update (installed wins over unavailable)
     set -f
     inst=$(get "$1" installed)
     pat=$(get "$1" patched)
     if any_exists $inst; then
-        if [ -n "$pat" ] && ! any_exists $pat; then echo unpatched; else echo installed; fi
+        if [ -n "$pat" ] && ! any_exists $pat; then echo unpatched
+        elif bundle_of "$1" && ver_newer "$(get "$1" bundle-version)" "$(bundle_installed_version "$1")"; then echo update
+        else echo installed; fi
     elif [ -z "$(get "$1" pkgs)" ]; then echo unavailable
     else echo missing; fi
     set +f
+}
+# the states that mean "the app is on the system"
+is_installed_state() { case $1 in installed|unpatched|update) return 0 ;; esac; return 1; }
+# a bundle entry: one file of Kestrel's (bundle-file) unpacked to a folder, besides the distribution's packages
+bundle_of() { [ -n "$(get "$1" bundle-file)" ]; }
+# A newer than B, by the order of sort -V (equal is not newer)
+ver_newer() { # A B
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | tail -n 1)" = "$1" ]
+}
+# the bundle's folder: the folder of its "installed" path, which must be /opt/kestrel-NAME/VERSION
+bundle_dir() { # ID
+    bd_i=$(get "$1" installed)
+    case $bd_i in /opt/kestrel-*/VERSION) ;; *) return 1 ;; esac
+    bd_d=${bd_i%/VERSION}
+    case ${bd_d#/opt/} in *[!a-z0-9-]*) return 1 ;; esac
+    echo "$bd_d"
+}
+bundle_installed_version() { # ID: the first line of the installed VERSION, empty when absent
+    bv_d=$(bundle_dir "$1") || return 0
+    sed -n 1p "$R$bv_d/VERSION" 2>/dev/null || true
+}
+bundle_fail() { echo "kestrel-app: $*" >&2; klog "$*"; exit 1; }
+# only what removing or stopping a bundle needs: that the entry is one and its folder (the download's values may be any)
+bundle_dirval() { # ID: sets B_DIR
+    bundle_of "$1" || { echo "kestrel-app: $1 is not a bundle" >&2; exit 3; }
+    B_DIR=$(bundle_dir "$1") || bundle_fail "$1: its installed path is not /opt/kestrel-NAME/VERSION"
+}
+# the catalog's values of a bundle entry, checked before any step that downloads or unpacks uses them; sets B_VER B_FILE B_SIZE B_UNP B_SHA B_URL B_DIR
+bundle_vals() { # ID
+    # (exit status 3: not a bundle, which kestrel-desktopd asks every entry of a request; 1: a bad value)
+    bundle_of "$1" || { echo "kestrel-app: $1 is not a bundle" >&2; exit 3; }
+    B_VER=$(get "$1" bundle-version) B_FILE=$(get "$1" bundle-file) B_SIZE=$(get "$1" bundle-size)
+    B_UNP=$(get "$1" bundle-unpacked) B_SHA=$(get "$1" bundle-sha256) B_URL=$(get "$1" bundle-url)
+    case $B_FILE in ''|*[!A-Za-z0-9._-]*|.|..) bundle_fail "$1: bundle-file '$B_FILE' is not a plain file name" ;; esac
+    case $B_VER in ''|*[!0-9A-Za-z.-]*) bundle_fail "$1: bundle-version '$B_VER' has other characters than letters, digits, . and -" ;; esac
+    case $B_SHA in *[!0-9a-f]*) bundle_fail "$1: bundle-sha256 is not 64 hex digits" ;; esac
+    [ ${#B_SHA} = 64 ] || bundle_fail "$1: bundle-sha256 is not 64 hex digits"
+    # (no leading zero: $(( )) would read the number as octal)
+    case $B_SIZE in ''|*[!0-9]*|0?*) bundle_fail "$1: bundle-size is not a number" ;; esac
+    case $B_UNP in ''|*[!0-9]*|0?*) bundle_fail "$1: bundle-unpacked is not a number" ;; esac
+    case $B_URL in
+        # (this computer, as a test catalog names it through adb reverse: the catalog's sha256 is checked all the same)
+        https://?*|http://127.0.0.1:*|http://127.0.0.1/*) ;;
+        file:///*) [ -n "$TEST" ] || bundle_fail "$1: bundle-url must start with https://" ;;
+        *) bundle_fail "$1: bundle-url must start with https://" ;;
+    esac
+    B_DIR=$(bundle_dir "$1") || bundle_fail "$1: its installed path is not /opt/kestrel-NAME/VERSION"
 }
 # --- end catalog
 
@@ -788,6 +853,358 @@ plan_remove() { # ID: prints ok PKG... | refused PKG...; anything it cannot read
 }
 # --- end removal plan
 
+# --- bundle steps
+# A bundle entry's file is fetched into BCACHE/ID (FILE.part while it comes; the folder holds that one file), checked against the catalog's sha256 (the catalog is
+# signed, so this is the bundle's trust), unpacked to DIR.new, swapped with DIR (the old one kept as DIR.old until the new one is
+# in place), and the desktop files of its share/ folder are installed by the fixed list BUNDLE_SHARE.
+BCACHE=/var/cache/kestrel
+BUNDLE_SHARE='app.kestrel.WindowsApps.desktop /usr/local/share/applications
+kestrel-windows-open.desktop /usr/local/share/applications
+app.kestrel.WindowsApps.svg /usr/local/share/icons/hicolor/scalable/apps
+kestrel-windows.menu /etc/xdg/menus/applications-merged
+kestrel-windows.directory /usr/local/share/desktop-directories'
+# the desktop file whose MIME types become the defaults where nothing else is the default
+BUNDLE_OPEN=kestrel-windows-open.desktop
+MIMEAPPS=/usr/local/share/applications/mimeapps.list
+# Wine's own service programs: running, but not programs a person opened. The installed bundle's share/wine-services.list
+# names them; this copy (the same names, which a test checks) is for a folder without the list.
+BUNDLE_SERVICES=' wineserver services.exe explorer.exe winedevice.exe plugplay.exe svchost.exe rpcss.exe conhost.exe start.exe wineboot.exe winemenubuilder.exe rundll32.exe tabtip.exe microsoftedgeupdate.exe googleupdate.exe '
+bundle_services() { # DIR (the bundle's folder, host path)
+    if [ -f "$1/share/wine-services.list" ]; then
+        printf ' %s\n' "$(grep -v '^#' "$1/share/wine-services.list" | tr '\n' ' ')"
+    else
+        printf '%s\n' "$BUNDLE_SERVICES"
+    fi
+}
+# a sentence for the person (the installer shows the last line of the error output)
+bundle_say() { klog "$*"; echo "$*" >&2; exit 1; }
+sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
+bundle_need() { # ID: the download plus the unpacked folder (an installed one is on disk already: an update needs the same)
+    bundle_vals "$1"
+    echo $((B_SIZE + B_UNP))
+}
+# URL to PART, continuing after the HAVE bytes PART holds (no cap on the total time: only stalls end it)
+bundle_download() { # URL PART HAVE
+    case $1 in
+        file://*)
+            # (tests only; KESTREL_APP_FETCH_STOP=N: the copy stops after N bytes of the file, as a cut connection would)
+            [ -n "$TEST" ] || return 1
+            bs=${1#file://}
+            [ -f "$bs" ] || return 1
+            # (KESTREL_APP_FETCH_NORESUME=1: a resume fails at once, as against a server that ignores ranges)
+            [ "${KESTREL_APP_FETCH_NORESUME:-}" != 1 ] || [ "$3" = 0 ] || return 1
+            if [ -n "${KESTREL_APP_FETCH_STOP:-}" ] && [ "$KESTREL_APP_FETCH_STOP" -gt "$3" ]; then
+                head -c "$KESTREL_APP_FETCH_STOP" "$bs" | tail -c +$(($3 + 1)) >> "$2"
+                return 1
+            fi
+            tail -c +$(($3 + 1)) "$bs" >> "$2"
+            return ;;
+    esac
+    if command -v wget >/dev/null 2>&1; then wget -nv -c -T 20 -t 3 -O "$2" "$1"
+    elif command -v curl >/dev/null 2>&1; then curl -fsS -C - --connect-timeout 20 --speed-limit 1024 --speed-time 30 -o "$2" "$1"
+    else echo "kestrel-app: neither wget nor curl is installed" >&2; return 1; fi
+}
+bundle_fetch() { # ID
+    bundle_vals "$1"
+    mkdir -p "$R$BCACHE/$1"
+    bf_out=$R$BCACHE/$1/$B_FILE
+    bf_part=$bf_out.part
+    if [ -f "$bf_out" ]; then
+        if [ "$(size_of "$bf_out")" = "$B_SIZE" ] && [ "$(sha_of "$bf_out")" = "$B_SHA" ]; then klog "$1: $B_FILE was downloaded already"; return 0; fi
+        rm -f "$bf_out"
+    fi
+    # the cache holds this file only: other versions' files and parts go
+    for bf_o in "$R$BCACHE/$1"/* "$R$BCACHE/$1"/.[!.]*; do
+        [ -e "$bf_o" ] || continue
+        [ "$bf_o" = "$bf_out" ] || [ "$bf_o" = "$bf_part" ] || rm -rf "$bf_o"
+    done
+    bf_have=0
+    [ ! -f "$bf_part" ] || bf_have=$(size_of "$bf_part")
+    if [ "$bf_have" -gt "$B_SIZE" ]; then rm -f "$bf_part"; bf_have=0; fi
+    if [ "$bf_have" -lt "$B_SIZE" ]; then
+        klog "$1: downloading $B_URL/$B_FILE (from byte $bf_have)"
+        if ! bundle_download "$B_URL/$B_FILE" "$bf_part" "$bf_have"; then
+            # a resumed download that failed without a byte more (a server that ignores the range: wget and curl then refuse to
+            # go on) starts once more from byte 0; any other failure keeps the part for the next try
+            if [ "$bf_have" -gt 0 ] && [ "$(size_of "$bf_part")" -le "$bf_have" ]; then
+                klog "$1: the download could not continue at byte $bf_have, starting from 0"
+                rm -f "$bf_part"
+                bundle_download "$B_URL/$B_FILE" "$bf_part" 0 || bundle_say "The download of $(get "$1" name) stopped."
+            else
+                bundle_say "The download of $(get "$1" name) stopped."
+            fi
+        fi
+    fi
+    if [ "$(size_of "$bf_part")" != "$B_SIZE" ] || [ "$(sha_of "$bf_part")" != "$B_SHA" ]; then
+        rm -f "$bf_part"
+        bundle_say "The download did not match Kestrel's list."
+    fi
+    mv -f "$bf_part" "$bf_out"
+    klog "$1: $B_FILE downloaded, sha256 matches"
+}
+# the MIME types of BUNDLE_OPEN become defaults in MIMEAPPS where the file has no line for the type; the lines added are recorded in
+# STATE_DIR/ID.mime, and only those are ever removed
+mime_add() { # ID
+    ma_od=$R/usr/local/share/applications/$BUNDLE_OPEN
+    [ -f "$ma_od" ] || return 0
+    ma_ml=$R$MIMEAPPS ma_rec=$STATE_DIR/$1.mime ma_add=
+    for ma_t in $(sed -n 's/^MimeType=//p' "$ma_od" | head -n 1 | tr ';' ' '); do
+        case $ma_t in *[!A-Za-z0-9.+/_-]*|*/*/*) continue ;; */*) ;; *) continue ;; esac
+        if [ -f "$ma_ml" ] && awk -F '=' -v t="$ma_t" '$1 == t { f = 1 } END { exit !f }' "$ma_ml"; then continue; fi
+        ma_add="$ma_add$ma_t=$BUNDLE_OPEN
+"
+    done
+    [ -n "$ma_add" ] || return 0
+    mkdir -p "$(dirname "$ma_ml")" "$STATE_DIR"
+    ma_tmp=$(tmp_of "$ma_ml")
+    printf '%s' "$ma_add" > "$ma_tmp.add"
+    if [ -f "$ma_ml" ] && grep -qxF '[Default Applications]' "$ma_ml"; then
+        awk -v af="$ma_tmp.add" '{ print } $0 == "[Default Applications]" && !d { while ((getline l < af) > 0) print l; d = 1 }' "$ma_ml" > "$ma_tmp"
+    else
+        { if [ -s "$ma_ml" ]; then cat "$ma_ml"; [ -z "$(tail -c1 "$ma_ml")" ] || echo; fi; echo '[Default Applications]'; cat "$ma_tmp.add"; } > "$ma_tmp"
+    fi
+    chmod 644 "$ma_tmp" && mv -f "$ma_tmp" "$ma_ml"
+    cat "$ma_tmp.add" >> "$ma_rec"
+    rm -f "$ma_tmp.add"
+}
+mime_drop() { # ID: exactly the recorded lines, then the record
+    md_rec=$STATE_DIR/$1.mime md_ml=$R$MIMEAPPS
+    [ -f "$md_rec" ] || return 0
+    if [ -f "$md_ml" ]; then
+        md_tmp=$(tmp_of "$md_ml")
+        awk 'NR == FNR { r[$0] = 1; next } !($0 in r) { print }' "$md_rec" "$md_ml" > "$md_tmp" && chmod 644 "$md_tmp" && mv -f "$md_tmp" "$md_ml"
+    fi
+    rm -f "$md_rec"
+}
+desktop_db() {
+    [ -z "$R" ] || return 0
+    ! command -v update-desktop-database >/dev/null 2>&1 || update-desktop-database -q /usr/local/share/applications 2>/dev/null || true
+}
+# tar -x --no-same-owner --no-same-permissions of the archive on stdin into DEST, with Python's tarfile (3.12 or later, or a
+# release with extraction filters), each member checked again as bundle_unpack checks the listing: no name absolute or with a
+# ".." part, no link whose target is absolute or has a ".." part, no device or pipe; owners are not kept, modes lose the umask
+# and the set-id and sticky bits
+bundle_untar_py() { # DEST
+    python3 -I -c '
+import os, sys, tarfile
+if not hasattr(tarfile, "data_filter"):
+    sys.exit("python3 has no tarfile extraction filters")
+mask = os.umask(0)
+os.umask(mask)
+def bad(p):
+    return p.startswith("/") or ".." in p.split("/")
+def rule(m, dest):
+    if bad(m.name):
+        raise tarfile.FilterError("refused: " + m.name)
+    if (m.issym() or m.islnk()) and bad(m.linkname):
+        raise tarfile.FilterError("refused: " + m.name + " -> " + m.linkname)
+    if m.isdev():
+        raise tarfile.FilterError("refused: " + m.name + " (a device or pipe)")
+    mode = None if m.issym() else m.mode & 0o777 & ~mask
+    return m.replace(uid=None, gid=None, uname=None, gname=None, mode=mode, deep=False)
+try:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|", errorlevel=2) as t:
+        t.extractall(sys.argv[1], filter=rule)
+except (OSError, tarfile.TarError) as e:
+    sys.exit("python3: %s" % e)
+' "$1"
+}
+bundle_unpack() { # ID
+    bundle_vals "$1"
+    command -v zstd >/dev/null 2>&1 && command -v tar >/dev/null 2>&1 || bundle_say "zstd is missing"
+    bu_f=$R$BCACHE/$1/$B_FILE bu_dir=$R$B_DIR
+    [ -f "$bu_f" ] || bundle_say "$(get "$1" name) has not been downloaded."
+    [ "$(sha_of "$bu_f")" = "$B_SHA" ] || { rm -f "$bu_f"; bundle_say "The download did not match Kestrel's list."; }
+    # a swap that was cut off between its two renames: the old folder goes back first
+    if [ ! -e "$bu_dir" ] && [ -d "$bu_dir.old" ]; then mv "$bu_dir.old" "$bu_dir"; fi
+    # never the same version again, never an older one over a newer (a Windows folder a newer Wine updated must not meet an older)
+    bu_have=$(bundle_installed_version "$1")
+    if [ -n "$bu_have" ] && ! ver_newer "$B_VER" "$bu_have"; then
+        bundle_say "$(get "$1" name) $bu_have is installed; Kestrel's list names $B_VER, which is not newer."
+    fi
+    bundle_stop "$1"
+    rm -rf "$bu_dir.new" "$bu_dir.old"
+    WT=${WT:-$(mktemp -d)}
+    # every member is checked before anything is written: no name absolute or with a ".." part, no link that points to an absolute
+    # path or through "..", no device or pipe (tar -tv: mode, owner, size, date, time, then the name, " -> TARGET" for a link,
+    # " link to TARGET" for a hard link)
+    rm -f "$WT/zfail" "$WT/tfail"
+    { zstd -dcq "$bu_f" || : > "$WT/zfail"; } | tar -tvf - > "$WT/names" 2>/dev/null || : > "$WT/tfail"
+    if [ -e "$WT/zfail" ] || [ -e "$WT/tfail" ]; then bundle_say "$(get "$1" name) could not be unpacked."; fi
+    bu_bad=$(awk '
+        function bad(p) { return p ~ /^\// || p ~ /(^|\/)\.\.(\/|$)/ }
+        { k = substr($0, 1, 1); r = $0; sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /, "", r); n = r; t = ""
+          if (k == "l" && (i = index(r, " -> "))) { n = substr(r, 1, i - 1); t = substr(r, i + 4) }
+          if (k == "h" && (i = index(r, " link to "))) { n = substr(r, 1, i - 1); t = substr(r, i + 9) }
+          if (bad(n)) { print n; exit }
+          if (t != "" && bad(t)) { print n " -> " t; exit }
+          if (k == "c" || k == "b" || k == "p") { print n " (a device or pipe)"; exit } }' "$WT/names")
+    [ -z "$bu_bad" ] || bundle_say "$(get "$1" name) was not unpacked: it holds $bu_bad."
+    mkdir -p "$bu_dir.new"
+    { zstd -dcq "$bu_f" || : > "$WT/zfail"; } | tar -xf - --no-same-owner --no-same-permissions -C "$bu_dir.new" 2> "$WT/terr" || : > "$WT/tfail"
+    # tar may fail where the archive is sound: some builds make each folder through openat2() with RESOLVE_BENEATH, which a
+    # runtime without it answers "Function not implemented". Then only, Python's tarfile unpacks it once more from the start.
+    if [ ! -e "$WT/zfail" ] && [ -e "$WT/tfail" ] && grep -q 'Function not implemented' "$WT/terr" &&
+        command -v python3 >/dev/null 2>&1; then
+        klog "$1: tar could not unpack ($(head -n 1 "$WT/terr")); unpacking with Python"
+        rm -rf "$bu_dir.new"; rm -f "$WT/tfail"; mkdir -p "$bu_dir.new"
+        { zstd -dcq "$bu_f" || : > "$WT/zfail"; } | bundle_untar_py "$bu_dir.new" 2> "$WT/terr" || : > "$WT/tfail"
+    fi
+    if [ -e "$WT/zfail" ] || [ -e "$WT/tfail" ]; then
+        [ ! -s "$WT/terr" ] || klog "$1: $(head -n 1 "$WT/terr")"
+        rm -rf "$bu_dir.new"; bundle_say "$(get "$1" name) could not be unpacked."
+    fi
+    bu_v=$(sed -n 1p "$bu_dir.new/VERSION" 2>/dev/null) || bu_v=
+    if [ "$bu_v" != "$B_VER" ]; then rm -rf "$bu_dir.new"; bundle_say "$(get "$1" name) was not unpacked: its version is '$bu_v', Kestrel's list says $B_VER."; fi
+    # (the unpack took a while: a program started meanwhile is stopped before the swap)
+    bundle_stop "$1"
+    if [ -e "$bu_dir" ]; then mv "$bu_dir" "$bu_dir.old" || { rm -rf "$bu_dir.new"; bundle_say "$(get "$1" name) could not be unpacked."; }; fi
+    if ! mv "$bu_dir.new" "$bu_dir"; then
+        [ ! -d "$bu_dir.old" ] || mv "$bu_dir.old" "$bu_dir"
+        rm -rf "$bu_dir.new"
+        bundle_say "$(get "$1" name) could not be unpacked."
+    fi
+    rm -rf "$bu_dir.old"
+    rm -f "$bu_f"
+    klog "$1: $B_VER unpacked to $B_DIR"
+    printf '%s\n' "$BUNDLE_SHARE" | while read -r bu_n bu_d; do
+        if [ -f "$bu_dir/share/$bu_n" ]; then
+            mkdir -p "$R$bu_d"
+            bu_t=$(tmp_of "$R$bu_d/$bu_n")
+            cp "$bu_dir/share/$bu_n" "$bu_t" && chmod 644 "$bu_t" && mv -f "$bu_t" "$R$bu_d/$bu_n"
+        else
+            klog "$1: the bundle has no share/$bu_n, skipped"
+        fi
+    done
+    mime_add "$1"
+    desktop_db
+    menu_poke
+}
+# the desktops' menus see the bundle's submenu come and go at once: XFCE's menu (garcon) reloads when a file it watches
+# changes, but a burst of new files (an entry, then the submenu's .menu a moment later) can end in a reload that missed the
+# .menu, which leaves every Windows entry under "Other" until the session restarts. A second, later change of the menus it
+# watches (the root menu files and the merged folder) reloads it with everything in place; KDE's menu cache compares the
+# same files' times. GNOME has no submenus. The times only: no content changes.
+menu_poke() {
+    [ -z "$TEST" ] || [ -n "${KESTREL_APP_MENU_POKE:-}" ] || return 0
+    sleep "${KESTREL_APP_MENU_DELAY:-2}" 2>/dev/null || sleep 2
+    for mp_f in "$R"/etc/xdg/menus/*applications.menu "$R"/etc/xdg/menus/applications-merged; do
+        [ -e "$mp_f" ] && touch -c "$mp_f" 2>/dev/null || true
+    done
+}
+bundle_remove() { # ID: the folder, the files of BUNDLE_SHARE, the recorded MIME lines; nothing under any home
+    bundle_dirval "$1"
+    bundle_stop "$1"
+    rm -rf "$R$B_DIR" "$R$B_DIR.new" "$R$B_DIR.old"
+    # (the download cache too: a part or a file of any version)
+    rm -rf "$R$BCACHE/$1"
+    printf '%s\n' "$BUNDLE_SHARE" | while read -r br_n br_d; do rm -f "$R$br_d/$br_n"; done
+    mime_drop "$1"
+    desktop_db
+    menu_poke
+    klog "$1: removed $B_DIR"
+}
+# the processes of the bundle in DIR: lines "PID UID NAME PPID KIND". KIND wine: a process that runs from DIR/wine/ (NAME: the
+# program's file name, lower case, from its first argument, which Wine sets to the Windows path); start: the launcher starting a
+# program (DIR/bin/kestrel-wine open, run or installer: it may still be setting up the Windows folder, or waiting for another start,
+# before any Windows program runs); help: the launcher's own windows (DIR/bin/kestrel-windows-setup). NAME is the script's
+# name for the last two.
+bundle_procs() { # DIR
+    for bp_p in "$R"/proc/[0-9]*; do
+        bp_x=$(readlink "$bp_p/exe" 2>/dev/null) || continue
+        bp_k=wine
+        case $bp_x in
+            "$1"/wine/*) bp_a=$(tr '\000' '\n' < "$bp_p/cmdline" 2>/dev/null | head -n 1) || bp_a= ;;
+            */sh|*/dash|*/bash|*/busybox|*/python3*)
+                # (a script: the interpreter runs, its first or second argument is the script, the next one the launcher's mode)
+                bp_c=$(tr '\000' '\n' < "$bp_p/cmdline" 2>/dev/null | head -n 4 | tr '\n' ' ') || continue
+                case " $bp_c" in
+                    *" $1/bin/kestrel-wine open "*|*" $1/bin/kestrel-wine run "*|*" $1/bin/kestrel-wine installer "*)
+                        bp_k=start bp_a=kestrel-wine ;;
+                    *" $1/bin/kestrel-windows-setup "*) bp_k=help bp_a=kestrel-windows-setup ;;
+                    *) continue ;;
+                esac ;;
+            *) continue ;;
+        esac
+        bp_u=$(awk '$1 == "Uid:" { print $2; exit }' "$bp_p/status" 2>/dev/null) || bp_u=
+        bp_pp=$(awk '$1 == "PPid:" { print $2; exit }' "$bp_p/status" 2>/dev/null) || bp_pp=
+        bp_a=${bp_a##*/}; bp_a=${bp_a##*\\}
+        [ -n "$bp_a" ] || bp_a=${bp_x##*/}
+        printf '%s %s %s %s %s\n' "${bp_p##*/}" "${bp_u:-0}" "$(printf '%s' "$bp_a" | tr 'A-Z ' 'a-z_')" "${bp_pp:-0}" "$bp_k"
+    done
+}
+my_uid() { if [ -n "$TEST" ] && [ -n "${KESTREL_APP_UID:-}" ]; then echo "$KESTREL_APP_UID"; else id -u; fi; }
+# ID: open Windows programs of the caller (of everybody for root): every Wine process but Wine's service programs, and every
+# launcher that is starting a program and has no such process as its child yet (so a program still setting up counts as open)
+bundle_running() {
+    br_dir=$(bundle_dir "$1") || { echo 0; return; }
+    br_me=$(my_uid)
+    bundle_procs "$br_dir" | awk -v me="$br_me" -v svc="$(bundle_services "$R$br_dir")" '
+        !(me == 0 || $2 == me) { next }
+        $5 == "wine" && index(svc, " " $3 " ") == 0 { n++; parent[$4] = 1 }
+        $5 == "start" { start[$1] = $4 }
+        END {
+            # (the launcher runs parts of itself in subshells, the same command line: a start counts once, by its outermost process,
+            # and a program below one of its subshells is its own)
+            for (p in start) for (q = p; (q in start) && (start[q] in start); q = start[q]) if (q in parent) parent[start[q]] = 1
+            for (p in start) if (!(start[p] in start) && !(p in parent)) n++
+            print n + 0
+        }'
+}
+# runs a command as the user with that uid (root itself, a test, or a user the system names)
+as_uid() { # UID CMD...
+    au_u=$1; shift
+    if [ "$au_u" = "$(my_uid)" ] || [ -n "$TEST" ]; then "$@"; return; fi
+    au_n=$(awk -F ':' -v u="$au_u" '$3 == u { print $1; exit }' /etc/passwd 2>/dev/null) || au_n=
+    [ -n "$au_n" ] || return 1
+    if command -v runuser >/dev/null 2>&1; then runuser -u "$au_n" -- "$@"
+    else su "$au_n" -s /bin/sh -c 'exec "$@"' -- sh "$@"; fi
+}
+# the pids, alive now, of the bundle's processes (below B_DIR/wine/, and the launchers and their windows; a fresh look each time)
+bundle_alive() {
+    for ba_p in $(bundle_procs "$B_DIR" | cut -d' ' -f1); do ! kill -0 "$ba_p" 2>/dev/null || printf ' %s' "$ba_p"; done
+}
+# ends every process that runs from the bundle's wine/ folder, and the launchers starting programs with their windows: Wine's own
+# way first (wineserver -k for each Windows folder, as its owner), then, after up to 5 s, by pid
+bundle_stop() { # ID (B_DIR is set)
+    WT=${WT:-$(mktemp -d)}
+    bundle_procs "$B_DIR" > "$WT/procs"
+    [ -s "$WT/procs" ] || return 0
+    klog "$1: stopping $(wc -l < "$WT/procs" | tr -d ' ') processes of $B_DIR"
+    while read -r bs_pid bs_uid bs_name bs_pp bs_kind; do
+        # (the Windows folders of the Wine processes only: a launcher's environment need not name its folder)
+        [ "$bs_kind" = wine ] || continue
+        bs_env=$(tr '\000' '\n' < "$R/proc/$bs_pid/environ" 2>/dev/null) || bs_env=
+        bs_pfx=$(printf '%s\n' "$bs_env" | sed -n 's/^WINEPREFIX=//p' | head -n 1)
+        if [ -z "$bs_pfx" ]; then
+            bs_h=$(printf '%s\n' "$bs_env" | sed -n 's/^HOME=//p' | head -n 1)
+            [ -z "$bs_h" ] || bs_pfx=$bs_h/.wine
+        fi
+        [ -z "$bs_pfx" ] || printf '%s %s\n' "$bs_uid" "$bs_pfx"
+    done < "$WT/procs" | sort -u > "$WT/prefixes"
+    bs_to=
+    ! command -v timeout >/dev/null 2>&1 || bs_to="timeout 10"
+    while read -r bs_uid bs_pfx; do
+        as_uid "$bs_uid" $bs_to env WINEPREFIX="$bs_pfx" "$R$B_DIR/wine/bin/wineserver" -k >/dev/null 2>&1 || true
+    done < "$WT/prefixes"
+    # (each round looks again: a program that started meanwhile is ended too)
+    bs_i=0
+    while [ "$bs_i" -lt 10 ]; do
+        bs_left=$(bundle_alive)
+        [ -n "$bs_left" ] || return 0
+        sleep 0.5 2>/dev/null || sleep 1
+        bs_i=$((bs_i + 1))
+    done
+    bs_left=$(bundle_alive)
+    [ -n "$bs_left" ] || return 0
+    klog "$1: killing what is left:$bs_left"
+    kill $bs_left 2>/dev/null || true
+    sleep 1
+    for bs_pid in $bs_left; do ! kill -0 "$bs_pid" 2>/dev/null || kill -9 "$bs_pid" 2>/dev/null || true; done
+}
+# --- end bundle steps
+
 # --- the terminal front end: the request is kestrel-desktopd's (the app's page writes the same lines)
 # Every request carries a token of its own, and the answers name the target as app:ID#TOKEN: a line of another request (the
 # page's, another terminal's: their target has no token or another one) is never taken for the answer. This program never
@@ -987,8 +1404,10 @@ cli_main() { # VERB [-y] ID
     st=$(state "$CLI_ID")
     case $CLI_VERB:$st in
         install:unavailable) echo "$CLI_NAME is not available on $(distro_label)." >&2; exit 1 ;;
+        # (a bundle is installed again only when the list names a newer one: state update)
+        install:installed) if bundle_of "$CLI_ID"; then echo "$CLI_NAME is installed and up to date." >&2; exit 1; fi ;;
         remove:missing|remove:unavailable) echo "$CLI_NAME is not installed." >&2; exit 1 ;;
-        patch:installed) echo "$CLI_NAME has nothing to patch." >&2; exit 1 ;;
+        patch:installed|patch:update) echo "$CLI_NAME has nothing to patch." >&2; exit 1 ;;
         patch:missing|patch:unavailable) echo "$CLI_NAME is not installed." >&2; exit 1 ;;
     esac
     if [ ! -p "$FIFO" ] || { command -v pgrep >/dev/null 2>&1 && ! pgrep -f '(^|/)sh [^ ]*kestrel-desktopd( |$)' >/dev/null 2>&1; }; then
@@ -1119,6 +1538,33 @@ cli_size() { # ID...
         [ $(($(date +%s) - sz_t0)) -lt "$sz_wait" ] || size_fail
         sleep 1
     done
+}
+# running-windows: "v2 status windows TOKEN" to the installer, which counts every user's open Windows programs as root; its answer
+# "v2 state windows#TOKEN N" in the status file is printed as N. No answer within the wait (an installer without the bundle step,
+# another operation's line over ours) is exit status 1: the caller then does not know the count.
+cli_windows() {
+    cli_running || { echo "Start Linux from Kestrel first." >&2; exit 1; }
+    grep -qxF 'v2 bundle' "$RUN/desktop-caps" 2>/dev/null || { echo "Restart Linux from Kestrel to count Windows programs." >&2; exit 1; }
+    cli_sudo running-windows
+    cw_tok=k$$$(date +%s)
+    cw_wait=${KESTREL_APP_WINDOWS_WAIT:-10}
+    case $cw_wait in ''|*[!0-9]*) cw_wait=10 ;; esac
+    cli_send "v2 status windows $cw_tok" || exit 1
+    cw_i=0
+    while [ "$cw_i" -lt $((cw_wait * 5)) ]; do
+        cw_l=
+        [ ! -r "$STATUS" ] || read -r cw_l < "$STATUS" 2>/dev/null || true
+        case $cw_l in
+            "v2 state windows#$cw_tok "*)
+                cw_n=${cw_l#"v2 state windows#$cw_tok "}
+                case $cw_n in ''|*[!0-9]*) exit 1 ;; esac
+                echo "$cw_n"; exit 0 ;;
+        esac
+        sleep 0.2 2>/dev/null || sleep 1
+        cw_i=$((cw_i + 1))
+    done
+    echo "The installer did not say how many Windows programs are open." >&2
+    exit 1
 }
 # cancel: the running download of an app or a selection, whoever started it (a cancel without a token is the installer's rule)
 cli_cancel() {
@@ -1267,7 +1713,9 @@ case $cmd in
             if [ "${2:-}" = --full ]; then
                 ic=$(get "$id" icon)
                 [ -n "$ic" ] && [ -f "$CAT/$ic" ] && ic=$CAT/$ic || ic=
-                printf '%s\t%s\t%s\t%s\t%s\t%s%s\n' "$id" "$(state "$id")" "$(get "$id" name)" "$(get "$id" category)" "$ic" "$(get "$id" line)" "$arch_sfx"
+                bsz=
+                if bundle_of "$id"; then bsz=$(get "$id" bundle-size); case $bsz in *[!0-9]*) bsz= ;; esac; fi
+                printf '%s\t%s\t%s\t%s\t%s\t%s%s\t%s\t%s\n' "$id" "$(state "$id")" "$(get "$id" name)" "$(get "$id" category)" "$ic" "$(get "$id" line)" "$arch_sfx" "$(get "$id" about)" "$bsz"
             else
                 printf '%s\t%s\t%s\n' "$id" "$(state "$id")" "$(get "$id" name)"
             fi
@@ -1295,7 +1743,10 @@ case $cmd in
         for id in "$@"; do
             if repo_present "$id"; then pr=1; else pr=0; fi
             pk=$(get "$id" pkgs)
-            echo "$id $(state "$id") $pr $(approx_bytes "$id")${pk:+ $pk}"
+            ab=$(approx_bytes "$id")
+            # (a bundle's download is part of the entry's bytes)
+            if bundle_of "$id"; then bundle_vals "$id"; ab=$((ab + B_SIZE)); fi
+            echo "$id $(state "$id") $pr $ab${pk:+ $pk}"
         done
         ;;
     __repo-setup) need_root "$cmd"; need_id "${2:-}"; repo_setup "$2" ;;
@@ -1316,13 +1767,34 @@ case $cmd in
     __mesa-dpkg) need_root "$cmd"; mesa_dpkg_setup ;;
     __plan-remove)
         need_id "${2:-}"
+        # (a bundle's removal removes no package: the libraries it needed are ordinary ones and stay)
+        if bundle_of "$2"; then echo ok; exit 0; fi
         WT=$(mktemp -d)
         plan_remove "$2"
+        ;;
+    __bundle-need) need_id "${2:-}"; bundle_need "$2" ;;
+    __bundle-file) need_id "${2:-}"; bundle_vals "$2"; echo "$BCACHE/$2/$B_FILE $B_SIZE" ;;
+    __bundle-fetch) need_root "$cmd"; need_id "${2:-}"; bundle_fetch "$2" ;;
+    __bundle-unpack) need_root "$cmd"; need_id "${2:-}"; bundle_unpack "$2" ;;
+    __bundle-remove) need_root "$cmd"; need_id "${2:-}"; bundle_remove "$2" ;;
+    __bundle-stop) need_root "$cmd"; need_id "${2:-}"; bundle_dirval "$2"; bundle_stop "$2" ;;
+    __bundle-running)
+        # (without an id: every bundle entry of the list)
+        if [ -n "${2:-}" ]; then need_id "$2"; bundle_of "$2" || { echo "kestrel-app: $2 is not a bundle" >&2; exit 3; }; bundle_running "$2"
+        else
+            brn=0
+            while read -r id; do
+                valid_id "$id" && bundle_of "$id" || continue
+                brn=$((brn + $(bundle_running "$id")))
+            done < "$CAT/ORDER"
+            echo "$brn"
+        fi
         ;;
     install|remove|patch) cli_main "$@" ;;
     size) shift; cli_size "$@" ;;
     plan-remove) cli_planremove "${2:-}" ;;
     cancel) cli_cancel ;;
+    running-windows) cli_windows ;;
     watch) cli_watch ;;
     *) usage ;;
 esac

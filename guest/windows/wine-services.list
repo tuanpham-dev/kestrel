@@ -1,0 +1,21 @@
+# Wine's own background programs: they run beside the programs a person opened and do not count as open programs.
+# One name per line (the program's file name, lower case). Read by kestrel-wine, kestrel-windows-menu and kestrel-windows-apps
+# (through kestrel-windows-menu), and by Kestrel's kestrel-app, which keeps a copy for a system without the bundle.
+# Programs' own background updaters, which an installer leaves running without a window, count as Wine's too: the launcher
+# can see no windows, only processes, and when it writes the size or the theme it ends them with Wine's own (they start
+# again by themselves).
+wineserver
+services.exe
+explorer.exe
+winedevice.exe
+plugplay.exe
+svchost.exe
+rpcss.exe
+conhost.exe
+start.exe
+wineboot.exe
+winemenubuilder.exe
+rundll32.exe
+tabtip.exe
+microsoftedgeupdate.exe
+googleupdate.exe

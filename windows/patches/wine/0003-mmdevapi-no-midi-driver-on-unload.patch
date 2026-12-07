@@ -1,0 +1,45 @@
+mmdevapi: leave the MIDI driver alone on unload when none was loaded
+
+init_driver() asks the audio driver for its MIDI driver and loads that one when it differs: winepulse names
+"alsa". Without winealsa (a build without ALSA) load_driver() fails and midi_driver keeps a null module, yet
+DllMain(DLL_PROCESS_DETACH) still calls MIDI_CALL(process_detach) on a null unix library handle and
+__wine_unload_unix_lib() on the null module. The second ends in dlclose(NULL): glibc's _dl_close() takes the
+loader lock (dl_load_lock) and then faults on the null map; Wine turns the fault into a failed call and the
+lock stays held by that thread for good. The next thread to exit through pthread_exit() needs the lock (glibc
+loads libgcc_s for the unwinder on first use), so it never ends, and whoever waits for it hangs: a program that
+frees mmdevapi.dll and then uses DirectSound waits forever in IDirectSound8::Release (Audacity at start-up,
+PortAudio's device probe).
+
+The two MIDI calls now run only when a MIDI driver's unix library is loaded, and load_driver() clears the
+handles of a library it failed to initialise and unloaded again.
+
+--- a/dlls/mmdevapi/main.c
++++ b/dlls/mmdevapi/main.c
+@@ -115,6 +115,8 @@
+     return TRUE;
+ fail:
+     __wine_unload_unix_lib( driver->module );
++    driver->module = 0;
++    driver->module_unixlib = 0;
+     return FALSE;
+ }
+ 
+@@ -207,7 +209,7 @@
+             if (drvs.module_unixlib)
+             {
+                 wine_unix_call( process_detach, NULL );
+-                if (midi_driver.module != drvs.module) MIDI_CALL( process_detach, NULL );
++                if (midi_driver.module_unixlib && midi_driver.module != drvs.module) MIDI_CALL( process_detach, NULL );
+             }
+             if (lpvReserved) break;
+ 
+@@ -215,7 +217,8 @@
+             if (drvs.module_unixlib)
+             {
+                 __wine_unload_unix_lib( drvs.module );
+-                if (midi_driver.module != drvs.module) __wine_unload_unix_lib( midi_driver.module );
++                if (midi_driver.module_unixlib && midi_driver.module != drvs.module)
++                    __wine_unload_unix_lib( midi_driver.module );
+             }
+             MMDevEnum_Free();
+             break;

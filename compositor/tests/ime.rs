@@ -144,10 +144,12 @@ fn only_a_field_enabled_after_a_press_on_its_app_is_tapped() {
     srv.run(move |k| k.handle_input(InputEvent::PointerMotion { x, y, time: 10 }));
     srv.run(|k| k.handle_input(InputEvent::PointerButton { button: BTN_LEFT, pressed: true, time: 11 }));
     srv.run(|k| k.handle_input(InputEvent::PointerButton { button: BTN_LEFT, pressed: false, time: 12 }));
+    // (GTK sends where the field's cursor is with the enable)
     ti.enable();
+    ti.set_cursor_rectangle(10, 20, 2, 16);
     ti.commit();
     c.roundtrip();
-    assert!(matches!(srv.ime_events().last(), Some(ImeEvent::Show { tapped: true, .. })), "{:?}", srv.ime_events());
+    assert!(srv.ime_events().iter().any(|e| matches!(e, ImeEvent::Show { tapped: true, .. })), "{:?}", srv.ime_events());
     // a press on another app does not count for this one
     let mut b = srv.connect();
     let _tb = b.map_toplevel(100, 100, 0x0000ff00);
@@ -170,4 +172,203 @@ fn only_a_field_enabled_after_a_press_on_its_app_is_tapped() {
     ti.commit();
     c.roundtrip();
     assert!(matches!(srv.ime_events().last(), Some(ImeEvent::Show { tapped: false, .. })), "{:?}", srv.ime_events());
+}
+
+/// Clicks the middle-ish of the newest window (its top-left plus 10 units).
+fn click_newest(srv: &TestServer, time: u32) {
+    use kestrel_compositor::input::{InputEvent, BTN_LEFT};
+    let (tx, rx) = std::sync::mpsc::channel();
+    srv.run(move |k| tx.send(k.windows.last().map(|w| ((w.loc.x as f64 + 10.0) * k.scale(), (w.loc.y as f64 + 10.0) * k.scale()))).unwrap());
+    let (x, y) = rx.recv().unwrap().unwrap();
+    srv.run(move |k| k.handle_input(InputEvent::PointerMotion { x, y, time }));
+    srv.run(move |k| k.handle_input(InputEvent::PointerButton { button: BTN_LEFT, pressed: true, time: time + 1 }));
+    srv.run(move |k| k.handle_input(InputEvent::PointerButton { button: BTN_LEFT, pressed: false, time: time + 2 }));
+}
+
+fn shows(srv: &TestServer) -> Vec<bool> {
+    srv.ime_events().iter().filter_map(|e| if let ImeEvent::Show { tapped, .. } = e { Some(*tapped) } else { None }).collect()
+}
+
+/// Wine (no wl_touch) enables a field for every window that takes the keyboard, with no text and
+/// no cursor: a press that only focuses the window (a list, a game) does not bring the keyboard.
+/// A real field shows a caret (the cursor rectangle) right after: then the press counts, once.
+#[test]
+fn a_bare_field_is_tapped_only_once_it_shows_a_cursor() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    c.touch.release();
+    let _t = c.map_toplevel(300, 200, 0x00ff0000);
+    let m: ZwpTextInputManagerV3 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let ti = m.get_text_input(&c.seat, &c.qh, ());
+    c.roundtrip();
+    click_newest(&srv, 10);
+    ti.enable();
+    ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false], "recorded, keyboard down: {:?}", srv.ime_events());
+    // the caret appears: the press just before asked for this field
+    ti.set_cursor_rectangle(40, 30, 1, 18);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false, true], "{:?}", srv.ime_events());
+    let ev = srv.ime_events();
+    let show = ev.iter().rposition(|e| matches!(e, ImeEvent::Show { .. })).unwrap();
+    assert!(ev[show..].iter().any(|e| matches!(e, ImeEvent::Cursor { h: 18, .. })), "the cursor follows the show: {ev:?}");
+    // the caret moves on: no more shows
+    ti.set_cursor_rectangle(60, 30, 1, 18);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false, true]);
+    // the field goes and comes back bare after another press: recorded only, until a caret
+    ti.disable();
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(srv.ime_events().last(), Some(&ImeEvent::Hide));
+    click_newest(&srv, 20);
+    ti.enable();
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false, true, false]);
+}
+
+/// A Windows program shows a caret wherever its keyboard focus goes. A press elsewhere (on Next, after which the
+/// installer's licence box gets the focus and a caret; on a folder in a Save-as dialog's tree beside the file-name
+/// box) brings no keyboard: the press must have landed on the caret's line. A tap on the text itself still does.
+#[test]
+fn a_caret_away_from_the_press_brings_no_keyboard() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    c.touch.release();
+    let _t = c.map_toplevel(300, 200, 0x00ff0000);
+    let m: ZwpTextInputManagerV3 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let ti = m.get_text_input(&c.seat, &c.qh, ());
+    c.roundtrip();
+    // the press lands 10 units into the window; the caret shows 120 units lower (another control)
+    click_newest(&srv, 10);
+    ti.enable();
+    ti.commit();
+    c.roundtrip();
+    ti.set_cursor_rectangle(40, 130, 1, 18);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false], "a caret away from the press: {:?}", srv.ime_events());
+    // an empty rectangle is no caret either
+    ti.set_cursor_rectangle(0, 0, 0, 0);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false], "an empty rectangle: {:?}", srv.ime_events());
+    // a tap on the text: the caret moves to the tap's line, the keyboard comes
+    click_newest(&srv, 100);
+    ti.set_cursor_rectangle(40, 4, 1, 18);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false, true], "a caret at the press: {:?}", srv.ime_events());
+}
+
+/// A bare field with no press before it stays recorded even when it shows a caret (a program
+/// putting its caret in a field by itself), and a field enabled with its cursor in the same
+/// commit after a press is shown once, tapped, before its cursor.
+#[test]
+fn a_caret_without_a_press_brings_no_keyboard() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    c.touch.release();
+    let _t = c.map_toplevel(300, 200, 0x00ff0000);
+    let m: ZwpTextInputManagerV3 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let ti = m.get_text_input(&c.seat, &c.qh, ());
+    c.roundtrip();
+    ti.enable();
+    ti.commit();
+    c.roundtrip();
+    ti.set_cursor_rectangle(40, 30, 1, 18);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false], "{:?}", srv.ime_events());
+    ti.disable();
+    ti.commit();
+    c.roundtrip();
+    click_newest(&srv, 30);
+    ti.enable();
+    ti.set_cursor_rectangle(40, 30, 1, 18);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false, true], "{:?}", srv.ime_events());
+    let ev = srv.ime_events();
+    let show = ev.iter().rposition(|e| matches!(e, ImeEvent::Show { .. })).unwrap();
+    assert!(matches!(ev.last(), Some(ImeEvent::Cursor { .. })) && show + 1 == ev.len() - 1, "show, then cursor: {ev:?}");
+}
+
+/// An app that takes touch itself (SDL, a browser) may enable its field on a tap with neither
+/// text nor cursor, ever: the press just before counts at once. Without a press the field is
+/// shown untapped, and a caret after it changes nothing (that hold-back is for apps without touch).
+#[test]
+fn a_bare_field_of_an_app_with_touch_is_tapped_by_the_press_before_it() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let _t = c.map_toplevel(300, 200, 0x00ff0000);
+    let m: ZwpTextInputManagerV3 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let ti = m.get_text_input(&c.seat, &c.qh, ());
+    c.roundtrip();
+    // enabled at start, no press: keyboard down, and a caret later does not bring it up
+    ti.enable();
+    ti.commit();
+    c.roundtrip();
+    ti.set_cursor_rectangle(40, 30, 1, 18);
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false], "{:?}", srv.ime_events());
+    ti.disable();
+    ti.commit();
+    c.roundtrip();
+    // a tap on a text field: the app enables it, bare
+    click_newest(&srv, 10);
+    ti.enable();
+    ti.commit();
+    c.roundtrip();
+    assert_eq!(shows(&srv), vec![false, true], "{:?}", srv.ime_events());
+}
+
+/// A nested desktop (KDE Plasma, GNOME) takes touch and passes on the fields of its apps. When its
+/// helper says the front app is a Windows program, a bare field after a tap (the next page of an
+/// installer, its button focused) brings no keyboard; the program's real field, whose caret comes
+/// after a press, still does. Another front app keeps the touch rule (the press counts at once).
+#[test]
+fn a_windows_program_inside_a_nested_desktop_holds_its_bare_field_back() {
+    let file = std::env::temp_dir().join(format!("kestrel-nested-ime-{}", std::process::id()));
+    let write = |app: &str| {
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, format!("v1 1\npid {}\nw 0 0 400 300 wayland {app}\npopup 0\n", std::process::id())).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+    };
+    for (app, want_bare) in [("npp.8.9.9.1.installer.x64.exe", vec![false, true]), ("firefox", vec![true])] {
+        write(app);
+        let srv = TestServer::start();
+        let mut c = srv.connect();
+        let _t = c.map_toplevel(300, 200, 0x00ff0000);
+        let path = Some(file.clone());
+        srv.run(move |k| {
+            k.set_nested(true);
+            k.set_nested_name("plasma");
+            k.set_nested_path(path);
+        });
+        let m: ZwpTextInputManagerV3 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+        let ti = m.get_text_input(&c.seat, &c.qh, ());
+        c.roundtrip();
+        // a tap on the installer's Next: the new page's button takes the focus, the field comes bare
+        click_newest(&srv, 10);
+        ti.enable();
+        ti.commit();
+        c.roundtrip();
+        if app.ends_with(".exe") {
+            assert_eq!(shows(&srv), vec![false], "{app}: held back: {:?}", srv.ime_events());
+            // a tap into the program's text field: its caret follows the press
+            click_newest(&srv, 100);
+            ti.set_cursor_rectangle(40, 30, 1, 18);
+            ti.commit();
+            c.roundtrip();
+        }
+        assert_eq!(shows(&srv), want_bare, "{app}: {:?}", srv.ime_events());
+    }
+    let _ = std::fs::remove_file(&file);
 }

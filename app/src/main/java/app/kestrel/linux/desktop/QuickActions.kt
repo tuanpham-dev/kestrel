@@ -6,9 +6,11 @@ import app.kestrel.linux.Compositor
 import app.kestrel.linux.input.ImeBridge
 import app.kestrel.linux.input.PointerKeep
 import app.kestrel.linux.input.TouchChoices
+import app.kestrel.linux.session.AppCatalog
 import app.kestrel.linux.session.Paths
 import app.kestrel.linux.session.SessionService
 import app.kestrel.linux.session.Systems
+import java.io.File
 
 /**
  * What the quick panel's buttons do, shared so both places do
@@ -219,6 +221,40 @@ class QuickActions(private val host: Host, private val prefs: Store = Prefs(host
         if (switchWindowsUnavailable() == null) Compositor.openSwitcher()
     }
 
+    // --- Windows apps -------------------------------------------------------------------------
+
+    /** Whether the running system has Windows apps installed, as [refreshWindowsApps] last found it. */
+    @Volatile private var windowsAppsFound = false
+
+    /** The rootfs of the system that runs now (else the chosen one); replaced in tests. */
+    var runningRootfs: () -> File = { Paths(host.ctx).let { p -> p.rootfsOf(Paths.running ?: system()) } }
+
+    /** Runs a file-system check away from the UI thread; replaced in tests (they run it at once). */
+    var background: (() -> Unit) -> Unit = { work -> Thread(work, "kestrel-windows-apps").apply { isDaemon = true }.start() }
+
+    /** Sends a launcher id to the running Linux (the launch pipe); replaced in tests. */
+    var launchApp: (String) -> Boolean = { id -> app.kestrel.linux.window.GuestApps(Paths(host.ctx)).launch(id) }
+
+    /**
+     * Looks once, off the UI thread, whether the running system has Windows apps installed and keeps the answer for
+     * [windowsAppsInstalled]; [then] runs afterwards (on the checking thread: the caller posts to its own). Called each time
+     * the panel opens, never from its refresh, which reads the kept answer only.
+     */
+    fun refreshWindowsApps(then: () -> Unit = {}) {
+        background {
+            windowsAppsFound = try { windowsAppsIn(runningRootfs()) } catch (_: Exception) { false }
+            then()
+        }
+    }
+
+    /** The kept answer of [refreshWindowsApps]: no file-system access, safe on the UI thread. */
+    fun windowsAppsInstalled(): Boolean = windowsAppsFound
+
+    /** Opens the Windows apps window (an open one comes forward). */
+    fun windowsApps() {
+        if (!launchApp(WINDOWS_APPS_ID)) toast("Windows apps could not be opened.")
+    }
+
     /** More: the full quick menu. */
     fun openFullMenu() = host.openFullMenu()
 
@@ -282,6 +318,14 @@ class QuickActions(private val host: Host, private val prefs: Store = Prefs(host
             desktop == "gnome" -> "Not in GNOME"
             else -> null
         }
+
+        /** The Windows apps window's launcher id (its application id; one instance). */
+        const val WINDOWS_APPS_ID = "app.kestrel.WindowsApps"
+        /** The file that marks Windows apps installed in a system, the same one the catalog entry names. */
+        const val WINDOWS_APPS_MARK = "/opt/kestrel-windows/VERSION"
+
+        /** Whether the system in [rootfs] has Windows apps installed (links resolved inside it, as Install apps does). */
+        fun windowsAppsIn(rootfs: File): Boolean = AppCatalog.existsIn(rootfs, WINDOWS_APPS_MARK)
 
         /** The scale one 25% step from [current] (rounded to 25% first), null outside 1.0 to 3.0. */
         fun nextScale(current: Float, dir: Int): Float? {

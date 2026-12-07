@@ -11,7 +11,12 @@
 # app:ID TOKEN. Every answer to it names the target as app:ID#TOKEN (the status lines, "v2 state", the app-plan and
 # desktop-size answers), so a client that waits for its own request is never taken in by another one's line; a request without
 # a token is answered with the plain app:ID. "v2 status app:ID" answers "v2 state TARGET STATE" (installed, unpatched, missing or
-# unavailable), apart from the results of installs; desktops keep done/idle.
+# unavailable; update for a bundle entry whose catalog version is newer than the one installed), apart from the results of
+# installs; desktops keep done/idle.
+# Bundles (announced by the line "v2 bundle" in $run/desktop-caps): an entry of the list may carry one file of Kestrel's
+# (kestrel-app __bundle-*), fetched in the download phase after the packages and unpacked after the package step; installing an
+# entry in state update updates it; removing it removes the bundle and no package. "v2 status windows [TOKEN]" answers
+# "v2 state windows#TOKEN N" ("v2 state windows N" without a token): N Windows programs are open (an installer step stops them itself; the clients only ask first).
 # Every request that names an app of the list is answered (a refusal is "v2 failed app:ID 0 SENTENCE"; only a
 # request that is malformed or names no app is logged without an answer), a request while another one runs
 # excepted: the running line is written again.
@@ -144,7 +149,7 @@ valid_app() { # ID: an id of the list (never a path)
     printf '%s\n' "$ALC" | awk -F '\t' -v i="$1" '$1 == i { f = 1 } END { exit !f }'
 }
 app_name() { printf '%s\n' "$ALC" | awk -F '\t' -v i="$1" '$1 == i { print $3 }'; }
-# unavailable | missing | unpatched | installed
+# unavailable | missing | unpatched | installed | update
 app_state() { at=$(apptool) && { "$at" check "$1" 2>/dev/null || true; }; }
 distro_name() { case "$DISTRO" in debian) echo Debian ;; ubuntu) echo Ubuntu ;; fedora) echo Fedora ;; arch) echo "Arch Linux" ;; *) echo "this system" ;; esac; }
 # the apt entry or dnf repository file Kestrel wrote for the app's vendor repository (its record, root's own)
@@ -297,8 +302,9 @@ packages() { # TARGET: the packages of the install, from desktop-sets.tsv (an ap
         set:*)
             pk_t=$(apptool) || return 2
             pk_l=
-            for pk_i in $LEFT; do pk_p=$("$pk_t" __pkgs "$pk_i" 2>/dev/null) || return 1; pk_l="$pk_l $pk_p"; done
-            pk_l="$pk_l$(break_pkgs $LEFT)"
+            # (PKLEFT: the ids that need packages, when an entry being updated is among them; see the bundle step)
+            for pk_i in ${PKLEFT:-$LEFT}; do pk_p=$("$pk_t" __pkgs "$pk_i" 2>/dev/null) || return 1; pk_l="$pk_l $pk_p"; done
+            pk_l="$pk_l$(break_pkgs ${PKLEFT:-$LEFT})"
             if [ "$MODE" = combined ] && [ "$KESTREL_DESKTOPD_TEST" = 1 ] && [ "$PM" = apt ] && [ -r "$work/test-fail-deb" ]; then
                 pk_d=$(cat "$work/test-fail-deb")
                 case $pk_d in "$work"/*.deb) [ -f "$pk_d" ] && pk_l="$pk_l $pk_d" ;; esac
@@ -402,8 +408,8 @@ finish() { # finish ok|fail NAME TEXT
     rm -f "$work/.desktop-line"
 }
 
-# bytes of the wanted packages ($work/.desktop-uris: "file size" lines) now in the archive cache
-cached_bytes() {
+# bytes of the wanted packages ($work/.desktop-uris: "file size" lines) now in the archive cache (cached_bytes adds the bundles')
+pkg_cached_bytes() {
     case "$PM" in
     dnf)
         # the wanted rpms (or parts of them) in dnf's package caches; others there (an earlier
@@ -936,6 +942,162 @@ pm_repair() {
 }
 # --- end pm repair
 
+# --- bundle step (tools/test-desktopd-bundle.sh extracts this block) ---
+# An entry of Kestrel's list may carry a bundle: one file of Kestrel's (kestrel-app __bundle-file names it), fetched after the
+# packages' download and still in the download phase (a cancel stops it; the next install continues its .part file), unpacked after
+# the package step. kestrel-app stops the bundle's programs itself before it swaps or removes the folder.
+#   BUNDLES      the bundle entries of the request (bundle_ids)
+#   BFILES       their "PATH SIZE" lines: the download's file (PATH.part while it comes) and its size
+#   BUNDLE_SIZE  their download bytes, counted in the download's total
+#   BUNDLE_ERR   the sentence of the bundle step that failed; BUNDLE_FAILS: "ID SENTENCE" lines of a selection's bundles whose fetch or
+#                unpack failed (the selection's other apps go on)
+#   NOPKG        1 when no app of the request needs the package step: an entry in state update has its packages (an update fetches
+#                and unpacks its bundle only; Arch's -Su would update the whole system); PKLEFT: a selection's ids that need it
+# An entry whose bundle is installed and up to date (state installed) has no bundle step: it is never fetched or unpacked again.
+BNL='
+'
+BUNDLES= BFILES= BUNDLE_SIZE=0 BUNDLE_ERR= BUNDLE_FAILS= NOPKG= PKLEFT=
+# the ids a target names: app:ID, or the ids in $LEFT for the internal set: target
+bundle_targets() { case "$1" in app:*) aid "$1"; echo "$AID" ;; set:*) echo $LEFT ;; esac; }
+# the bundle entries of TARGET; status 1 with BUNDLE_ERR when kestrel-app refuses one's values
+bundle_ids() { # TARGET
+    BUNDLES= BFILES= BUNDLE_SIZE=0 BUNDLE_ERR= BUNDLE_FAILS= NOPKG= PKLEFT=
+    bi_t=$(apptool) || return 0
+    bi_upd= bi_tg=$1
+    for bi_id in $(bundle_targets "$1"); do
+        bi_l=$("$bi_t" __bundle-file "$bi_id" 2>>"$LOG")
+        bi_rc=$?
+        [ "$bi_rc" = 3 ] && continue
+        set -f; set -- $bi_l; set +f
+        if [ "$bi_rc" != 0 ] || [ $# != 2 ]; then
+            BUNDLE_ERR="$(app_name "$bi_id") could not be installed: Kestrel's list has a value for it that is not valid. Details: $LOG"
+            return 1
+        fi
+        case "$1:$2" in /*:[0-9]*) ;; *) BUNDLE_ERR="$(app_name "$bi_id") could not be installed: Kestrel's list has a value for it that is not valid. Details: $LOG"; return 1 ;; esac
+        case "$2" in *[!0-9]*) BUNDLE_ERR="$(app_name "$bi_id") could not be installed: Kestrel's list has a value for it that is not valid. Details: $LOG"; return 1 ;; esac
+        case "$(app_state "$bi_id")" in
+            installed) continue ;;
+            update) bi_upd="$bi_upd $bi_id" ;;
+        esac
+        BUNDLES="$BUNDLES $bi_id"
+        BFILES="$BFILES$1 $2$BNL"
+        BUNDLE_SIZE=$((BUNDLE_SIZE + $2))
+    done
+    case "$bi_tg" in
+        app:*) aid "$bi_tg"; case " $bi_upd " in *" $AID "*) NOPKG=1 ;; esac ;;
+        set:*)
+            for bi_id in $LEFT; do case " $bi_upd " in *" $bi_id "*) ;; *) PKLEFT="$PKLEFT $bi_id" ;; esac; done
+            [ -n "$PKLEFT" ] || NOPKG=1 ;;
+    esac
+    return 0
+}
+# the space the bundles need besides their download (which the download's total counts already): kestrel-app __bundle-need of each,
+# less its download
+bundle_need() { # TARGET (bundle_ids has run)
+    bn_s=0
+    bn_t=$(apptool) || { echo 0; return; }
+    for bn_id in $BUNDLES; do
+        bn_n=$("$bn_t" __bundle-need "$bn_id" 2>>"$LOG") || bn_n=0
+        case "$bn_n" in ''|*[!0-9]*) bn_n=0 ;; esac
+        bn_s=$((bn_s + bn_n))
+    done
+    bn_s=$((bn_s - BUNDLE_SIZE))
+    [ "$bn_s" -ge 0 ] || bn_s=0
+    echo "$bn_s"
+}
+# bytes of the bundles' files on disk (the finished file, else its part; at most its size)
+bundle_bytes() {
+    [ -n "$BFILES" ] || { echo 0; return; }
+    printf '%s' "$BFILES" | while read -r bb_p bb_s; do
+        [ -n "$bb_p" ] || continue
+        bb_h=0
+        if [ -f "$bb_p" ]; then bb_h=$(stat -c %s "$bb_p" 2>/dev/null)
+        elif [ -f "$bb_p.part" ]; then bb_h=$(stat -c %s "$bb_p.part" 2>/dev/null); fi
+        case "$bb_h" in ''|*[!0-9]*) bb_h=0 ;; esac
+        [ "$bb_h" -le "$bb_s" ] || bb_h=$bb_s
+        echo "$bb_h"
+    done | awk '{ s += $1 } END { print s + 0 }'
+}
+# what the download has on disk: the packages in the caches and the bundles
+cached_bytes() {
+    cb_p=$(pkg_cached_bytes); cb_b=$(bundle_bytes)
+    echo $((${cb_p:-0} + ${cb_b:-0}))
+}
+# (apt_phase runs a pm_* function as a process group of its own through "__run"; extra arguments it adds are ignored)
+pm_bundle_fetch() { "$(apptool)" __bundle-fetch "$1"; }
+pm_bundle_unpack() { "$(apptool)" __bundle-unpack "$1"; }
+pm_bundle_remove() { "$(apptool)" __bundle-remove "$1"; }
+# the last line kestrel-app wrote in the log after byte OFFSET (its sentence), printable and short (the offset is taken before the
+# step starts: apt_phase notes its own only after the command has started, and a quick failure may have written its line by then)
+bundle_said() { # OFFSET
+    tail -c +$((${1:-0} + 1)) "$LOG" 2>/dev/null | grep -av '^[[:space:]]*$' | tail -n 1 | tr -cd '[:print:]' | cut -c1-200
+}
+# fetches each bundle in the download phase (its .part file is the progress, the cancel and the stall measure); 0, or the step's
+# status with BUNDLE_ERR (empty after a cancel or a stall: the pipeline's own sentences say those)
+bundle_fetch() { # TARGET
+    BUNDLE_ERR=
+    for bf_id in $BUNDLES; do
+        progress "$1" download 0 "Downloading $(app_name "$bf_id")"
+        bf_off=$(wc -c < "$LOG" 2>/dev/null)
+        METRIC=cache STALL=90 apt_phase download "$1" pm_bundle_fetch "$bf_id"
+        bf_rc=$?
+        [ "$bf_rc" = 0 ] && continue
+        { [ -e "$work/.desktop-cancel" ] || [ "$stalled" = 1 ]; } && return "$bf_rc"
+        bf_said=$(bundle_said "$bf_off")
+        case "$bf_said" in
+            "The download did not match Kestrel's list"*) BUNDLE_ERR="The download did not match Kestrel's list. Details: $LOG" ;;
+            *) LOGOFF=$bf_off; BUNDLE_ERR=$(failure_text); LOGOFF= ;;
+        esac
+        # a selection: this app fails alone, its bundle is not unpacked, the others go on
+        if [ -n "$SNAME" ]; then
+            BUNDLE_FAILS="$BUNDLE_FAILS$bf_id $BUNDLE_ERR$BNL"
+            BUNDLES=$(for bf_k in $BUNDLES; do [ "$bf_k" = "$bf_id" ] || printf ' %s' "$bf_k"; done)
+            continue
+        fi
+        return "$bf_rc"
+    done
+    BUNDLE_ERR=
+    return 0
+}
+# unpacks each bundle after the package step; a failure's sentence is BUNDLE_ERR and a line of BUNDLE_FAILS. The entry stays
+# installable: a new one has no folder, an update keeps the old one.
+bundle_unpack() { # TARGET
+    BUNDLE_ERR=
+    for bu_id in $BUNDLES; do
+        progress "$1" install 100 "Unpacking $(app_name "$bu_id")"
+        bu_off=$(wc -c < "$LOG" 2>/dev/null)
+        METRIC= apt_phase install "$1" pm_bundle_unpack "$bu_id" && continue
+        bu_said=$(bundle_said "$bu_off")
+        case "$bu_said" in ''|kestrel-app:*) bu_said="$(app_name "$bu_id") could not be unpacked" ;; esac
+        BUNDLE_ERR="${bu_said%.}. Details: $LOG"
+        BUNDLE_FAILS="$BUNDLE_FAILS$bu_id $BUNDLE_ERR$BNL"
+    done
+    [ -z "$BUNDLE_ERR" ]
+}
+bundle_failed() { printf '%s' "$BUNDLE_FAILS" | awk -v i="$1" '$1 == i { sub(/^[^ ]* /, ""); print; exit }'; }
+# 0 when app:ID carries a bundle, whatever its download values are (__bundle-running reads only its installed path; status 3:
+# not a bundle): a removal needs nothing else
+bundle_is() { # TARGET
+    aid "$1"
+    "$(apptool)" __bundle-running "$AID" >/dev/null 2>>"$LOG"
+}
+# removes the bundle of app:ID (no package: the libraries it needed are ordinary ones and stay)
+bundle_remove() { # TARGET
+    aid "$1"
+    METRIC= apt_phase remove "$1" pm_bundle_remove "$AID"
+}
+# the number of open Windows programs (every user's: this program is root)
+bundle_running() {
+    br_n=$("$(apptool)" __bundle-running 2>/dev/null) || br_n=0
+    case "$br_n" in ''|*[!0-9]*) br_n=0 ;; esac
+    echo "$br_n"
+}
+# "v2 state windows#TOKEN N" (the request's token, so a client never takes another one's answer), "v2 state windows N" without one
+bundle_status() { # [TOKEN]
+    say "v2 state windows${1:+#$1} $(bundle_running)"
+}
+# --- end bundle step ---
+
 # --- the pipeline: what an install does from the package lists to the end of the install (install_desktop and install_multi)
 # Sets FIN (ok, fail or cancel), FIN_TEXT (the failure sentence), FIN_STEP (where it failed: updating, listing, measuring, freespace,
 # space, applist, downloading, installing; "cancel" for FIN=cancel), FIN_RC (the package manager's status of that step) and FIN_END=1
@@ -958,7 +1120,10 @@ listing_bad() {
 }
 pipeline() { # NAME
     name=$1 FIN= FIN_TEXT= FIN_STEP= FIN_RC= FIN_END=0
-    if [ "$PL_UPDATE" = 1 ] && ! measure_has no-update; then
+    # the bundles of the request (their download is part of the total, their space part of the measure), and whether any app needs
+    # the package step (NOPKG: none does, every package-manager step is left out)
+    bundle_ids "$name" || { pl_fail applist "$BUNDLE_ERR"; return; }
+    if [ "$PL_UPDATE" = 1 ] && [ "$NOPKG" != 1 ] && ! measure_has no-update; then
         progress "$name" download 0 "Updating package lists"
         step=updating
         METRIC=lists STALL=60 apt_phase download "$name" pm_update
@@ -970,7 +1135,8 @@ pipeline() { # NAME
         fi
         cancel_seen && return
     fi
-    pkgs=$(packages "$name") || {
+    pkgs=
+    [ "$NOPKG" = 1 ] || pkgs=$(packages "$name") || {
         case "$name" in
             set:*) pl_fail applist "Kestrel's app list is missing. Update Kestrel and try again." ;;
             *) pl_fail applist "No desktop is installed yet: install one first." ;;
@@ -981,18 +1147,25 @@ pipeline() { # NAME
     [ -n "$APP" ] || desk=$(target_desktop "$name")
     export pkgs PM DNF PACMAN_OPTS DNF_OPTS APT_NET
     step=listing
-    pm_uris "$name" || return
-    if [ -n "$SNAME" ] && listing_bad; then pl_fail listing; return; fi
+    if [ "$NOPKG" = 1 ]; then
+        total_b=0
+        : > "$work/.desktop-uris"
+    else
+        pm_uris "$name" || return
+        if [ -n "$SNAME" ] && listing_bad; then pl_fail listing; return; fi
+    fi
+    total_b=$((total_b + BUNDLE_SIZE))
     done_b=$(cached_bytes)
     # the space the install needs (what is still to download and what it installs) against what is free,
     # before anything is installed
     progress "$name" download 0 "Checking the free space"
     : > "$work/.desktop-measure"
     step=measuring
-    METRIC= apt_phase download "$name" sh -c 'exec "$1" __run pm_measure > "$2"' sh "$SELF" "$work/.desktop-measure"
+    if [ "$NOPKG" = 1 ]; then echo "0 0" > "$work/.desktop-measure"
+    else METRIC= apt_phase download "$name" sh -c 'exec "$1" __run pm_measure > "$2"' sh "$SELF" "$work/.desktop-measure"; fi
     cancel_seen && return
     if read -r _dl need_b < "$work/.desktop-measure" 2>/dev/null && [ -n "$need_b" ]; then
-        req=$((need_b + total_b - done_b))
+        req=$((need_b + total_b - done_b + $(bundle_need "$name")))
         free=$(free_bytes)
         case "$free" in
         ''|*[!0-9]*)
@@ -1025,8 +1198,8 @@ pipeline() { # NAME
     progress "$name" download 0 Downloading
     step=downloading
     mark download-begin
-    METRIC=cache STALL=90 apt_phase download "$name" pm_download
-    rc=$?
+    rc=0
+    [ "$NOPKG" = 1 ] || { METRIC=cache STALL=90 apt_phase download "$name" pm_download; rc=$?; }
     # a download that failed with the network up (apt's "Some files failed to download") is tried once more:
     # what arrived stays in the cache, so the second try fetches only what is missing
     if [ "$rc" != 0 ] && [ "$stalled" != 1 ] && [ ! -e "$work/.desktop-cancel" ] && [ "$rc" -lt 128 ] && grep -qiE 'some files failed to download|failed to fetch|failed to download|hash sum mismatch' "$(seg_cur)"; then
@@ -1037,6 +1210,18 @@ pipeline() { # NAME
     fi
     mark download-end $rc
     cancel_seen && return
+    # the bundles, still in the download phase
+    if [ "$rc" = 0 ] && [ -n "$BUNDLES" ]; then
+        done_b=$(cached_bytes)
+        bundle_fetch "$name"
+        rc=$?
+        cancel_seen && return
+        if [ "$rc" != 0 ]; then
+            done_b=$(cached_bytes)
+            pl_fail downloading "$BUNDLE_ERR"
+            return
+        fi
+    fi
     done_b=$(cached_bytes)
     if [ "$rc" = 0 ] && measure_has stop-after-download; then
         pl_fail downloading "Stopped after the download (measurement)"
@@ -1048,15 +1233,24 @@ pipeline() { # NAME
         [ -z "$SNAME" ] || multi_installing
         done_b=$total_b
         progress "$name" install 0 "Installing"
-        # an install cut off earlier would stop apt: repair it first
-        pm_repair
         step=installing
-        case "$name" in xfce|plasma|gnome|touch|xfce:*|plasma:*|gnome:*|touch:*) [ "$PM" = apt ] && speed_setup "$desk" ;; esac
-        mark install-begin
-        METRIC= apt_phase install "$name" pm_install
-        rc=$?
-        speed_restore
-        mark install-end $rc
+        if [ "$NOPKG" != 1 ]; then
+            # an install cut off earlier would stop apt: repair it first
+            pm_repair
+            case "$name" in xfce|plasma|gnome|touch|xfce:*|plasma:*|gnome:*|touch:*) [ "$PM" = apt ] && speed_setup "$desk" ;; esac
+            mark install-begin
+            METRIC= apt_phase install "$name" pm_install
+            rc=$?
+            speed_restore
+            mark install-end $rc
+        fi
+    fi
+    # the bundles after the package step; an app whose bundle fails ends here, a selection's apps are judged one by one
+    if [ "$rc" = 0 ] && [ -n "$BUNDLES" ] && ! bundle_unpack "$name" && [ -z "$SNAME" ]; then
+        FIN_END=1 done_b=0
+        pl_fail installing "$BUNDLE_ERR"
+        FIN_RC=0
+        return
     fi
     # an app's own options (a patch it has; kestrel-app does nothing for one that has none); the listings of the desktops
     # follow the package's files by themselves (G5: no reload command is needed)
@@ -1231,6 +1425,8 @@ multi_end() {
 # an app of the set after the package manager ran: its options, then what its files say
 multi_judge() { # ID PM_OK(1: the package manager finished)
     "$(apptool)" __patch "$1" >>"$LOG" 2>&1 || true
+    mj_b=$(bundle_failed "$1")
+    if [ -n "$mj_b" ]; then rec_set "$1" failed "$mj_b"; return; fi
     case "$(app_state "$1")" in
         installed|unpatched) rec_set "$1" installed ;;
         *) if [ "$2" = 1 ]; then rec_set "$1" failed "The package manager finished, but $(app_name "$1") is not complete."
@@ -1428,6 +1624,15 @@ remove_app() { # TARGET
     [ "$PM" = apt ] && [ -n "$(dpkg --audit 2>/dev/null)" ] && { progress "$name" remove 0 "Repairing an earlier install"; pm_repair; }
     unlock_pacman
     progress "$name" remove 0 Removing
+    # a bundle entry: its bundle goes, no package (kestrel-app stops its programs first)
+    if bundle_is "$name"; then
+        step=removing
+        bundle_remove "$name"
+        rc=$?
+        rm -f "$work/.desktop-phase"
+        if [ "$rc" = 0 ] && [ "$(app_state "$APP")" = missing ]; then finish ok "$name"; else finish fail "$name" "$(failure_text)"; fi
+        return
+    fi
     plan=$("$ktool" __plan-remove "$APP" 2>>"$LOG")
     case "$plan" in
         "refused "*)
@@ -1459,7 +1664,7 @@ start_remove() { # TARGET
     if busy; then echo "refused (busy): $1" >&2; busy_answer 2; return; fi
     aid "$1"; id=$AID
     case "$(app_state "$id")" in
-        installed|unpatched) ;;
+        installed|unpatched|update) ;;
         *) say "v2 failed $1 0 $(app_name "$id") is not installed."; return ;;
     esac
     # no cancel: the slot is the install phase
@@ -1506,7 +1711,8 @@ plan_remove_of() { # TARGET
         aid "$tg"
         r=$("$(apptool)" __plan-remove "$AID" 2>/dev/null)
         case "$r" in
-            "ok "*) set -f; set -- ${r#ok }; plan_answer "$tg" "ok $#" ;;
+            # (a bundle entry's removal removes no package: "ok" alone, answered "ok 0")
+            ok|"ok "*) set -f; set -- ${r#ok}; plan_answer "$tg" "ok $#" ;;
             "refused "*) plan_answer "$tg" "refused $(printf %s "${r#refused }" | tr -cd '[:print:]' | cut -c1-300)" ;;
             *) plan_answer "$tg" failed ;;
         esac
@@ -1536,7 +1742,16 @@ size_of() { # TARGET
                 case "$1" in app:*) pmdb_fresh || ok=0 ;; esac
             fi
             export PMDB
-            if [ "$ok" = 1 ] && m=$(pm_measure 2>>"$LOG"); then r="$1 $m"; else r="$1 failed"; fi
+            if [ "$ok" = 1 ] && m=$(pm_measure 2>>"$LOG"); then
+                r="$1 $m"
+                # a bundle's download and space come on top of the packages'
+                case "$1" in app:*)
+                    if bundle_ids "$1" && [ -n "$BUNDLES" ]; then
+                        set -f; set -- "$1" $m; set +f
+                        r="$1 $(($2 + BUNDLE_SIZE)) $(($3 + $(bundle_need "$1")))"
+                    fi ;;
+                esac
+            else r="$1 failed"; fi
         else r="$1 failed"; fi
         put_run "$run/desktop-size" "$r"
     ) 3<&- &
@@ -1567,16 +1782,23 @@ size_multi() { # NAME = multi:IDS#TOKEN
         sm_t=$(apptool) || { put_run "$run/desktop-size" "$sm_name failed"; exit 0; }
         # per id: ID STATE PRESENT APPROX_BYTES PKG...
         sm_info=$("$sm_t" __sizeinfo $MIDS 2>>"$LOG") || { put_run "$run/desktop-size" "$sm_name failed"; exit 0; }
-        sm_pk= sm_ap=0 sm_n=0
+        sm_pk= sm_ap=0 sm_n=0 LEFT=
         while read -r sm_id sm_st sm_pr sm_by sm_pl; do
+            # (an entry in state update: its bundle only, its packages are there)
+            [ "$sm_st" = update ] && LEFT="$LEFT $sm_id"
             [ "$sm_st" = missing ] || continue
+            LEFT="$LEFT $sm_id"
             if [ "$sm_pr" = 1 ]; then sm_pk="$sm_pk $sm_pl"; sm_n=$((sm_n + 1))
             else sm_ap=$((sm_ap + sm_by)); fi
         done <<EOF
 $sm_info
 EOF
+        # the bundles' downloads and space are exact: added to the measured numbers
+        bundle_ids set: || { put_run "$run/desktop-size" "$sm_name failed"; exit 0; }
+        sm_bn=0
+        [ -z "$BUNDLES" ] || sm_bn=$(bundle_need set:)
         if [ "$sm_n" = 0 ]; then
-            [ "$(cat "$work/.multi-size-token" 2>/dev/null)" = "$sm_tok" ] && put_run "$run/desktop-size" "$sm_name 0 0 $sm_ap"
+            [ "$(cat "$work/.multi-size-token" 2>/dev/null)" = "$sm_tok" ] && put_run "$run/desktop-size" "$sm_name $BUNDLE_SIZE $sm_bn $sm_ap"
             exit 0
         fi
         pkgs=$(printf '%s\n' $sm_pk | awk 'NF && !s[$0]++' | tr '\n' ' ')
@@ -1599,7 +1821,7 @@ EOF
         [ "$(cat "$work/.multi-size-pid" 2>/dev/null)" = "$sm_pid" ] && rm -f "$work/.multi-size-pid"
         if [ "$(cat "$work/.multi-size-token" 2>/dev/null)" = "$sm_tok" ]; then
             if [ "$sm_rc" = 0 ] && read -r sm_dl sm_in < "$sm_out" 2>/dev/null && [ -n "$sm_in" ]; then
-                put_run "$run/desktop-size" "$sm_name $sm_dl $sm_in $sm_ap"
+                put_run "$run/desktop-size" "$sm_name $((sm_dl + BUNDLE_SIZE)) $((sm_in + sm_bn)) $sm_ap"
             else put_run "$run/desktop-size" "$sm_name failed"; fi
         fi
         rm -f "$sm_out"
@@ -1736,7 +1958,8 @@ if [ "$1" = __runsize ]; then shift; LOG=$work/.multi-size.log NOARCH=$work/.mul
 
 # a status line of an earlier session is not this session's (the app reads it as the answer to its next request)
 rm -f "$work/.desktop-phase" "$work/.desktop-cancel" "$work/.desktop-apt-pid" "$work/.desktop-line" "$work/.desktop-killed" "$status" "$work/.multi-size-pid" "$work/.multi-size-token" "$run/multi-record" "$run/desktop-caps"
-put_run "$run/desktop-caps" "v2 multi"
+put_run "$run/desktop-caps" "v2 multi
+v2 bundle"
 pin_catalog
 # kept if it is already there: the app may be waiting to write to it
 [ -p "$fifo" ] || { rm -f "$fifo"; mkfifo -m 600 "$fifo"; } || exit 1
@@ -1776,6 +1999,11 @@ handle_v2() { # LINE
     case "$hv_tok" in *[!A-Za-z0-9]*) echo "refused: $hv_line" >&2; return ;; esac
     if [ $# -gt 4 ] || [ "${#hv_tok}" -gt 32 ]; then echo "refused: $hv_line" >&2; return; fi
     case "$hv_tgt" in multi:*) handle_multi "$hv_verb" "$hv_tgt" "$hv_tok"; return ;; esac
+    # the open Windows programs (the clients ask before they remove or update the bundle)
+    if [ "$hv_tgt" = windows ]; then
+        if [ "$hv_verb" = status ]; then bundle_status "$hv_tok"; else echo "refused: $hv_line" >&2; fi
+        return
+    fi
     if ! valid_target "$hv_tgt"; then echo "refused: $hv_line" >&2; return; fi
     hv_name=$hv_tgt
     if [ -n "$hv_tok" ]; then
@@ -1806,7 +2034,8 @@ fi
 app_fill
 # "v2 catalog": this program has read the catalog it starts with (the app waits for it before it switches catalogs)
 put_run "$run/desktop-caps" "v2 multi
-v2 catalog"
+v2 catalog
+v2 bundle"
 rm -rf "$PMDIR" "$PMDIR.lock" 2>/dev/null
 while IFS= read -r line <&3; do
     pin_catalog

@@ -1,0 +1,12 @@
+# --show with an id the list does not have: the window opens as it always does.
+#args --show nosuch
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@sleep 300
+@expect-chip All
+@expect-focus chip-All
+@expect-in-view firefox

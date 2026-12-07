@@ -162,6 +162,8 @@ check cl-single-whole-log-would-differ notfound 'MODE=single; classify downloadi
 # ---- the operation, with a stub pipeline and stub tools
 eval "$(sed -n '/^mids() /p' "$src")"
 eval "$(block 'multi operation')"
+# (multi_judge asks the bundle step for a failed unpack: none here; tools/test-desktopd-bundle.sh tests that)
+eval "$(block 'bundle step')"
 KESTREL_DESKTOPD_TEST=
 PM=dnf
 V=2
@@ -430,6 +432,9 @@ real_pipe() { # PM IDLIST SCENARIO: runs the real pipeline for set:; prints "FIN
         last_error() { echo; }
         failure_text() { echo "FT"; }
         apptool() { echo /bin/true; }
+        # (no bundle in these selections: tools/test-desktopd-bundle.sh runs the pipeline with one)
+        bundle_ids() { BUNDLES= BFILES= BUNDLE_SIZE=0 BUNDLE_ERR=; }
+        bundle_need() { echo 0; }
         runlog() { :; }
         export_dummy=1
         log_off=0 step_rc=0 stalled=0 total_b=0 done_b=0 SELF=/bin/true
@@ -519,9 +524,12 @@ size_test() { # SCENARIO
     (
         eval "$(sed -n '/^kill_size() {/,/^}/p;/^size_multi() {/,/^}/p;/^claim_slot() {/,/^}/p' "$src")"
         eval "$(sed -n '/^mids() /p' "$src")"
+        eval "$(block 'bundle step')"
         test_proxy() { :; }
         cat > "$T/ka" <<'EOF'
 #!/bin/sh
+# (no entry is a bundle)
+case $1 in __bundle-*) exit 3 ;; esac
 shift
 sleep ${INFO_SLEEP:-0}
 for i in "$@"; do echo "$i missing 1 0 $i"; done

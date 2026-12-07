@@ -142,6 +142,31 @@ cd app && KESTREL_MESA_LOCAL=1 gradle assembleDebug
 `mesa/patches/`; `mesa/rebase.sh` moves the patches to a newer Mesa release. A new published package is uploaded
 with `tools/publish-mesa.sh`, and `mesa/package.lock` is then updated to its name and sha256.
 
+### Windows apps
+
+"Windows apps" in Install apps adds a bundle to a Linux system: an ARM64 build of Wine with FEX (x64 programs) and
+Box64 (x86 programs) as its emulators, DXVK for Direct3D 8 to 11, and Kestrel's helpers from `guest/windows/` (the
+launcher `kestrel-wine`, the menu sync and the "Windows apps" window). It is unpacked to `/opt/kestrel-windows` and
+nothing of it is in the APK. Windows programs run as desktop windows on Wayland, sized to Kestrel's display scale.
+Without root they start more slowly than with it, as every Linux program does in that mode.
+
+The bundle is built from the sources pinned in `windows/pins.sh`, with Kestrel's Wine patches in
+`windows/patches/wine/` (needs the same tools as Mesa from source):
+
+```sh
+windows/build-in-root.sh WORK OUT            # the full bundle; WORK keeps sources and objects, so it resumes
+windows/build.sh --helpers-only OLD OUT      # repacks an existing bundle with the current guest/windows/ only
+```
+
+Bump `KESTREL_REVISION` in `windows/pins.sh` first; the bundle's values then go into `windows/package.lock` and the
+app catalog's `windows-apps.app` (`tools/catalog.sh bump`), and `tools/publish-windows.sh` uploads it. The licence
+texts of Wine, FEX, Box64, DXVK and the libraries in them travel with the bundle in
+`/opt/kestrel-windows/share/licenses` and are listed in `THIRD-PARTY-NOTICES.md`.
+
+Windows programs count towards Android's process limit like the rest of the desktop: with Android's defaults the
+whole Linux session, Windows programs included, is stopped (on Android 14, about a minute and a half after Notepad++
+and 7-Zip File Manager were opened). Lift the limit as described under Install.
+
 ### Tests
 
 ```sh
@@ -165,6 +190,8 @@ and with it the installed Linux systems.
 - `guest/` — what runs inside the Linux systems: the session package, the guest tools bundle the app mounts in every
   system, the input-method helpers, the app catalog (`guest/tools/share/apps`) and per-desktop integration.
 - `mesa/` — the Mesa version pin, patch series, package lock and build scripts.
+- `windows/` — the Windows apps bundle: source pins, Kestrel's Wine patches, package lock and build scripts; its
+  helpers are in `guest/windows/`.
 - `rootfs/`, `repo/` — the image builds and the Kestrel apt repository build.
 - `protocols/` — notes on Kestrel's own sockets between the app and the guest.
 - `tests/` — test fixtures, catalog test records and small device test programs.
@@ -189,7 +216,9 @@ full text is in [`LICENSE`](LICENSE). Third-party components and their licences 
 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) and in the app under Settings → About → Open-source licences.
 The runtime is a fork of Burrow (GPL-3.0) at
 [github.com/tuanpham-dev/kestrel-burrow](https://github.com/tuanpham-dev/kestrel-burrow); Kestrel's Mesa patches are
-under Mesa's MIT licence.
+under Mesa's MIT licence. The Windows apps bundle is not part of the APK; its components (Wine under
+LGPL-2.1-or-later with Kestrel's patches in `windows/patches/wine/`, FEX, Box64, DXVK and the libraries in them) and
+their licences are listed in the same notices file and shipped in the bundle.
 
 ## Problems and changes
 

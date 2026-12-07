@@ -18,6 +18,7 @@ import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {isCaret} from './caret.js';
 
 // the bundle's copy (every distribution), else the kestrel-session package's
 const BUNDLED = '/opt/kestrel/tools/libexec/kestrel-im';
@@ -270,7 +271,8 @@ export default class KestrelKeyboard {
             else this._tell(true);
         });
         this._cursorId = Main.inputMethod.connect('cursor-location-changed', (_im, rect) => {
-            if (CURSOR_RULE && !this._shown && Main.inputMethod.currentFocus) this._tell(true);
+            // (an empty rectangle is no caret: Wine reports one for every window that takes the keyboard)
+            if (CURSOR_RULE && !this._shown && Main.inputMethod.currentFocus && isCaret(rect)) this._tell(true);
             if (this._shown) this._spot(rect);
         });
         // The Overview puts a transparent cover over everything while it animates and swallows every press: a tap on

@@ -860,12 +860,18 @@ object DesktopInstall {
         }
     }
 
-    /** [op]'s end result holds in [s] (an app's state read from its files). */
+    /**
+     * [op]'s end result holds in [s] (an app's state read from its files). An install of a bundle entry that still reads Update did not
+     * hold: the install of a listed bundle leaves its listed version.
+     */
     internal fun opHolds(op: String, s: AppCatalog.State) = when (op) {
         "remove" -> s == AppCatalog.State.NOT_INSTALLED || s == AppCatalog.State.NOT_AVAILABLE
         "patch" -> s == AppCatalog.State.INSTALLED
         else -> s == AppCatalog.State.INSTALLED || s == AppCatalog.State.NEEDS_PATCH
     }
+
+    /** [s] is a state of an installed app (a bundle with a newer one listed is installed). */
+    fun isInstalled(s: AppCatalog.State?) = s == AppCatalog.State.INSTALLED || s == AppCatalog.State.NEEDS_PATCH || s == AppCatalog.State.UPDATE
 
     /**
      * The operation's own closing line was missed (another target's line came first). An app's files tell how it ended; a desktop's
@@ -1019,7 +1025,7 @@ object DesktopInstall {
                 val cat = AppCatalog.forSystem(app, paths, system)
                 val root = paths.rootfsOf(system)
                 val distro = AppCatalog.distroOf(root, Systems.of(app).get(system)?.distro.orEmpty())
-                val ok = { id: String -> cat.find(id)?.let { AppCatalog.state(it, root, distro) }.let { it == AppCatalog.State.INSTALLED || it == AppCatalog.State.NEEDS_PATCH } }
+                val ok = { id: String -> cat.find(id)?.let { AppCatalog.state(it, root, distro) }.let { isInstalled(it) } }
                 ok
             } catch (_: Exception) { { _: String -> false } }
             applied.add(token)
@@ -1059,6 +1065,80 @@ object DesktopInstall {
             Os.close(Os.open(File(paths.run, "desktop-request").path, OsConstants.O_WRONLY or OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC, 0))
             Support.OLD
         } catch (_: ErrnoException) { Support.UNKNOWN }
+    }
+
+    // --- bundle entries (an entry that is one Kestrel download, such as Windows apps)
+
+    /** Whether the running installer of [system] handles bundle entries (its caps file has the line `v2 bundle`). */
+    fun bundleSupport(paths: Paths, system: String): Boolean {
+        if (!(SessionService.sessionActive && Paths.running == system)) return false
+        return try { File(paths.run, "desktop-caps").readLines().any { it.trim() == "v2 bundle" } } catch (_: Exception) { false }
+    }
+
+    /** The number of open Windows programs in the answer `v2 state windows#TOKEN N` to the request with [token]; null for any other line. */
+    fun parseWindowsOpen(text: String, token: String): Int? {
+        val t = text.trim().split(" ").filter { it.isNotEmpty() }
+        if (t.size != 4 || t[0] != "v2" || t[1] != "state" || t[2] != "windows#$token") return null
+        return t[3].takeIf { s -> s.isNotEmpty() && s.all { it in '0'..'9' } && s.length <= 6 }?.toIntOrNull()
+    }
+
+    /**
+     * The question before Remove or Update of a bundle while [n] (above 0) Windows programs are open; [n] null: the count is not known
+     * (the installer did not answer), so some may be.
+     */
+    fun windowsQuestion(n: Int?): String = when (n) {
+        null -> "Windows programs may be open. Stop them and continue?"
+        1 -> "1 Windows program is open. Stop it and continue?"
+        else -> "$n Windows programs are open. Stop them and continue?"
+    }
+
+    /** A bundle's download on its row's line, " · 90 MB download", with no line break inside it (only before the dot). */
+    fun downloadPart(size: String): String = " \u00b7\u00a0" + size.replace(' ', '\u00a0') + "\u00a0download"
+
+    /**
+     * The short line a row that cannot be ticked shows in Select mode (Select mode installs apps that are not installed; an
+     * update or a patch is its own action, one app at a time); [distroName] names the system for an app it does not offer. A
+     * [bundle] (one Kestrel download, such as Windows apps) is never part of a selection: not installed, it says so.
+     */
+    fun selectReason(state: AppCatalog.State, distroName: String, bundle: Boolean = false): String = when (state) {
+        AppCatalog.State.NOT_INSTALLED -> if (bundle) "Install separately" else ""
+        AppCatalog.State.INSTALLED -> "Installed"
+        AppCatalog.State.UPDATE -> "Update separately"
+        AppCatalog.State.NEEDS_PATCH -> "Patch separately"
+        AppCatalog.State.NOT_AVAILABLE -> "Not on $distroName"
+    }
+
+    /**
+     * The buttons of a bundle entry's row that is installed, in order: Update (only when a newer bundle is listed), Open (only when
+     * [canOpen]: this system runs and its installer knows bundles), Remove. Empty for the other states (their row keeps its one button).
+     */
+    fun bundleButtons(state: AppCatalog.State, canOpen: Boolean): List<String> = when (state) {
+        AppCatalog.State.UPDATE -> listOfNotNull("Update", "Open".takeIf { canOpen }, "Remove")
+        AppCatalog.State.INSTALLED -> listOfNotNull("Open".takeIf { canOpen }, "Remove")
+        else -> emptyList()
+    }
+
+    /**
+     * How many Windows programs are open in the running Linux (`v2 status windows TOKEN`): [onResult] runs on a worker thread within
+     * [timeoutMs], with null when the installer did not answer. The answer is the status line naming `windows#TOKEN`; any other
+     * line (another request's, an older installer's) is not it.
+     */
+    fun windowsOpen(paths: Paths, timeoutMs: Long = 10_000L, onResult: (Int?) -> Unit) {
+        asking.incrementAndGet()
+        thread(name = "kestrel-windows-open") {
+            val st = File(paths.run, "desktop-status")
+            val token = newToken()
+            var r: Int? = null
+            try {
+                send(File(paths.run, "desktop-request"), "v2 status windows $token")
+                val end = android.os.SystemClock.uptimeMillis() + timeoutMs
+                while (r == null && android.os.SystemClock.uptimeMillis() < end) {
+                    r = parseWindowsOpen(try { st.readText() } catch (_: Exception) { "" }, token)
+                    if (r == null) Thread.sleep(200)
+                }
+            } catch (_: ErrnoException) {} finally { asking.decrementAndGet() }
+            onResult(r)
+        }
     }
 
     /** How long Settings waits for Linux's installer to answer; a first-start install waits for a start that repairs packages first. */

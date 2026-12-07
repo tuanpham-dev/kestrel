@@ -435,8 +435,61 @@ pub fn tile_size(rect: Rectangle<i32, Logical>, k: f64) -> (u32, u32) {
     (px(rect.size.w), px(rect.size.h))
 }
 
+/// A window's own icon at `side` pixels square, as a picture (premultiplied BGRA): averaged
+/// down from a larger icon, bilinear up from a smaller one. Its tag follows the icon's pixels
+/// and the side, so a changed icon is drawn again.
+pub fn own_icon_pic(icon: &crate::window::OwnIcon, side: u32) -> Pic {
+    let side = side.max(1);
+    let (w, h) = (icon.w.max(1) as usize, icon.h.max(1) as usize);
+    let src = |x: usize, y: usize| -> [f64; 4] {
+        let o = (y * w + x) * 4;
+        let p = &icon.rgba[o..o + 4];
+        // RGBA in, BGRA out
+        [p[2] as f64, p[1] as f64, p[0] as f64, p[3] as f64]
+    };
+    let n = side as usize;
+    let mut px = Vec::with_capacity(n * n * 4);
+    for y in 0..n {
+        for x in 0..n {
+            let mut acc = [0f64; 4];
+            if w >= n && h >= n {
+                // every source pixel under this one, equally
+                let (x0, x1) = (x * w / n, ((x + 1) * w / n).max(x * w / n + 1));
+                let (y0, y1) = (y * h / n, ((y + 1) * h / n).max(y * h / n + 1));
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let p = src(sx, sy);
+                        for i in 0..4 {
+                            acc[i] += p[i];
+                        }
+                    }
+                }
+                let count = ((x1 - x0) * (y1 - y0)) as f64;
+                for v in &mut acc {
+                    *v /= count;
+                }
+            } else {
+                let fx = ((x as f64 + 0.5) * w as f64 / n as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+                let fy = ((y as f64 + 0.5) * h as f64 / n as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+                let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+                let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+                let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
+                let (a, b, c, d) = (src(x0, y0), src(x1, y0), src(x0, y1), src(x1, y1));
+                for i in 0..4 {
+                    acc[i] = (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty;
+                }
+            }
+            // premultiplied: no channel above alpha
+            let a = acc[3].round().clamp(0.0, 255.0);
+            px.extend([acc[0].round().min(a) as u8, acc[1].round().min(a) as u8, acc[2].round().min(a) as u8, a as u8]);
+        }
+    }
+    let tag = crate::switcher_feed::fnv1a(&[icon.hash.to_le_bytes(), side.to_le_bytes()].concat());
+    Pic { w: side, h: side, tag, px }
+}
+
 /// A tile's icon in the pixel square `(x, y, side)`: the one the session found (theme or window),
-/// else the lettered tile.
+/// else the window's own, else the lettered tile.
 fn draw_icon(c: &mut Canvas, tile: &Tile, (x, y, side): (f64, f64, f64), alpha: f64, dim: &dyn Fn(u32) -> u32) {
     if let Some(p) = &tile.icon {
         blit(c, p, (0, p.h), (x, y, side, side), alpha);
@@ -787,5 +840,39 @@ mod tests {
         assert_eq!(letter("firefox", "x"), "F");
         assert_eq!(letter("", "notes.txt"), "N");
         assert_eq!(letter("", "…"), "?");
+    }
+    fn icon(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> crate::window::OwnIcon {
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend(f(x, y));
+            }
+        }
+        let hash = crate::switcher_feed::fnv1a(&rgba);
+        crate::window::OwnIcon { w, h, rgba, hash }
+    }
+
+    #[test]
+    fn own_icon_is_scaled_to_the_asked_side() {
+        // left half red, right half blue (RGBA), opaque
+        let i = icon(64, 64, |x, _| if x < 32 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
+        let p = own_icon_pic(&i, 16);
+        assert_eq!((p.w, p.h, p.px.len()), (16, 16, 16 * 16 * 4));
+        // BGRA out: red is B 0, G 0, R 255
+        assert_eq!(&p.px[..4], &[0, 0, 255, 255]);
+        assert_eq!(&p.px[15 * 4..16 * 4], &[255, 0, 0, 255]);
+        // down: a 2x2 checker averages to its mean
+        let c = icon(2, 2, |x, y| if (x + y) % 2 == 0 { [200, 100, 0, 255] } else { [0, 100, 200, 255] });
+        assert_eq!(own_icon_pic(&c, 1).px, vec![100, 100, 100, 255]);
+        // up: 32 to 120, corners keep their colour, nothing above its alpha
+        let small = icon(32, 32, |x, y| [x as u8 * 4, y as u8 * 4, 0, 128]);
+        let up = own_icon_pic(&small, 120);
+        assert_eq!((up.w, up.h), (120, 120));
+        assert_eq!(&up.px[..4], &[0, 0, 0, 128]);
+        assert!(up.px.chunks(4).all(|q| q[0] <= q[3] && q[1] <= q[3] && q[2] <= q[3]));
+        // another icon or side, another tag
+        assert_ne!(own_icon_pic(&i, 16).tag, own_icon_pic(&i, 17).tag);
+        assert_ne!(own_icon_pic(&i, 16).tag, own_icon_pic(&c, 16).tag);
+        assert_eq!(own_icon_pic(&i, 16), p);
     }
 }

@@ -4,15 +4,17 @@
 #
 #   build/guest-tools/                 the layout (mirrors guest/kestrel-session/build-deb.sh)
 #     sbin/kestrel-init                session supervisor
-#     lib/libkestrel-root.so           root mode's preload
+#     lib/libkestrel-root.so           root mode's preload; kestrel-gtk-theme.py, the theme's look for Kestrel's GTK 4 windows
 #     libexec/                         kestrel-launchd, kestrel-desktopd, kestrel-shell, kestrel-plasma, kestrel-gnome,
 #                                      kestrel-icon-cache, kestrel-postponed (the shorter install, kestrel-desktopd's speed_setup), kestrel-shortcuts,
 #                                      kestrel-switcher (the window switcher's helper),
 #                                      kestrel-im, kestrel-xim, kestrel-notifyd, kestrel-nested-recv, kestrel-bwrap and kestrel-bwrap.py (Flatpak's bwrap),
 #                                      kestrel-install-apps (the Install apps window, guest/apps), kestrel-window-switcher (its options)
-#     bin/                             every program of guest/tools/bin (kestrel-app, kestrel-browser, kestrel-account), kestrel-open
+#     bin/                             every program of guest/tools/bin (kestrel-app, kestrel-browser, kestrel-account), kestrel-open,
+#                                      kestrel-windows-offer (opens Windows programs and packages, offers Windows apps where it is missing)
 #     x11/bin/                         xfce4-keyboard-settings, xfce4-mouse-settings: the system's dialogs on Kestrel's X display
-#     handlers/applications/           the link handler's launcher (kestrel-open.desktop) and the Install apps entry
+#     handlers/applications/           the link handler's launcher (kestrel-open.desktop), the Windows file handler's
+#                                      (kestrel-windows-offer.desktop) and the Install apps entry
 #     services/                        default services; services/OVERRIDABLE names the ones a system may replace
 #     etc/                             environment, environment.*, desktop-user
 #     share/                           desktop-sets.tsv (kestrel-desktopd's package lists), apps-builtin/ (Kestrel's app list: one
@@ -68,6 +70,7 @@ install -D -m 755 guest/kwin/kestrel-helper/kestrel-nested-recv "$B/libexec/kest
 install -D -m 644 guest/kwin/kestrel-helper/metadata.json "$B/share/kwin/scripts/kestrel-helper/metadata.json"
 install -D -m 644 guest/kwin/kestrel-helper/contents/code/main.js "$B/share/kwin/scripts/kestrel-helper/contents/code/main.js"
 install -D -m 755 guest/open/kestrel-open "$B/bin/kestrel-open"
+install -D -m 755 guest/open/kestrel-windows-offer "$B/bin/kestrel-windows-offer"
 # XFCE's X11-only settings dialogs, started on Kestrel's X display (x11/bin is first in the session's PATH)
 for f in xfce4-keyboard-settings xfce4-mouse-settings; do install -D -m 755 guest/session/bin/kestrel-x11-settings "$B/x11/bin/$f"; done
 if [ -d guest/tools/bin ]; then for f in guest/tools/bin/*; do install -D -m 755 "$f" "$B/bin/${f##*/}"; done; fi
@@ -91,7 +94,21 @@ install -D -m 644 -t "$B/share/gnome-shell/extensions/kestrel-keyboard@kestrel" 
 # the phone's Linux apps list reads only a system's own folders, so the entry shows in the desktop's menu and not there
 sed 's#^Exec=/usr/bin/kestrel-open#Exec=/opt/kestrel/tools/bin/kestrel-open#' guest/open/kestrel-open.desktop > "$B/handlers.tmp"
 install -D -m 644 "$B/handlers.tmp" "$B/handlers/applications/kestrel-open.desktop"; rm "$B/handlers.tmp"
+# Windows programs (.exe, .msi) and packages (.msix and the other store formats; shared-mime-info 2.4 and later knows them all,
+# and every supported distribution has it) open with kestrel-windows-offer: the default of etc/xdg/mimeapps.list, before and after
+# Windows apps is installed (it then hands the file to Windows apps' own launcher)
+install -D -m 644 guest/open/kestrel-windows-offer.desktop "$B/handlers/applications/kestrel-windows-offer.desktop"
+# its windows' own entry (hidden): a task list finds a window's icon by the window's app id, app.kestrel.WindowsOffer
+install -D -m 644 guest/open/app.kestrel.WindowsOffer.desktop "$B/handlers/applications/app.kestrel.WindowsOffer.desktop"
+# .exe files as Kestrel's own type, no executable one (guest/open/kestrel-windows-mime.xml says why): its own MIME folder,
+# first in the session's data folders, with the database update-mime-database builds from it
+install -D -m 644 guest/open/kestrel-windows-mime.xml "$B/handlers/mime/packages/kestrel-windows-mime.xml"
+update-mime-database "$B/handlers/mime" 2>/dev/null || { echo "guest tools: update-mime-database is needed (shared-mime-info)" >&2; exit 1; }
+install -D -m 644 guest/tools/share/apps/icons/windows-apps.png "$B/handlers/icons/hicolor/128x128/apps/app.kestrel.WindowsOffer.png"
 install -D -m 755 guest/apps/kestrel-install-apps "$B/libexec/kestrel-install-apps"
+# the desktop theme's look for Kestrel's GTK 4 windows (Install apps, the Windows file handler; Windows apps' bundle carries a
+# copy): a module, read by path
+install -D -m 644 guest/tools/lib/kestrel-gtk-theme.py "$B/lib/kestrel-gtk-theme.py"
 install -D -m 644 guest/apps/app.kestrel.InstallApps.desktop "$B/handlers/applications/app.kestrel.InstallApps.desktop"
 install -D -m 644 guest/apps/app.kestrel.InstallApps.svg "$B/handlers/icons/hicolor/scalable/apps/app.kestrel.InstallApps.svg"
 # XFCE's Settings entry for the window switcher's options (kestrel-window-switcher)

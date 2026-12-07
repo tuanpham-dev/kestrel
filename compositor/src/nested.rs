@@ -353,6 +353,13 @@ impl Kestrel {
         self.nested && !self.per_app && self.nested_data.borrow_mut().refresh(std::time::Instant::now())
     }
 
+    /// The nested desktop's front app is a Windows program: Wine's Wayland driver names a window
+    /// by its program's file name (`notepad++.exe`), and so does X11's class of an .exe.
+    pub(crate) fn nested_front_is_windows_program(&self) -> bool {
+        self.nested_fresh()
+            && self.nested_data.borrow().front().is_some_and(|w| w.app.to_ascii_lowercase().ends_with(".exe"))
+    }
+
     /// Mutter's viewer window takes no touch: the person's choice changes nothing there.
     pub(crate) fn nested_viewer(&self) -> bool {
         self.windows.iter().any(|w| w.title_and_app_id().1 == "org.gnome.Mutter.Mdk")

@@ -120,3 +120,47 @@ fn lock_ends_when_the_keyboard_goes_to_another_window() {
     assert_eq!(c.app.constraint_events, vec!["locked", "unlocked"]);
     assert_eq!(srv.captures(), vec![Some(0), None]);
 }
+
+/// The pointer leaving a surface whose confinement is active, onto a subsurface over it (Wine's
+/// window menu over a window that clips the cursor): smithay reports the removal from inside the
+/// pointer's motion, which holds the pointer's lock. Taking the pointer's focus there again waited
+/// on that lock for ever and the compositor stopped. The input goes on being handled.
+#[test]
+fn leaving_a_confined_surface_for_its_subsurface_does_not_stop_the_compositor() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let (t, ox, oy) = setup(&srv, &mut c);
+    let pc: zwp_pointer_constraints_v1::ZwpPointerConstraintsV1 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let _conf: zwp_confined_pointer_v1::ZwpConfinedPointerV1 =
+        pc.confine_pointer(&t.surface, &c.pointer, None, zwp_pointer_constraints_v1::Lifetime::Oneshot, &c.qh, ());
+    c.roundtrip();
+    assert_eq!(c.app.constraint_events, vec!["confined"]);
+    let child = c.compositor.create_surface(&c.qh, ());
+    let sub = c.subcompositor.get_subsurface(&child, &t.surface, &c.qh, ());
+    sub.set_desync();
+    sub.set_position(50, 50);
+    let b = c.buffer(100, 100, 0xff00);
+    child.attach(Some(&b), 0, 0);
+    child.commit();
+    t.surface.commit();
+    c.roundtrip();
+    srv.run(|k| k.render_if_dirty());
+    // onto the menu: the window's confinement ends, the menu has the pointer
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            send(&srv, InputEvent::PointerMotion { x: ox + 80.0, y: oy + 80.0, time: 2 });
+            srv.run(|_| {});
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+        if !done {
+            // the server thread is stuck and cannot be joined: end the test process (a failure)
+            eprintln!("the compositor stopped handling input");
+            std::process::abort();
+        }
+    });
+    c.roundtrip();
+    assert_eq!(c.app.constraint_events, vec!["confined", "unconfined"]);
+    assert_eq!(c.app.pointer_enter.last().map(|e| e.0), Some(child.id().protocol_id()));
+}

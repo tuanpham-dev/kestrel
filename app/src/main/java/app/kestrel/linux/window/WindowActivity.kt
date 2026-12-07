@@ -73,6 +73,10 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
     /** The last floating bounds of this window (kept while it is maximized, so it goes back to them). */
     private var lastFloat: android.graphics.Rect? = null
     private val placeSave = Runnable { recordPlace() }
+    /** Where this window was before the program maximized it (null: the program did not). */
+    private var beforeMax: android.graphics.Rect? = null
+    /** Maximize asked for before the window was shown: done once it is. */
+    var maxOnResume: Boolean? = null
     private var handle: app.kestrel.linux.desktop.MenuHandle? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,12 +97,19 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         mainWindow = intent.getBooleanExtra(EXTRA_MAIN, false)
         canFloat = intent.getBooleanExtra(EXTRA_FROM_PLACE, false) || Compositor.isDex(this) || isInMultiWindowMode
         if (mainWindow && appId.isNotEmpty()) WindowPlaces.get(this, placeSystem(), appId)?.let { lastFloat = android.graphics.Rect(it.x, it.y, it.x + it.w, it.y + it.h) }
-        if (appId.isNotEmpty()) kotlin.concurrent.thread(name = "kestrel-window-icon") {
-            val bmp = try {
+        kotlin.concurrent.thread(name = "kestrel-window-icon") {
+            var bmp = if (appId.isEmpty()) null else try {
                 val apps = GuestApps(app.kestrel.linux.session.Paths(this))
                 apps.forAppId(appId)?.let { apps.icon(it.icon) } ?: apps.icon(appId)
             } catch (e: Throwable) { null } // a broken icon must not take the app down
-            if (bmp != null) runOnUiThread { icon = bmp; title(title.toString()) }
+            // no desktop entry names it (a Windows program started from the file manager): the
+            // icon the window gave itself, which it may set only after it is shown
+            for (wait in longArrayOf(0, 2000)) {
+                if (bmp != null || isDestroyed) break
+                if (wait > 0) Thread.sleep(wait)
+                bmp = try { Compositor.windowIcon(id) } catch (e: Throwable) { null }
+            }
+            if (bmp != null) runOnUiThread { if (!isDestroyed) { icon = bmp; title(title.toString()) } }
         }
         // full screen reaches into the camera cutout, as the desktop window does (bars: applyBars)
         window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
@@ -153,7 +164,8 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
      * its bounds on the screen. Only the live main window of an app with an id, and only where windows can float.
      */
     private fun recordPlace() {
-        if (!current || !mainWindow || appId.isEmpty() || isDestroyed) return
+        // maximized by the program: not a place the user chose
+        if (!current || !mainWindow || appId.isEmpty() || isDestroyed || beforeMax != null) return
         if (isInMultiWindowMode) canFloat = true
         if (!canFloat) return
         val cur = windowManager.currentWindowMetrics.bounds
@@ -217,6 +229,24 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         super.onPause()
     }
 
+    /**
+     * The program in this window asked to be maximized ([on]) or restored (its maximize button): the window takes the
+     * screen's usable area, not full screen, or goes back to where it was. A floating window is moved by bringing its
+     * task to the front with launch bounds (the only way an app resizes its own window). The compositor tells the
+     * program the new size once Android reports it.
+     */
+    fun programMaximize(on: Boolean) {
+        if (!isInMultiWindowMode) return
+        val target = if (on) {
+            if (beforeMax == null) beforeMax = android.graphics.Rect(windowManager.currentWindowMetrics.bounds)
+            AppWindows.usableRect(this)
+        } else beforeMax.also { beforeMax = null } ?: return
+        val opts = android.app.ActivityOptions.makeBasic().setLaunchBounds(target).toBundle()
+        try { getSystemService(android.app.ActivityManager::class.java).moveTaskToFront(taskId, 0, opts) }
+        catch (e: Exception) { android.util.Log.w("kestrel-windows", "window $id maximize $on: $e") }
+        android.util.Log.i("kestrel-windows", "window $id maximize $on: asked ${target.toShortString()}")
+    }
+
     /** The first resume logs how the window opened (a remembered maximized place must open full screen). */
     private var openLogged = false
 
@@ -224,7 +254,11 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         super.onResume()
         if (!openLogged) {
             openLogged = true
-            android.util.Log.i("kestrel-windows", "window $id opened: multi-window $isInMultiWindowMode bounds ${windowManager.currentWindowMetrics.bounds.toShortString()}")
+            val b = windowManager.currentWindowMetrics.bounds
+            android.util.Log.i("kestrel-windows", "window $id opened: multi-window $isInMultiWindowMode bounds ${b.toShortString()}")
+            // One UI moved it lower than asked: later windows are placed no higher
+            if (isInMultiWindowMode && intent.hasExtra(EXTRA_ASKED_TOP)) AppWindows.learnTop(this, intent.getIntExtra(EXTRA_ASKED_TOP, 0), b.top, b.width() > b.height())
+            maxOnResume?.let { on -> maxOnResume = null; window.decorView.post { programMaximize(on) } }
         }
         uiChanged()
         applyBars()
@@ -431,6 +465,8 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_MAIN = "main"
         /** Opened at a remembered place (so it can float here). */
         const val EXTRA_FROM_PLACE = "from_place"
+        /** The top of the launch bounds asked for (no extra: none asked). */
+        const val EXTRA_ASKED_TOP = "asked_top"
     }
 }
 
@@ -445,7 +481,9 @@ object AppWindows {
     /** Closed by Linux before their window registered: the window closes itself when it does. */
     private val closed = HashSet<Int>()
 
-    @Synchronized fun register(id: Int, a: WindowActivity) { open[id] = WeakReference(a); pending.remove(id) }
+    @Synchronized fun register(id: Int, a: WindowActivity) { open[id] = WeakReference(a); pending.remove(id); maxAsked.remove(id)?.let { a.maxOnResume = it } }
+    /** Maximize asked for before the window registered (a program that starts maximized). */
+    private val maxAsked = HashMap<Int, Boolean>()
     @Synchronized fun unregister(id: Int, a: WindowActivity) {
         if (open[id]?.get() === a) { open.remove(id); modalParent.remove(id); dialogParent.remove(id); minimized.remove(id); focusOrder.remove(id); mainApp.remove(id) }
     }
@@ -479,6 +517,30 @@ object AppWindows {
         val m = ctx.resources.displayMetrics
         return WindowPlaces.Area(0, 0, m.widthPixels, m.heightPixels)
     }
+    /** The lowest top One UI gives a floating window, learned per orientation (0: not known). */
+    private fun lowestTop(ctx: android.content.Context, landscape: Boolean): Int =
+        ctx.getSharedPreferences("kestrel-window-top", android.content.Context.MODE_PRIVATE).getInt(if (landscape) "land" else "port", 0)
+
+    fun learnTop(ctx: android.content.Context, asked: Int, actual: Int, landscape: Boolean) {
+        val p = ctx.getSharedPreferences("kestrel-window-top", android.content.Context.MODE_PRIVATE)
+        val key = if (landscape) "land" else "port"
+        val known = p.getInt(key, 0)
+        val now = WindowPlaces.learnTop(known, asked, actual)
+        if (now != known) {
+            p.edit().putInt(key, now).apply()
+            android.util.Log.i("kestrel-windows", "windows open no higher than $now ($key)")
+        }
+    }
+
+    /** The usable area as a Rect (a maximized program's window). */
+    fun usableRect(ctx: android.content.Context): android.graphics.Rect = synchronized(this) { usableArea(ctx) }.let { android.graphics.Rect(it.left, it.top, it.right, it.bottom) }
+
+    /** [screenArea] less what One UI keeps above a floating window. */
+    private fun usableArea(ctx: android.content.Context): WindowPlaces.Area {
+        val a = screenArea(ctx)
+        return WindowPlaces.usable(a, lowestTop(ctx, a.width > a.height))
+    }
+
     @Synchronized fun get(id: Int): WindowActivity? = open[id]?.get()
     @Synchronized fun wasClosed(id: Int): Boolean = closed.remove(id)
     @Synchronized fun count(): Int = open.size
@@ -537,7 +599,7 @@ object AppWindows {
 
     /**
      * Called from the compositor thread (kind 0 open, 1 title, 2 close, 3 minimize, 4 drag
-     * start, 5 drag end, 6 to the front). For an open, [parent] is the window it is a dialog of (0: none),
+     * start, 5 drag end, 6 to the front, 7 maximize: w 1 on, 0 off). For an open, [parent] is the window it is a dialog of (0: none),
      * negative when the dialog is modal.
      */
     fun onEvent(ctx: android.content.Context, kind: Int, id: Int, title: String, appId: String, w: Int, h: Int, parent: Int) {
@@ -555,7 +617,7 @@ object AppWindows {
                 val sys = app.kestrel.linux.session.SessionService.stateSystem ?: app.kestrel.linux.session.Paths(ctx).system
                 val stored = if (parent == 0) WindowPlaces.get(ctx, sys, appId) else null
                 val place = stored?.let {
-                    WindowPlaces.launchPlace(it, openOf(appId, id), Math.round(32 * ctx.resources.displayMetrics.density), synchronized(this) { screenArea(ctx) })
+                    WindowPlaces.launchPlace(it, openOf(appId, id), Math.round(32 * ctx.resources.displayMetrics.density), synchronized(this) { usableArea(ctx) })
                 }
                 val i = android.content.Intent(ctx, WindowActivity::class.java)
                     .setData(android.net.Uri.parse("kestrel://window/$id"))
@@ -564,14 +626,14 @@ object AppWindows {
                     .putExtra(WindowActivity.EXTRA_MAIN, parent == 0).putExtra(WindowActivity.EXTRA_FROM_PLACE, place != null)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NEW_DOCUMENT or android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
                 // starting bounds (freeform/DeX): the client's own size (output pixels); a dialog
-                // centred over its parent's window, anything else near the top-left
-                val bounds = if (w > 0 && h > 0) {
+                // centred over its parent's window, anything else near the top-left; kept on the
+                // screen, and maximized when it cannot fit (a program already fullscreen)
+                val start = if (place == null) {
                     val over = get(kotlin.math.abs(parent))?.takeIf { parent != 0 }?.screenBounds()
-                    val cx = over?.centerX() ?: (100 + w / 2)
-                    val cy = over?.centerY() ?: (100 + h / 2)
-                    android.graphics.Rect(cx - w / 2, cy - h / 2, cx - w / 2 + w, cy - h / 2 + h).apply { offset(maxOf(0, -left), maxOf(0, -top)) }
+                    WindowPlaces.startPlace(w, h, over?.centerX(), over?.centerY(), synchronized(this) { usableArea(ctx) })
                 } else null
-                val opts = if (place != null) launchOptions(place) else bounds?.let { android.app.ActivityOptions.makeBasic().setLaunchBounds(it).toBundle() }
+                val opts = (place ?: start)?.let { launchOptions(it) }
+                (place ?: start)?.takeIf { !it.max }?.let { i.putExtra(WindowActivity.EXTRA_ASKED_TOP, it.y) }
                 if (place != null) android.util.Log.i("kestrel-windows", "window $id opens at the place of '$appId': max ${place.max} ${place.x},${place.y} ${place.w}x${place.h}")
                 synchronized(this) { pending[id] = Pending(i, opts, android.os.SystemClock.uptimeMillis()) }
                 try { ctx.startActivity(i, opts) } catch (e: Exception) { android.util.Log.w("kestrel-windows", "window $id: $e") }
@@ -603,6 +665,11 @@ object AppWindows {
             }
             // the compositor ended the drag (drop, release, or the client went away)
             5 -> main.post { InputForwarder.dragEnded() }
+            // the program asked to be maximized (w = 1) or restored
+            7 -> main.post {
+                val a = get(id)
+                if (a != null) a.programMaximize(w != 0) else synchronized(this) { maxAsked[id] = w != 0 }
+            }
             // the app asked to come to the front (a notification's action): its window does
             6 -> main.post {
                 val a = get(id) ?: return@post

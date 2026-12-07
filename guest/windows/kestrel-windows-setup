@@ -1,0 +1,487 @@
+#!/usr/bin/python3
+# Kestrel's small Windows apps windows, started by kestrel-wine:
+#
+#   kestrel-windows-setup progress [TITLE]   "Setting up Windows apps" (or TITLE) with a bar. Reads lines "N TEXT" on stdin
+#                                            (N = 0-100, the bar's percent; anything else makes the bar pulse) and closes at
+#                                            the end of input. Closing the window (its close button, Escape) only hides it:
+#                                            input is still read to its end, so the writer never meets a closed pipe. Exit 0.
+#   kestrel-windows-setup error [DETAIL]     "Windows apps could not start": Close (exit 1, also for the window's own close)
+#                                            and Try again (exit 0), and apart under them a quiet "Delete all Windows programs
+#                                            and data..." (asks once more; exit 3)
+#   kestrel-windows-setup ask FILE           "Run this Windows program?" with the file's name in bold and its folder below;
+#                                            Cancel or Run (the main button and the default; Escape and the close button
+#                                            cancel). Exit 0 for Run, 1 otherwise
+#   kestrel-windows-setup banner NAME FILE   "Opening NAME..." in a small window without a title bar, with the Windows apps
+#                                            icon and a spinner, while a program starts. It closes when FILE is gone (the
+#                                            launcher removes it), when another window comes to the front after it was in
+#                                            front (the program's first window, "Setting up Windows apps", an error), after
+#                                            BANNER_CAP seconds, or on Escape; a tap on it does nothing. Exit 0
+#   kestrel-windows-setup --selftest         the model's checks, without GTK
+#
+# GTK 4 and PyGObject, as Kestrel's Install apps window (nothing else is needed). The colours are the desktop theme's, light
+# or dark, and follow a change of the theme while a window is open (kestrel-gtk-theme.py, the bundle's share/: the style
+# sheet of Kestrel's windows), drawn with GTK's cairo renderer. Buttons are 36 px high (88 px wide in a row) and every text
+# wraps, so the windows fit a phone.
+
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+TOUCH = 36  # every button's total height, theme padding and border included
+MIN_BUTTON_WIDTH = 88  # a button in a row is at least this wide, so a short label ("Run") is still easy to tap
+SETUP_TITLE = "Setting up Windows apps"
+TITLE = "Windows apps"
+ERROR_TITLE = "Windows apps could not start"
+ERROR_BODY = "The Windows folder could not be set up. Trying again usually helps."
+DELETE_LABEL = "Delete all Windows programs and data"
+DELETE_QUESTION = ("This deletes every Windows program installed here and its settings and saved data inside the Windows folder. "
+                   "Open Windows programs will be closed. Files in your Linux folders stay.")
+ASK_TITLE = "Run this Windows program?"
+CUT = 300  # a progress text is cut to this length
+BANNER_CAP = 90  # the banner closes after this many seconds whatever happens
+BANNER_EVERY = 250  # milliseconds between two looks at the banner's file
+BANNER_ICON = 40  # the Windows apps icon in the banner
+
+EXIT_YES = 0  # Run, Try again
+EXIT_NO = 1  # Cancel, Close
+EXIT_DELETE = 3  # Delete all, confirmed
+# the question's buttons, left to right: (label, style class, exit status); the action is the main (blue) one and the default
+ASK_BUTTONS = (("Cancel", None, EXIT_NO), ("Run", "suggested-action", EXIT_YES))
+ASK_DEFAULT = "Run"
+
+
+# ---- the model: no GTK in it ----
+def parse_progress(line):
+    """A progress line "N TEXT" as (fraction or None, text): N is 0-100 (clamped); without a number the bar pulses (None)."""
+    line = line.rstrip("\r\n")
+    head, _, rest = line.partition(" ")
+    try:
+        n = int(head)
+    except ValueError:
+        return None, line.strip()[:CUT]
+    return max(0, min(100, n)) / 100.0, rest.strip()[:CUT]
+
+
+def file_parts(path):
+    """The name and the folder shown for FILE: the absolute path split at its last slash (the root folder is "/")."""
+    p = os.path.abspath(path)
+    folder, name = os.path.split(p)
+    return name, folder or "/"
+
+
+def banner_text(name):
+    """The banner's line: "Opening NAME..." (the name cut in the middle when it is very long)."""
+    name = " ".join(name.split()) or "the program"
+    if len(name) > 60:
+        name = name[:40] + "..." + name[-17:]
+    return "Opening %s..." % name
+
+
+def banner_over(file_there, seconds, was_front, front):
+    """Whether the banner closes now: its file is gone, the time is up, or another window came to the front after it was in
+    front."""
+    return not file_there or seconds >= BANNER_CAP or (was_front and not front)
+
+
+def tilde(path, home=None):
+    """PATH with the home folder written as ~."""
+    home = (os.environ.get("HOME", "") if home is None else home).rstrip("/")
+    if home and (path == home or path.startswith(home + "/")):
+        return "~" + path[len(home):]
+    return path
+
+
+def selftest():
+    def eq(a, b, what):
+        if a != b:
+            print(f"selftest FAILED: {what}: {a!r} != {b!r}", file=sys.stderr)
+            sys.exit(1)
+    eq(parse_progress("40 Copying files\n"), (0.4, "Copying files"), "percent and text")
+    eq(parse_progress("0"), (0.0, ""), "no text")
+    eq(parse_progress("250 too far"), (1.0, "too far"), "clamped up")
+    eq(parse_progress("-5 back"), (0.0, "back"), "clamped down")
+    eq(parse_progress("Updating the Windows folder"), (None, "Updating the Windows folder"), "no number pulses")
+    eq(parse_progress("  "), (None, ""), "blank")
+    eq(len(parse_progress("1 " + "x" * 1000)[1]), CUT, "long text cut")
+    eq(file_parts("/home/u/Downloads/npp.8.9.9.1.Installer.x64.exe"), ("npp.8.9.9.1.Installer.x64.exe", "/home/u/Downloads"), "split")
+    eq(file_parts("/setup.exe"), ("setup.exe", "/"), "root folder")
+    eq([(t, c) for t, c, _ in ASK_BUTTONS], [("Cancel", None), ("Run", "suggested-action")], "the action is the main button")
+    eq({t: code for t, _, code in ASK_BUTTONS}, {"Cancel": EXIT_NO, "Run": EXIT_YES}, "the answers' exit statuses")
+    eq(ASK_DEFAULT, "Run", "Enter runs")
+    eq(file_parts("/home/u/My Games/a b%c'd.exe"), ("a b%c'd.exe", "/home/u/My Games"), "spaces and signs")
+    eq(tilde("/home/u/Downloads", "/home/u"), "~/Downloads", "home as ~")
+    eq(tilde("/home/u", "/home/u/"), "~", "home itself")
+    eq(tilde("/home/user2/x", "/home/u"), "/home/user2/x", "another home")
+    eq(tilde("/srv", ""), "/srv", "no home")
+    eq(banner_text("npp.8.9.9.1.Installer.x64.exe"), "Opening npp.8.9.9.1.Installer.x64.exe...", "banner line")
+    eq(banner_text("  Notepad++ \n"), "Opening Notepad++...", "banner line: spaces")
+    eq(banner_text(""), "Opening the program...", "banner line: no name")
+    eq(len(banner_text("x" * 200)), len("Opening ...") + 60, "banner line: a long name cut")
+    eq(banner_over(True, 3, False, False), False, "banner stays: never in front yet")
+    eq(banner_over(True, 3, False, True), False, "banner stays: in front")
+    eq(banner_over(True, 3, True, False), True, "banner closes: another window in front")
+    eq(banner_over(False, 3, False, True), True, "banner closes: its file is gone")
+    eq(banner_over(True, BANNER_CAP, False, True), True, "banner closes: time is up")
+    print("selftest ok")
+
+
+# ---- the view ----
+# the window's own CSS: sizes only, after the shared style sheet of Kestrel's windows
+CSS = """
+.kestrel-touch { min-height: 0; padding-top: 0; padding-bottom: 0; }
+.kestrel-banner { padding: 16px 20px; border: 1px solid alpha(currentColor, 0.25); }
+"""
+
+
+def load_look():
+    """The desktop theme's look (kestrel-gtk-theme.py): the bundle's copy in share/ (in a checkout the guest tools'
+    guest/tools/lib); None when it cannot be read."""
+    import importlib.machinery
+    import importlib.util
+    sys.dont_write_bytecode = True  # nothing is written beside the helpers
+    for path in (os.path.join(HERE, "..", "share", "kestrel-gtk-theme.py"),
+                 os.path.join(HERE, "..", "tools", "lib", "kestrel-gtk-theme.py")):
+        if not os.path.isfile(path):
+            continue
+        try:
+            loader = importlib.machinery.SourceFileLoader("kestrel_gtk_theme", path)
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+        except Exception as e:  # the window still opens, in GTK's own colours
+            print("kestrel-windows-setup: the theme's look could not be read: %s" % e, file=sys.stderr)
+            return None
+    return None
+
+
+def usage():
+    print("usage: kestrel-windows-setup progress [TITLE] | error [DETAIL] | ask FILE | banner NAME FILE | --selftest",
+          file=sys.stderr)
+    return 2
+
+
+def drain_stdin():
+    """No window can be shown: read the input to its end so the writer does not fail."""
+    try:
+        while os.read(0, 65536):
+            pass
+    except OSError:
+        pass
+
+
+def main(argv):
+    if argv[:1] == ["--selftest"]:
+        selftest()
+        return 0
+    if not argv or argv[0] not in ("progress", "error", "ask", "banner"):
+        return usage()
+    mode, args = argv[0], argv[1:]
+    if mode == "ask" and len(args) != 1:
+        return usage()
+    if mode == "banner" and len(args) != 2:
+        return usage()
+    if mode in ("progress", "error") and len(args) > 1:
+        return usage()
+
+    # GTK's cairo renderer: its GL renderers garble glyphs and leave checkered tiles on Kestrel's GPU
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+        ok = Gtk.init_check() is not False and Gdk.Display.get_default() is not None
+    except (ImportError, ValueError):
+        ok = False
+    if not ok:
+        print("kestrel-windows-setup: there is no display to open the window on", file=sys.stderr)
+        if mode == "progress":
+            drain_stdin()
+            return 0
+        return 0 if mode == "banner" else EXIT_NO
+
+    def label(text="", **kw):
+        """A plain-text label that wraps (also inside a long word, such as a file name)."""
+        lab = Gtk.Label(label=text, use_markup=False, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                        width_chars=24, max_width_chars=48, **kw)
+        return lab
+
+    def dim(lab):
+        lab.add_css_class("dim-label")
+        return lab
+
+    def bold(lab, scale=1.0):
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+        if scale != 1.0:
+            attrs.insert(Pango.attr_scale_new(scale))
+        lab.set_attributes(attrs)
+        return lab
+
+    def button(text, cls=None, wrap=False):
+        """A button of TOUCH px. Its label keeps its natural width (a row of short buttons never squeezes a word); a
+        full-width button in a column (wrap=True) may break its label between words only."""
+        b = Gtk.Button()
+        lab = Gtk.Label(label=text, use_markup=False, justify=Gtk.Justification.CENTER)
+        if wrap:
+            lab.set_wrap(True)
+            lab.set_wrap_mode(Pango.WrapMode.WORD)
+        b.set_child(lab)
+        b.add_css_class("kestrel-touch")
+        b.set_size_request(-1 if wrap else MIN_BUTTON_WIDTH, TOUCH)
+        if cls:
+            b.add_css_class(cls)
+        return b
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="app.kestrel.WindowsSetup", flags=Gio.ApplicationFlags.NON_UNIQUE)
+            self.code = EXIT_NO if mode != "progress" else 0
+            self.win = None
+            self.page = None
+            self.buf = b""
+            self.pulsing = 0
+
+        def do_activate(self):
+            if self.win is not None:
+                return
+            # the desktop theme's colours and the sizes of Kestrel's GTK 4 windows, reloaded when the theme changes
+            display = Gdk.Display.get_default()
+            look = load_look()
+            self.live = None
+            if look is not None:
+                try:
+                    self.live = look.Live(Gtk, Gio, GLib, display, extra=CSS)
+                except Exception as e:  # GTK's own colours, with the window's own sizes
+                    print("kestrel-windows-setup: the theme's look could not be loaded: %s" % e, file=sys.stderr)
+            if self.live is None:
+                css = Gtk.CssProvider()
+                css.load_from_data(CSS.encode())
+                Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.win = Gtk.ApplicationWindow(application=self, resizable=False)
+            if mode == "banner":
+                self.win.set_decorated(False)  # (no title bar: a notice, not a dialog)
+            else:
+                # a small window: its title bar has the close button only (nothing to minimise or maximise)
+                bar = Gtk.HeaderBar()
+                bar.set_decoration_layout(":close")
+                self.win.set_titlebar(bar)
+            self.win.set_default_size(420, -1)
+            ctl = Gtk.ShortcutController()
+            ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"), Gtk.CallbackAction.new(self.escape)))
+            self.win.add_controller(ctl)
+            self.win.connect("close-request", self.on_close_request)
+            getattr(self, "build_" + mode)()
+            self.win.present()
+
+        def box(self):
+            b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(b, "set_margin_" + side)(18)
+            return b
+
+        def finish(self, code):
+            self.code = code
+            self.quit()
+
+        def escape(self, *a):
+            if mode == "banner":
+                self.finish(0)
+            elif mode == "progress":
+                self.win.set_visible(False)
+            elif self.page == "confirm":
+                self.show_error()
+            else:
+                self.finish(EXIT_NO)
+            return True
+
+        def on_close_request(self, win):
+            if mode == "banner":
+                self.finish(0)
+                return True
+            if mode == "progress":
+                win.set_visible(False)  # input is still read to its end; the app ends with it
+                return True
+            self.finish(EXIT_NO)
+            return True
+
+        # progress
+        def build_progress(self):
+            title = (args[0] if args and args[0].strip() else SETUP_TITLE)[:CUT]
+            self.win.set_title(title)  # (its close button hides it; the work goes on)
+            b = self.box()
+            b.append(bold(label(title), 1.15))
+            self.bar = Gtk.ProgressBar()
+            self.bar.set_size_request(-1, 12)
+            b.append(self.bar)
+            self.text = dim(label(""))
+            self.text.set_visible(False)
+            b.append(self.text)
+            self.win.set_child(b)
+            self.hold()  # the window may be hidden; the app lives until the end of input
+            GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                              self.on_input)
+
+        def on_input(self, fd, cond):
+            try:
+                data = os.read(0, 65536)
+            except OSError:
+                data = b""
+            if not data:
+                if self.buf:
+                    self.show_line(self.buf)
+                self.release()
+                self.quit()
+                return False
+            self.buf += data
+            *lines, self.buf = self.buf.split(b"\n")
+            if lines:
+                self.show_line(lines[-1])
+            if len(self.buf) > 65536:
+                self.buf = b""
+            return True
+
+        def show_line(self, raw):
+            frac, text = parse_progress(raw.decode("utf-8", "replace"))
+            if frac is None:
+                self.bar.pulse()
+                if not self.pulsing:
+                    self.pulsing = GLib.timeout_add(200, self.pulse)
+            else:
+                if self.pulsing:
+                    GLib.source_remove(self.pulsing)
+                    self.pulsing = 0
+                self.bar.set_fraction(frac)
+            self.text.set_text(text)
+            self.text.set_visible(bool(text))
+
+        def pulse(self):
+            self.bar.pulse()
+            return True
+
+        # banner
+        def build_banner(self):
+            name, self.banner_file = args
+            text = banner_text(name)
+            self.win.set_title(text)
+            self.win.set_default_size(-1, -1)
+            frame = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            frame.add_css_class("kestrel-banner")
+            for side in ("start", "end"):
+                getattr(frame, "set_margin_" + side)(0)
+            icon = next((p for p in (os.path.join(HERE, "..", "share", "app.kestrel.WindowsApps.svg"),
+                                     os.path.join(HERE, "app.kestrel.WindowsApps.svg")) if os.path.isfile(p)), None)
+            if icon is not None:
+                try:
+                    pic = Gtk.Image.new_from_paintable(Gdk.Texture.new_from_filename(icon))
+                    pic.set_pixel_size(BANNER_ICON)
+                    frame.append(pic)
+                except GLib.Error:
+                    pass
+            line = bold(Gtk.Label(label=text, use_markup=False, xalign=0, hexpand=True, valign=Gtk.Align.CENTER,
+                                  ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=48, width_chars=20))
+            line.set_name("banner-line")
+            frame.append(line)
+            spin = Gtk.Spinner(spinning=True, valign=Gtk.Align.CENTER)
+            spin.set_size_request(20, 20)
+            frame.append(spin)
+            self.win.set_child(frame)
+            self.banner_since = GLib.get_monotonic_time()
+            self.banner_front = False
+            self.win.connect("notify::is-active", lambda *a: self.banner_look())
+            GLib.timeout_add(BANNER_EVERY, self.banner_look)
+
+        def banner_look(self):
+            """Closes the banner when its time is over (banner_over); a timer and the window's front state call it."""
+            front = self.win.is_active()
+            seconds = (GLib.get_monotonic_time() - self.banner_since) / 1e6
+            if banner_over(os.path.exists(self.banner_file), seconds, self.banner_front, front):
+                self.finish(0)
+                return False
+            self.banner_front = self.banner_front or front
+            return True
+
+        # error
+        def build_error(self):
+            self.win.set_title(TITLE)
+            self.show_error()
+
+        def show_error(self):
+            self.page = "error"
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            b = self.box()
+            b.set_margin_bottom(10)
+            b.append(bold(label(ERROR_TITLE), 1.15))
+            b.append(dim(label(ERROR_BODY)))
+            if args and args[0].strip():
+                b.append(dim(label(args[0].strip()[:CUT])))
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+            row.set_margin_top(6)
+            close = button("Close")
+            close.connect("clicked", lambda *_: self.finish(EXIT_NO))
+            again = button("Try again", "suggested-action")
+            again.connect("clicked", lambda *_: self.finish(EXIT_YES))
+            row.append(close)
+            row.append(again)
+            b.append(row)
+            outer.append(b)
+            # the last resort, quiet and apart from the two answers above, under a line (it asks once more)
+            outer.append(Gtk.Separator())
+            delete = button(DELETE_LABEL + "...", "kestrel-quiet-danger", wrap=True)
+            delete.set_halign(Gtk.Align.START)
+            for side in ("start", "end"):
+                getattr(delete, "set_margin_" + side)(18)
+            delete.set_margin_top(10)
+            delete.set_margin_bottom(16)
+            delete.connect("clicked", lambda *_: self.show_confirm())
+            outer.append(delete)
+            self.win.set_child(outer)
+            again.grab_focus()
+
+        def show_confirm(self):
+            self.page = "confirm"
+            b = self.box()
+            b.append(bold(label(DELETE_LABEL + "?"), 1.15))
+            b.append(dim(label(DELETE_QUESTION)))
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+            row.set_margin_top(6)
+            cancel = button("Cancel")
+            cancel.connect("clicked", lambda *_: self.show_error())
+            delete = button("Delete all", "destructive-action")
+            delete.connect("clicked", lambda *_: self.finish(EXIT_DELETE))
+            row.append(cancel)
+            row.append(delete)
+            b.append(row)
+            self.win.set_child(b)
+            cancel.grab_focus()
+
+        # ask
+        def build_ask(self):
+            self.win.set_title(TITLE)
+            name, folder = file_parts(args[0])
+            b = self.box()
+            b.set_spacing(6)
+            b.append(bold(label(ASK_TITLE), 1.15))
+            b.append(bold(label(name)))
+            b.append(dim(label("in " + tilde(folder))))
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+            row.set_margin_top(18)
+            made = {}
+            for text, cls, code in ASK_BUTTONS:
+                made[text] = button(text, cls)
+                made[text].connect("clicked", lambda *_, c=code: self.finish(c))
+                row.append(made[text])
+            b.append(row)
+            self.win.set_child(b)
+            self.win.set_default_widget(made[ASK_DEFAULT])  # Enter: Run; Escape and the close button: Cancel
+            made[ASK_DEFAULT].grab_focus()
+
+    app = App()
+    app.run([sys.argv[0]])
+    return app.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

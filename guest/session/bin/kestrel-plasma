@@ -195,14 +195,19 @@ if [ "$helper" = on ]; then
 else
     kwriteconfig6 --file kwinrc --group Plugins --key kestrel-helperEnabled false
 fi
+# --- menu cache
 # Plasma keeps its application menu in the ksycoca6 cache and rebuilds it only when a menu folder looks newer than the
 # cache. The bundle's folders (handlers/applications) are read-only with a fixed 1969 mtime, so a system that ran Plasma
 # before a bundle update never sees the bundle's new launchers (Install apps). The cache is rebuilt once per bundle
 # change: the bundle's file list checksum is recorded after a good rebuild, and a start with the same bundle skips it.
+# The rebuild reads the menu Plasma reads: startplasma sets XDG_MENU_PREFIX=plasma- for the session, and the distributions
+# ship only plasma-applications.menu, so without the prefix kbuildsycoca6 finds no menu and writes a cache without a
+# single application (an empty application menu, and no app to open any file with, until the next bundle change).
 tid=$(cksum < /opt/kestrel/tools/MANIFEST 2>/dev/null | cut -d' ' -f1,2)
 tmark="$HOME/.config/kestrel/plasma-tools-menu"
 if [ -n "$tid" ] && [ "$(cat "$tmark" 2>/dev/null)" != "$tid" ] && command -v kbuildsycoca6 >/dev/null 2>&1; then
-    kbuildsycoca6 --noincremental >/dev/null 2>&1 &&
+    XDG_MENU_PREFIX=${XDG_MENU_PREFIX:-plasma-} kbuildsycoca6 --noincremental >/dev/null 2>&1 &&
         { mkdir -p "${tmark%/*}" && echo "$tid" > "$tmark"; } || echo "kestrel-plasma: kbuildsycoca6 failed" >&2
 fi
+# --- end menu cache
 exec startplasma-wayland

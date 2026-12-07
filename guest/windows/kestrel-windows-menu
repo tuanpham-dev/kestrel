@@ -1,0 +1,1026 @@
+#!/usr/bin/python3
+# Keeps the desktop's menu in step with the Windows Start menu of the user's Windows folder.
+#
+#   kestrel-windows-menu sync          after a program or installer ends (kestrel-wine) and from the manager
+#   kestrel-windows-menu watch [SECONDS]   after an installer or uninstaller ends: an installer that starts another process
+#                                      and exits (an uninstaller that runs from a temporary copy of itself) changes the Start
+#                                      menu after kestrel-wine's sync. Every 2 s while a Windows program of this folder runs
+#                                      (at most SECONDS, default 1800), a change of the Start menu or of Wine's entries is
+#                                      synced; one more sync when none runs. One watcher at a time (a second one exits).
+#   kestrel-windows-menu list          the programs, for the manager (format below)
+#   kestrel-windows-menu forget HASH   drops a program opened from a file (recent.tsv) and its options
+#   kestrel-windows-menu read-link FILE   prints what a Windows shortcut (.lnk) names: target, arguments, working folder,
+#                                         icon location, one per line (for tests and for looking at a shortcut by hand)
+#
+# Wine's menu builder writes an entry per Start-menu shortcut under ~/.local/share/applications/wine/ (icons under
+# ~/.local/share/icons/hicolor/). Those entries start the shortcut through Wine directly, around Kestrel's launcher, so
+# sync hides them (NoDisplay=true; they stay so Wine can update them) and writes for each one whose shortcut names an
+# existing .exe:
+#   ~/.local/share/applications/kestrel-windows-HASH.desktop   Exec=/opt/kestrel-windows/bin/kestrel-wine run HASH,
+#       TryExec=/opt/kestrel-windows/bin/kestrel-wine (hidden while the bundle is removed), Categories=X-Kestrel-Windows;
+#       (the "Windows apps" submenu of kestrel-windows.menu), StartupWMClass = the lower-cased .exe name (the app id Wine's
+#       Wayland driver sets), X-Kestrel-Windows-Key = the program key
+#   ~/.local/share/applications/EXE.desktop (EXE = the lower-cased .exe name), NoDisplay=true, X-Kestrel-Windows-Alias=HASH:
+#       XFCE's task list finds a window's icon only by "<app id>.desktop". Of two programs with one .exe name, the one whose
+#       Wine entry is newest owns it. A file of that name without the X-Kestrel-Windows-Alias line is never touched.
+#   ~/.config/kestrel/windows/programs.tsv   HASH, key, Windows path, arguments, name, icon (tab separated, one per program)
+# The program key is the program's full Windows path, lower-cased ("c:\program files\7-zip\7zfm.exe"), and HASH the first 16
+# hex digits of the key's sha256 (UTF-8): only letters and digits reach an Exec line, so no launcher's quoting can change it;
+# kestrel-wine run HASH finds the path and arguments in programs.tsv. Entries of programs that are gone are deleted. This
+# Windows folder's file associations (wine-extension-*.desktop, and the x-wine-extension-* MIME packages no other folder's
+# association uses) are deleted too: they are switched off in the Windows folder, this is the second guard. So are the menu
+# files Wine writes beside its entries (~/.config/menus/applications-merged/wine-*.menu: a "Wine" submenu on XFCE) whose
+# entries are this folder's or gone; a file of that name whose content is not Wine's kind is kept. Files of other Wine
+# folders (a ~/.wine) stay. Uninstallers and help links get no entry.
+# Wine's menu builder also writes a .desktop file into the Windows user's Desktop folder (drive_c/users/NAME/Desktop) for each
+# desktop shortcut, the user's or Public's; an uninstaller deletes the shortcut but never that file. sync deletes such a
+# file when it is Wine's kind (only the keys Wine writes, Exec through this folder's WINEPREFIX and wine) and the shortcut it
+# stands for is gone: the .lnk its Exec names, else the .lnk of the same name beside it.
+# A program whose name is the name of a Linux app of the system (a visible desktop entry of ~/.local/share/applications or
+# XDG_DATA_DIRS that is not Kestrel's or Wine's) is called "NAME (Windows)" in the menu, so the two can be told apart.
+#
+# list prints one line per program, tab separated: "installed HASH KEY PATH ARGUMENTS NAME ICON" for the lines of
+# programs.tsv, then "file HASH KEY PATH FILENAME" for those of recent.tsv (programs opened from files).
+#
+# Python 3, standard library only. The shortcut reader follows the published Shell Link (.LNK) binary file format; when the
+# link info has only an 8-bit path that lost letters, the long names of the item id list's file system items give the path.
+
+import fcntl
+import fnmatch
+import hashlib
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+KESTREL_WINE = "/opt/kestrel-windows/bin/kestrel-wine"
+CATEGORY = "X-Kestrel-Windows"
+PREFIX = "kestrel-windows-"
+KEY_FIELD = "X-Kestrel-Windows-Key"
+ALIAS_FIELD = "X-Kestrel-Windows-Alias"
+SKIP = ("unins*", "uninstall*", "*.chm", "*.url", "*.txt")  # uninstallers and help links: no entry
+RECENT_MAX = 30
+
+
+def log(msg):
+    print("kestrel-windows-menu: " + msg, file=sys.stderr)
+
+
+# ---- places ----
+class Places:
+    def __init__(self, home, prefix=None):
+        self.home = home
+        self.share = os.path.join(home, ".local", "share")
+        self.apps = os.path.join(self.share, "applications")
+        self.wine_apps = os.path.join(self.apps, "wine")
+        self.mime = os.path.join(self.share, "mime")
+        self.merged = os.path.join(home, ".config", "menus", "applications-merged")
+        self.conf = os.path.join(home, ".config", "kestrel", "windows")
+        self.prefix = prefix or os.path.join(self.share, "kestrel", "windows")
+        self.programs = os.path.join(self.conf, "programs.tsv")
+        self.recent = os.path.join(self.conf, "recent.tsv")
+        self.options = os.path.join(self.conf, "options.tsv")
+        self.lock = os.path.join(self.conf, "lock")  # kestrel-wine's lock: recent.tsv and options.tsv change under it
+        self.menu_lock = os.path.join(self.conf, "menu.lock")  # one sync at a time
+        self.watch_lock = os.path.join(self.conf, "watch.lock")  # one watcher at a time
+        data = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+        self.data_dirs = [self.share] + [d for d in data.split(":") if d and os.path.isabs(d)]
+
+
+def program_key(windows_path):
+    """The key options, the Enlarged value and the launcher name a program by: its full Windows path, lower-cased."""
+    return windows_path.lower()
+
+
+def key_hash(key):
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def exe_name(windows_path):
+    return windows_path.replace("/", "\\").rsplit("\\", 1)[-1]
+
+
+def clean(text):
+    """A value for a tab-separated line or a desktop file: control characters become spaces."""
+    return "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in text).strip()
+
+
+# ---- the Shell Link (.lnk) reader ----
+LINK_CLSID = bytes.fromhex("0114020000000000c000000000000046")
+HAS_ID_LIST, HAS_LINK_INFO, HAS_NAME, HAS_RELATIVE_PATH = 0x1, 0x2, 0x4, 0x8
+HAS_WORKING_DIR, HAS_ARGUMENTS, HAS_ICON_LOCATION, IS_UNICODE = 0x10, 0x20, 0x40, 0x80
+FORCE_NO_LINK_INFO = 0x100
+VOLUME_ID_AND_LOCAL_BASE_PATH = 0x1
+ANSI = "cp1252"
+
+
+class LinkError(Exception):
+    pass
+
+
+def _cstr(data, off, wide):
+    """A NUL-terminated string at off: 8-bit (Windows-1252) or UTF-16LE."""
+    if off <= 0 or off >= len(data):
+        raise LinkError("string offset out of range")
+    if wide:
+        end = off
+        while end + 1 < len(data) and data[end:end + 2] != b"\0\0":
+            end += 2
+        if end + 1 >= len(data):
+            raise LinkError("unterminated string")
+        return data[off:end].decode("utf-16-le", "replace")
+    end = data.find(b"\0", off)
+    if end < 0:
+        raise LinkError("unterminated string")
+    return data[off:end].decode(ANSI, "replace")
+
+
+def _item_long_name(item):
+    """The UTF-16 long name of a file system item, from its extension block (whose offset is the item's last two bytes),
+    or None. The block: size, version, signature 0xBEEF0004 (zeros in Wine's items), times, then the name: 20 bytes in
+    (versions 3 to 6 and Wine's), 46 bytes in (version 7 and later), 18 bytes in (older)."""
+    if len(item) < 16:
+        return None
+    ext = struct.unpack_from("<H", item, len(item) - 2)[0]
+    if ext < 14 or ext + 22 > len(item) - 2:
+        return None
+    version = struct.unpack_from("<H", item, ext + 2)[0]
+    signed = item[ext + 4:ext + 8] == b"\x04\x00\xef\xbe"
+    start = ext + (46 if signed and version >= 7 else 18 if signed and version < 3 else 20)
+    end = start
+    while end + 1 < len(item) - 2 and item[end:end + 2] != b"\0\0":
+        end += 2
+    if end + 1 >= len(item) - 2 or end == start:
+        return None
+    return item[start:end].decode("utf-16-le", "replace")
+
+
+def id_list_path(ids):
+    """The Windows path an item id list names: its drive item ("C:\\") and the long names of the file system items that
+    follow; "" when it names no drive or has an item this reader does not know."""
+    pos, drive, names = 0, "", []
+    while pos + 2 <= len(ids):
+        size = struct.unpack_from("<H", ids, pos)[0]
+        if size == 0:
+            break
+        if size < 3 or pos + size > len(ids):
+            return ""
+        item = ids[pos:pos + size]
+        kind = item[2] & 0x70
+        if kind == 0x10:
+            pass  # the root (My Computer)
+        elif kind == 0x20:
+            end = item.find(b"\0", 3)
+            drive = item[3:end if end > 0 else size].decode(ANSI, "replace")
+            if len(drive) < 2 or drive[1] != ":":
+                return ""
+            names = []
+        elif kind == 0x30 and drive:
+            name = _item_long_name(item)
+            if name is None:
+                end = item.find(b"\0", 14)
+                if end < 0:
+                    return ""
+                name = item[14:end].decode(ANSI, "replace")
+            names.append(name)
+        else:
+            return ""
+        pos += size
+    if not drive:
+        return ""
+    return drive.rstrip("\\") + "\\" + "\\".join(names)
+
+
+def read_link(data):
+    """What a shortcut names: dict with target (Windows path or ""), arguments, working, icon, relative, name.
+    Raises LinkError for a file that is not a shell link or is cut short."""
+    if len(data) < 76 or struct.unpack_from("<I", data, 0)[0] != 0x4C or data[4:20] != LINK_CLSID:
+        raise LinkError("not a shell link")
+    flags = struct.unpack_from("<I", data, 20)[0]
+    pos = 76
+    id_path = ""
+    if flags & HAS_ID_LIST:
+        if pos + 2 > len(data):
+            raise LinkError("cut short in the item id list")
+        size = struct.unpack_from("<H", data, pos)[0]
+        if pos + 2 + size > len(data):
+            raise LinkError("cut short in the item id list")
+        id_path = id_list_path(data[pos + 2:pos + 2 + size])
+        pos += 2 + size
+    target = ""
+    wide_target = False
+    if flags & HAS_LINK_INFO:
+        if pos + 28 > len(data):
+            raise LinkError("cut short in the link info")
+        size, header, info_flags, _vol, base_off, _net, suffix_off = struct.unpack_from("<7I", data, pos)
+        if size < header or pos + size > len(data):
+            raise LinkError("bad link info size")
+        info = data[pos:pos + size]
+        if not flags & FORCE_NO_LINK_INFO and info_flags & VOLUME_ID_AND_LOCAL_BASE_PATH:
+            base_w = suffix_w = 0
+            if header >= 0x24:
+                base_w, suffix_w = struct.unpack_from("<2I", info, 28)
+            base = _cstr(info, base_w, True) if base_w else _cstr(info, base_off, False)
+            suffix = ""
+            if suffix_w:
+                suffix = _cstr(info, suffix_w, True)
+            elif suffix_off:
+                suffix = _cstr(info, suffix_off, False)
+            target = base + suffix
+            wide_target = bool(base_w)
+        pos += size
+    # the 8-bit path loses letters outside Windows-1252 ("?", never part of a Windows path), and Wine writes no UTF-16 path
+    # into the link info: then the item id list's long names name the target
+    if id_path and not wide_target and (not target or "?" in target):
+        target = id_path
+    wide = bool(flags & IS_UNICODE)
+    strings = {}
+    for bit, name in ((HAS_NAME, "name"), (HAS_RELATIVE_PATH, "relative"), (HAS_WORKING_DIR, "working"),
+                      (HAS_ARGUMENTS, "arguments"), (HAS_ICON_LOCATION, "icon")):
+        if not flags & bit:
+            continue
+        if pos + 2 > len(data):
+            raise LinkError("cut short in the string data")
+        count = struct.unpack_from("<H", data, pos)[0]
+        pos += 2
+        n = count * 2 if wide else count
+        if pos + n > len(data):
+            raise LinkError("cut short in the string data")
+        raw = data[pos:pos + n]
+        # Wine counts the terminating NUL in some of these strings
+        strings[name] = (raw.decode("utf-16-le", "replace") if wide else raw.decode(ANSI, "replace")).rstrip("\0")
+        pos += n
+    return {"target": target, "arguments": strings.get("arguments", ""), "working": strings.get("working", ""),
+            "icon": strings.get("icon", ""), "relative": strings.get("relative", ""), "name": strings.get("name", "")}
+
+
+# ---- Windows paths in the Windows folder ----
+def unix_path(places, windows_path):
+    """The file a Windows path names in this Windows folder (drive letters through dosdevices; c: also drive_c), with each
+    part matched without regard to case as Windows does; None when it does not exist."""
+    p = windows_path.replace("/", "\\")
+    if len(p) < 3 or p[1] != ":" or p[2] != "\\" or not p[0].isalpha():
+        return None
+    drive = p[0].lower()
+    roots = [os.path.join(places.prefix, "dosdevices", drive + ":")]
+    if drive == "c":
+        roots.append(os.path.join(places.prefix, "drive_c"))
+    parts = [x for x in p[3:].split("\\") if x not in ("", ".")]
+    if ".." in parts:
+        return None
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        cur = root
+        for part in parts:
+            nxt = os.path.join(cur, part)
+            if not os.path.lexists(nxt):
+                try:
+                    match = [n for n in os.listdir(cur) if n.lower() == part.lower()]
+                except OSError:
+                    match = []
+                if not match:
+                    cur = None
+                    break
+                nxt = os.path.join(cur, sorted(match)[0])
+            cur = nxt
+        if cur is not None and os.path.exists(cur):
+            return cur
+    return None
+
+
+def windows_dir(windows_path):
+    return windows_path.replace("/", "\\").rsplit("\\", 1)[0]
+
+
+def join_windows(folder, rel):
+    parts = folder.split("\\")
+    for x in rel.replace("/", "\\").split("\\"):
+        if x in ("", "."):
+            continue
+        if x == "..":
+            if len(parts) > 1:
+                parts.pop()
+        else:
+            parts.append(x)
+    return "\\".join(parts)
+
+
+# ---- desktop files ----
+def unescape_value(v):
+    """A desktop file string value: \\s \\n \\t \\r \\\\ decoded."""
+    out = []
+    i = 0
+    while i < len(v):
+        c = v[i]
+        if c == "\\" and i + 1 < len(v):
+            out.append({"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(v[i + 1], "\\" + v[i + 1]))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def escape_value(v):
+    return clean(v).replace("\\", "\\\\")
+
+
+def split_exec(cmd):
+    """An Exec value (already value-decoded) split into arguments: double quotes group, a backslash escapes the next
+    character inside quotes (\\" \\` \\$ \\\\) and outside them."""
+    args, cur, have, quote = [], [], False, False
+    i = 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote:
+            if c == "\\" and i + 1 < len(cmd) and cmd[i + 1] in '"`$\\':
+                cur.append(cmd[i + 1])
+                i += 1
+            elif c == '"':
+                quote = False
+            else:
+                cur.append(c)
+        elif c == '"':
+            quote, have = True, True
+        elif c == "\\" and i + 1 < len(cmd):
+            cur.append(cmd[i + 1])
+            have = True
+            i += 1
+        elif c in " \t":
+            if have or cur:
+                args.append("".join(cur))
+            cur, have = [], False
+        else:
+            cur.append(c)
+            have = True
+        i += 1
+    if have or cur:
+        args.append("".join(cur))
+    return args
+
+
+def read_desktop(path):
+    """The [Desktop Entry] group as an ordered list of (key, raw value), or None when unreadable."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(256 * 1024)
+    except OSError:
+        return None
+    group, out = None, []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            group = s
+            continue
+        if group == "[Desktop Entry]" and "=" in line and not s.startswith("#"):
+            k, _, v = line.partition("=")
+            out.append((k.strip(), v.strip()))
+    return out
+
+
+def value(entry, key):
+    for k, v in entry:
+        if k == key:
+            return v
+    return None
+
+
+def write_atomic(path, text):
+    """Writes text to path through a temporary file renamed over it; unchanged content is not written again."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp-%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    return True
+
+
+def hide_wine_entry(path):
+    """Wine's own entry, with NoDisplay=true in its [Desktop Entry] group (other lines kept as they are)."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    out, group, done = [], None, False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("["):
+            if group == "[Desktop Entry]" and not done:
+                out.append("NoDisplay=true")
+                done = True
+            group = s
+        elif group == "[Desktop Entry]" and s.split("=", 1)[0].strip() == "NoDisplay":
+            if not done:
+                out.append("NoDisplay=true")
+                done = True
+            continue
+        out.append(line)
+    if group == "[Desktop Entry]" and not done:
+        out.append("NoDisplay=true")
+    text = "\n".join(out) + "\n"
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    tmp = path + ".tmp-%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    return True
+
+
+WINDOWS_SUFFIX = " (Windows)"
+
+
+def linux_app_names(places):
+    """The names (case-folded) of the Linux apps the menu shows: visible desktop entries of the data folders' applications/,
+    except Kestrel's entries of Windows programs and Wine's own."""
+    names = set()
+    for data in places.data_dirs:
+        top = os.path.join(data, "applications")
+        for d, dirs, files in os.walk(top):
+            if os.path.realpath(d) == os.path.realpath(places.wine_apps):
+                dirs[:] = []
+                continue
+            dirs.sort()
+            for f in files:
+                if not f.endswith(".desktop"):
+                    continue
+                entry = read_desktop(os.path.join(d, f)) or []
+                exec_ = value(entry, "Exec") or ""
+                if (value(entry, KEY_FIELD) is not None or value(entry, ALIAS_FIELD) is not None or KESTREL_WINE in exec_
+                        or entry_prefix(entry) is not None or value(entry, "Type") not in (None, "Application")
+                        or (value(entry, "NoDisplay") or "").lower() == "true"
+                        or (value(entry, "Hidden") or "").lower() == "true"):
+                    continue
+                name = unescape_value(value(entry, "Name") or "").strip()
+                if name:
+                    names.add(name.casefold())
+    return names
+
+
+def entry_text(name, icon, hash_, key, exe, comment=None, alias=False):
+    lines = ["[Desktop Entry]", "Type=Application", "Name=" + escape_value(name)]
+    if comment:
+        lines.append("Comment=" + escape_value(comment))
+    if icon:
+        lines.append("Icon=" + escape_value(icon))
+    lines += ["Exec=%s run %s" % (KESTREL_WINE, hash_), "TryExec=" + KESTREL_WINE, "StartupWMClass=" + escape_value(exe)]
+    if alias:
+        lines += ["NoDisplay=true", ALIAS_FIELD + "=" + hash_]
+    else:
+        lines += ["Categories=%s;" % CATEGORY, "StartupNotify=true", KEY_FIELD + "=" + escape_value(key)]
+    return "\n".join(lines) + "\n"
+
+
+# ---- reading Wine's entries ----
+def entry_prefix(entry):
+    """The WINEPREFIX a Wine-made desktop entry starts its program in, or None."""
+    exec_ = value(entry, "Exec")
+    if not exec_:
+        return None
+    prefix = None
+    for a in split_exec(unescape_value(exec_)):
+        if a.startswith("WINEPREFIX="):
+            prefix = a[len("WINEPREFIX="):].replace("%%", "%")
+    return prefix
+
+
+def is_mine(places, prefix):
+    """Whether a WINEPREFIX is this Windows folder."""
+    return prefix is not None and os.path.realpath(prefix) == os.path.realpath(places.prefix)
+
+
+def link_of_entry(places, entry):
+    """The shortcut a Wine entry starts, as a Unix path, or None (an entry of another Windows folder is None as well)."""
+    exec_ = value(entry, "Exec")
+    if not exec_ or not is_mine(places, entry_prefix(entry)):
+        return None
+    args = [a.replace("%%", "%") for a in split_exec(unescape_value(exec_))]
+    links = [a for a in args if a.lower().endswith(".lnk")]
+    if not links:
+        return None
+    lnk = links[-1]
+    return lnk if lnk.startswith("/") else unix_path(places, lnk)
+
+
+def skipped(name, target):
+    base = exe_name(target).lower()
+    n = name.lower()
+    return any(fnmatch.fnmatchcase(base, p) or fnmatch.fnmatchcase(n, p) for p in SKIP)
+
+
+def wine_entries(places):
+    """Wine's entries (relative path, absolute path), sorted."""
+    out = []
+    for d, dirs, files in os.walk(places.wine_apps):
+        dirs.sort()
+        for f in sorted(files):
+            if f.endswith(".desktop"):
+                p = os.path.join(d, f)
+                out.append((os.path.relpath(p, places.wine_apps), p))
+    return out
+
+
+def scan(places):
+    """The programs of Wine's entries: list of dicts (hash, key, path, arguments, name, icon, comment, exe, mtime, entry).
+    Hides each Wine entry of this Windows folder, keeping its time (the time tells which program owns an .exe name's
+    alias). Of two shortcuts to one program, the one without arguments gives name and arguments, else the first by its
+    entry's path (the same choice on every sync)."""
+    progs = {}
+    for rel, path in wine_entries(places):
+        entry = read_desktop(path)
+        if entry is None:
+            log("%s: cannot be read" % rel)
+            continue
+        lnk = link_of_entry(places, entry)
+        if lnk is None:
+            continue  # not ours: another Windows folder's entry, or no shortcut in it
+        try:
+            st = os.stat(path)
+            mtime = st.st_mtime
+        except OSError:
+            st, mtime = None, 0
+        if hide_wine_entry(path) and st is not None:
+            try:
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except OSError:
+                pass
+        name = clean(unescape_value(value(entry, "Name") or os.path.splitext(os.path.basename(rel))[0]))
+        try:
+            with open(lnk, "rb") as f:
+                link = read_link(f.read(1024 * 1024))
+        except (OSError, LinkError) as e:
+            log("%s: the shortcut cannot be read (%s)" % (rel, e))
+            continue
+        target = link["target"]
+        if not target and link["relative"]:
+            target = join_windows(windows_dir(windows_path_of(places, lnk)), link["relative"])
+        target = clean(target)
+        if skipped(name, target or link["name"]):
+            continue
+        if "?" in target:
+            # never part of a Windows path: an 8-bit path that lost letters, and no item id list to read them from
+            log("%s: the shortcut's path has characters that cannot be read back (%s)" % (rel, target))
+            continue
+        if not target.lower().endswith(".exe") or unix_path(places, target) is None or \
+                not os.path.isfile(unix_path(places, target)):
+            log("%s: the shortcut names no existing .exe (%s)" % (rel, target or "no target"))
+            continue
+        key = program_key(target)
+        h = key_hash(key)
+        p = {"hash": h, "key": key, "path": target, "arguments": clean(link["arguments"]), "name": name,
+             "icon": clean(unescape_value(value(entry, "Icon") or "")),
+             "comment": clean(unescape_value(value(entry, "Comment") or "")), "exe": exe_name(target).lower(),
+             "mtime": mtime, "entry": rel}
+        old = progs.get(h)
+        if old is None or (p["arguments"] != "", p["entry"]) < (old["arguments"] != "", old["entry"]):
+            progs[h] = p
+    return sorted(progs.values(), key=lambda p: (p["name"].lower(), p["hash"]))
+
+
+def windows_path_of(places, unix):
+    """A Unix path inside drive_c as a C: path (for a shortcut's relative path)."""
+    rel = os.path.relpath(os.path.realpath(unix), os.path.realpath(os.path.join(places.prefix, "drive_c")))
+    return "C:\\" + rel.replace("/", "\\")
+
+
+# ---- sync ----
+def read_tsv(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [line.rstrip("\n").split("\t") for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def tsv(rows):
+    return "".join("\t".join(clean(x) for x in r) + "\n" for r in rows)
+
+
+def with_lock(path, wait=60):
+    """An exclusive flock on path, waiting at most wait seconds (then the work goes on without it)."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() > end:
+                log("%s is held; going on without it" % path)
+                return fd
+            time.sleep(0.2)
+
+
+def sync(places):
+    lock = with_lock(places.menu_lock)
+    try:
+        return _sync(places)
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def _sync(places):
+    changed = False
+    progs = scan(places) if os.path.isdir(places.wine_apps) else []
+    os.makedirs(places.conf, exist_ok=True)
+    write_atomic(places.programs, tsv([(p["hash"], p["key"], p["path"], p["arguments"], p["name"], p["icon"]) for p in progs]))
+    want = {}
+    linux = linux_app_names(places) if progs else set()
+    for p in progs:
+        name = p["name"] + WINDOWS_SUFFIX if p["name"].casefold() in linux else p["name"]
+        want[PREFIX + p["hash"] + ".desktop"] = entry_text(name, p["icon"], p["hash"], p["key"], p["exe"], p["comment"])
+    # the alias of each .exe name: the program whose Wine entry is newest
+    owner = {}
+    for p in progs:
+        o = owner.get(p["exe"])
+        if o is None or (p["mtime"], p["entry"]) > (o["mtime"], o["entry"]):
+            owner[p["exe"]] = p
+    aliases = {}
+    for exe, p in owner.items():
+        aliases[exe + ".desktop"] = entry_text(p["name"], p["icon"], p["hash"], p["key"], exe, alias=True)
+    try:
+        present = os.listdir(places.apps)
+    except OSError:
+        present = []
+    for f in present:
+        full = os.path.join(places.apps, f)
+        if not f.endswith(".desktop") or not os.path.isfile(full):
+            continue
+        if f.startswith(PREFIX) and f not in want:
+            entry = read_desktop(full) or []
+            if value(entry, KEY_FIELD) is not None:
+                os.unlink(full)
+                changed = True
+        elif f not in aliases and value(read_desktop(full) or [], ALIAS_FIELD) is not None:
+            os.unlink(full)
+            changed = True
+    for f, text in want.items():
+        changed |= write_atomic(os.path.join(places.apps, f), text)
+    for f, text in aliases.items():
+        full = os.path.join(places.apps, f)
+        if os.path.lexists(full) and value(read_desktop(full) or [], ALIAS_FIELD) is None:
+            continue  # someone else's file of that name
+        changed |= write_atomic(full, text)
+    changed |= guard_extensions(places)
+    changed |= drop_wine_menus(places)
+    drop_desktop_leftovers(places)
+    if changed and shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", places.apps], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def guard_extensions(places):
+    """Deletes Wine's file associations of this Windows folder: its wine-extension-*.desktop, and the x-wine-extension-*
+    MIME packages of their types that no other Windows folder's association uses (the packages name no folder)."""
+    changed, types, others = False, set(), set()
+    try:
+        names = sorted(os.listdir(places.apps))
+    except OSError:
+        names = []
+    for f in names:
+        full = os.path.join(places.apps, f)
+        if not (f.startswith("wine-extension-") and f.endswith(".desktop")) or os.path.islink(full):
+            continue
+        entry = read_desktop(full) or []
+        mime = {t for t in (value(entry, "MimeType") or "").split(";") if t}
+        if is_mine(places, entry_prefix(entry)):
+            try:
+                os.unlink(full)
+                changed = True
+                types |= mime
+            except OSError:
+                pass
+        else:
+            others |= mime
+    pk = os.path.join(places.mime, "packages")
+    mime_changed = False
+    for t in sorted(types - others):
+        sub = t.split("/", 1)[-1]
+        if not sub.startswith("x-wine-extension-"):
+            continue
+        try:
+            os.unlink(os.path.join(pk, sub + ".xml"))
+            mime_changed = True
+        except OSError:
+            pass
+    if mime_changed:
+        if shutil.which("update-mime-database"):
+            subprocess.run(["update-mime-database", places.mime], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        changed = True
+    return changed
+
+
+# Wine's menu files: the DTD line, then only Menu, Name, Directory, Include and Filename elements, every name below
+# "Applications" and every folder and entry Wine's ("wine-" names)
+WINE_MENU_HEAD = '<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"\n"http://www.freedesktop.org/standards/menu-spec/menu-1.0.dtd">'
+WINE_MENU_FILE = re.compile(r"<Filename>([^<>]*)</Filename>")
+WINE_MENU_ITEM = re.compile(r"\s*(<Menu>|</Menu>|<Include>|</Include>|<(Name|Directory|Filename)>([^<>]*)</\2>)")
+
+
+def is_wine_menu(text):
+    if not text.startswith(WINE_MENU_HEAD):
+        return False
+    rest, names, files = text[len(WINE_MENU_HEAD):], [], 0
+    while rest.strip():
+        m = WINE_MENU_ITEM.match(rest)
+        if not m:
+            return False
+        kind, val = m.group(2), m.group(3)
+        if kind == "Name":
+            names.append(val)
+        elif kind == "Directory" and not (val.startswith("wine-") and val.endswith(".directory")):
+            return False
+        elif kind == "Filename":
+            if not (val.startswith("wine-") and val.endswith(".desktop")):
+                return False
+            files += 1
+        rest = rest[m.end():]
+    return files > 0 and names[:1] == ["Applications"] and all(n.startswith("wine-") for n in names[1:])
+
+
+def wine_entry_ids(places):
+    """The desktop-file ids of Wine's entries ("wine-Programs-Notepad++.desktop" for applications/wine/Programs/
+    Notepad++.desktop), each with whether it is this Windows folder's."""
+    ids = {}
+    for rel, path in wine_entries(places):
+        ids["wine-" + rel.replace(os.sep, "-")] = is_mine(places, entry_prefix(read_desktop(path) or []))
+    return ids
+
+
+def drop_wine_menus(places):
+    """Deletes the menu files Wine's menu builder wrote for this Windows folder: wine-*.menu with Wine's content whose
+    every entry is this folder's or gone (a file naming another folder's entry stays)."""
+    changed = False
+    try:
+        names = os.listdir(places.merged)
+    except OSError:
+        return False
+    ids = None
+    for f in names:
+        full = os.path.join(places.merged, f)
+        if not (f.startswith("wine-") and f.endswith(".menu")) or os.path.islink(full) or not os.path.isfile(full):
+            continue
+        try:
+            with open(full, encoding="utf-8") as fh:
+                text = fh.read(65536)
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not is_wine_menu(text):
+            continue
+        if ids is None:
+            ids = wine_entry_ids(places)
+        if all(ids.get(fn, True) for fn in WINE_MENU_FILE.findall(text)):
+            try:
+                os.unlink(full)
+                changed = True
+            except OSError:
+                pass
+    return changed
+
+
+# the keys of the .desktop files Wine's menu builder writes for desktop shortcuts
+WINE_DESKTOP_KEYS = {"Name", "Exec", "Type", "StartupNotify", "Comment", "Path", "Icon", "StartupWMClass"}
+
+
+def is_wine_desktop_file(path):
+    """The entry of a .desktop file as Wine's menu builder writes one for a desktop shortcut, else None."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(65536)
+    except OSError:
+        return None
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines or lines[0] != "[Desktop Entry]" or any(l.startswith("[") for l in lines[1:]):
+        return None
+    entry = read_desktop(path) or []
+    if not entry or any(k not in WINE_DESKTOP_KEYS for k, _ in entry) or value(entry, "Type") != "Application":
+        return None
+    exec_ = value(entry, "Exec") or ""
+    if not exec_.startswith('env "WINEPREFIX=') or ' wine "' not in exec_:
+        return None
+    return entry
+
+
+def drop_desktop_leftovers(places):
+    """Deletes the .desktop files Wine wrote into this folder's Windows Desktop folders whose shortcut is gone."""
+    users = os.path.join(places.prefix, "drive_c", "users")
+    try:
+        names = sorted(os.listdir(users))
+    except OSError:
+        return False
+    changed = False
+    for user in names:
+        desk = os.path.join(users, user, "Desktop")
+        if user == "Public" or not os.path.isdir(desk):
+            continue
+        try:
+            files = sorted(os.listdir(desk))
+        except OSError:
+            continue
+        for f in files:
+            full = os.path.join(desk, f)
+            if not f.endswith(".desktop") or os.path.islink(full) or not os.path.isfile(full):
+                continue
+            entry = is_wine_desktop_file(full)
+            if entry is None or not is_mine(places, entry_prefix(entry)):
+                continue
+            lnk = link_of_entry(places, entry) or os.path.join(desk, f[:-len(".desktop")] + ".lnk")
+            if os.path.exists(lnk):
+                continue
+            try:
+                os.unlink(full)
+                changed = True
+            except OSError:
+                pass
+    return changed
+
+
+# ---- watch ----
+# Wine's own background programs: they run whether or not a Windows program does. The bundle's list: share/ beside bin/,
+# or beside this file in Kestrel's sources.
+def read_services(here=None):
+    here = here or os.path.dirname(os.path.realpath(__file__))
+    for f in (os.path.join(here, "..", "share", "wine-services.list"), os.path.join(here, "wine-services.list")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                return {line.strip() for line in fh if line.strip() and not line.startswith("#")}
+        except OSError:
+            continue
+    return {"wineserver"}
+
+
+SERVICES = read_services()
+
+
+def fingerprint(places):
+    """Names, sizes and times of Wine's entries and of the Start menu folders' shortcuts: a change means a sync."""
+    roots = [places.wine_apps, os.path.join(places.prefix, "drive_c", "ProgramData", "Microsoft", "Windows", "Start Menu")]
+    users = os.path.join(places.prefix, "drive_c", "users")
+    try:
+        roots += [os.path.join(users, u, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu") for u in sorted(os.listdir(users))]
+    except OSError:
+        pass
+    out = []
+    for r in roots:
+        for d, dirs, files in os.walk(r):
+            dirs.sort()
+            for f in sorted(files):
+                try:
+                    st = os.stat(os.path.join(d, f))
+                except OSError:
+                    continue
+                out.append((os.path.join(d, f), st.st_size, st.st_mtime_ns))
+    return out
+
+
+# Wine's menu builder writes the entries of an installer's shortcuts, often after the installer has ended (it is started for
+# each shortcut and runs slowly under emulation): the watcher waits for it as for a program, so its entries are synced (and
+# Wine's own hidden) instead of staying in the desktop's menu, under "Other", until the next sync
+MENU_WRITERS = ("winemenubuilder.exe",)
+
+
+def programs_running(places, proc="/proc", also=()):
+    """True while a Windows program (not one of Wine's own background programs, except those named in ALSO) of this
+    Windows folder runs: a process of this user whose environment names this folder as WINEPREFIX and whose name, as Wine
+    shows it, is an .exe."""
+    want = ("WINEPREFIX=" + os.path.realpath(places.prefix)).encode()
+    want_raw = ("WINEPREFIX=" + places.prefix).encode()
+    me = os.getuid()
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit() and int(p) != os.getpid()]
+    except OSError:
+        return False
+    for pid in pids:
+        base = os.path.join(proc, pid)
+        try:
+            if os.stat(base).st_uid != me:
+                continue
+            with open(os.path.join(base, "environ"), "rb") as f:
+                env = f.read().split(b"\0")
+            if want not in env and want_raw not in env:
+                continue
+            with open(os.path.join(base, "cmdline"), "rb") as f:
+                arg0 = f.read().split(b"\0")[0].decode("utf-8", "replace")
+        except OSError:
+            continue
+        name = arg0.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if name.endswith(".exe") and (name not in SERVICES or name in also):
+            return True
+    return False
+
+
+def watch(places, seconds=1800, interval=2.0, running=None, clock=time.monotonic, sleep=time.sleep):
+    """Syncs on every change of the Start menu or of Wine's entries while a Windows program of this folder (or Wine's menu
+    builder) runs, then once more; a second watcher exits at once."""
+    running = running or (lambda: programs_running(places, also=MENU_WRITERS))
+    try:
+        os.makedirs(places.conf, exist_ok=True)
+        fd = os.open(places.watch_lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0  # another watcher is at work
+    try:
+        end = clock() + seconds
+        seen = fingerprint(places)
+        idle = 0
+        while clock() < end and idle < 2:
+            sleep(interval)
+            now = fingerprint(places)
+            if now != seen:
+                sync(places)
+                seen = fingerprint(places)
+            idle = 0 if running() else idle + 1
+        sync(places)
+        return 0
+    finally:
+        os.close(fd)
+
+
+# ---- list and forget ----
+def list_programs(places, out=sys.stdout):
+    for r in read_tsv(places.programs):
+        if len(r) >= 6:
+            out.write("\t".join(["installed"] + r[:6]) + "\n")
+    for r in read_tsv(places.recent):
+        if len(r) >= 4:
+            out.write("\t".join(["file"] + r[:4]) + "\n")
+    return 0
+
+
+def forget(places, h):
+    if not h.isalnum():
+        log("bad program id: " + h)
+        return 2
+    lock = with_lock(places.lock)
+    try:
+        rows = read_tsv(places.recent)
+        gone = [r for r in rows if r and r[0] == h]
+        if not gone:
+            return 1
+        write_atomic(places.recent, tsv([r for r in rows if not r or r[0] != h]))
+        keys = {r[1] for r in gone if len(r) > 1}
+        opts = read_tsv(places.options)
+        if any(r and r[0] in keys for r in opts):
+            write_atomic(places.options, tsv([r for r in opts if not r or r[0] not in keys]))
+        return 0
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def usage():
+    print("usage: kestrel-windows-menu sync | watch [SECONDS] | list | forget HASH | read-link FILE", file=sys.stderr)
+    return 2
+
+
+def main(argv):
+    home = os.environ.get("HOME")
+    if not home or not os.path.isabs(home):
+        log("HOME is not set")
+        return 2
+    places = Places(home, os.environ.get("WINEPREFIX") or None)
+    if argv == ["sync"]:
+        return sync(places)
+    if argv[:1] == ["watch"] and len(argv) <= 2:
+        if len(argv) == 2 and not argv[1].isdigit():
+            return usage()
+        return watch(places, int(argv[1]) if len(argv) == 2 else 1800)
+    if argv == ["list"]:
+        return list_programs(places)
+    if len(argv) == 2 and argv[0] == "forget":
+        return forget(places, argv[1])
+    if len(argv) == 2 and argv[0] == "read-link":
+        try:
+            with open(argv[1], "rb") as f:
+                link = read_link(f.read(1024 * 1024))
+        except (OSError, LinkError) as e:
+            log("%s: %s" % (argv[1], e))
+            return 1
+        for k in ("target", "arguments", "working", "icon"):
+            print("%s\t%s" % (k, link[k]))
+        return 0
+    return usage()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -17,6 +17,8 @@ on size gimp
 @key Tab
 @expect-focus chip-Development
 @key Tab
+@expect-focus chip-System
+@key Tab
 @expect-focus select
 @key Tab
 @expect-focus btn-firefox

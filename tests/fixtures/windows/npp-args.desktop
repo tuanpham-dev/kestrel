@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Notepad++ with options
+Exec=env "WINEPREFIX=/home/user/.local/share/kestrel/windows" wine "C:\\\\ProgramData\\\\Microsoft\\\\Windows\\\\Start Menu\\\\Programs\\\\Kestrel Test\\\\Notepad++ with options.lnk"
+Type=Application
+StartupNotify=true
+Path=/home/user/.local/share/kestrel/windows/drive_c/Program Files/Notepad++
+Icon=7ABC_notepad++.0
+StartupWMClass=notepad++.exe

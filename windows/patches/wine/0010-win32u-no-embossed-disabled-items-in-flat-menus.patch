@@ -1,0 +1,33 @@
+win32u: no embossed text for disabled items in flat menus
+
+A disabled menu item's text is drawn twice, once in white one pixel lower and to
+the right and then in mid gray: the raised look of classic menus. Flat menus
+(SPI_GETFLATMENU, set by visual-style themes) are drawn in the system colours,
+and on a dark menu the white copy shows as a doubled outline.
+
+With flat menus on, a disabled item's text and shortcut are now drawn once, in
+the gray text colour (COLOR_GRAYTEXT), as Windows draws them. Classic menus are
+unchanged.
+
+--- a/dlls/win32u/menu.c
++++ b/dlls/win32u/menu.c
+@@ -2688,7 +2688,9 @@
+             if ((item->text[i] == '\t') || (item->text[i] == '\b'))
+                 break;
+ 
+-        if (item->fState & MF_GRAYED)
++        /* the embossed look of a disabled item belongs to classic menus; flat menus draw it in
++         * the gray text colour set above */
++        if ((item->fState & MF_GRAYED) && !flat_menu)
+         {
+             if (!(item->fState & MF_HILITE) )
+             {
+@@ -2716,7 +2718,7 @@
+                 format = DT_RIGHT | DT_VCENTER | DT_SINGLELINE;
+             }
+ 
+-            if (item->fState & MF_GRAYED)
++            if ((item->fState & MF_GRAYED) && !flat_menu)
+             {
+                 if (!(item->fState & MF_HILITE) )
+                 {

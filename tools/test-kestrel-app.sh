@@ -17,7 +17,8 @@ FIX=$repo/tests/fixtures/apps
 OVL=$repo/tests/fixtures/catalog
 T=$(mktemp -d)
 sleeperpid=
-trap '[ -z "$sleeperpid" ] || kill "$sleeperpid" 2>/dev/null; rm -rf "$T"' EXIT
+bsleepers=
+trap '[ -z "$sleeperpid" ] || kill "$sleeperpid" 2>/dev/null; [ -z "$bsleepers" ] || kill $bsleepers 2>/dev/null; rm -rf "$T"' EXIT
 CAT=$(cd "$CAT" && pwd -P)
 # the front end asks pgrep whether kestrel-desktopd runs: here only this run's own fake installers (under $T) count, so that a
 # second run of the tests at the same time (tools/test-catalog.sh runs this script too) is never taken for the installer
@@ -81,14 +82,15 @@ check order-has-file '' 'echo $bad'
 bad=
 for f in "$CAT"/*.app; do b=$(basename "$f" .app); grep -qxF "$b" "$CAT/ORDER" || bad="$bad $b"; done
 check file-in-order '' 'echo $bad'
-# only known keys: name line source letter icon category needs retired launchers cmds installed patched pkgs repo patch approx
-# (launchers, installed, patched, pkgs, repo, patch and approx per distribution; needs and retired for all of them)
+# only known keys: name line source letter icon category needs retired launchers cmds installed patched pkgs repo patch approx,
+# and a bundle's bundle-version bundle-file bundle-size bundle-unpacked bundle-sha256 bundle-url and about
+# (launchers, installed, patched, pkgs, repo, patch and approx per distribution; needs, retired, the bundle keys and about for all of them)
 bad=$(awk -F '\t' '
     /^#/ || NF == 0 { next }
     { k = $1; d = ""; if (k ~ /\./) { d = k; sub(/^[^.]*\./, "", d); sub(/\..*/, "", k) } }
-    k !~ /^(name|line|source|letter|icon|category|needs|retired|launchers|cmds|installed|patched|pkgs|repo|patch|approx)$/ { print FILENAME ": unknown key " $1; next }
+    k !~ /^(name|line|source|letter|icon|category|needs|retired|launchers|cmds|installed|patched|pkgs|repo|patch|approx|bundle-version|bundle-file|bundle-size|bundle-unpacked|bundle-sha256|bundle-url|about)$/ { print FILENAME ": unknown key " $1; next }
     d != "" && d !~ /^(debian|ubuntu|fedora|arch)$/ { print FILENAME ": unknown distribution in " $1; next }
-    d != "" && k ~ /^(name|line|source|letter|icon|category|needs|retired|cmds)$/ { print FILENAME ": " $1 " has no distribution" ; next }
+    d != "" && k ~ /^(name|line|source|letter|icon|category|needs|retired|cmds|bundle-version|bundle-file|bundle-size|bundle-unpacked|bundle-sha256|bundle-url|about)$/ { print FILENAME ": " $1 " has no distribution" ; next }
     d == "" && k ~ /^(pkgs|repo|patch|approx)$/ { print FILENAME ": " $1 " needs a distribution"; next }
     NF != 2 || $2 == "" { print FILENAME ": bad line for " $1 }' $(for id in $own_ids; do echo "$CAT/$id.app"; done))
 check only-known-keys '' 'echo "$bad"'
@@ -103,7 +105,7 @@ check required-keys '' 'echo $bad'
 bad=
 for id in $own_ids; do
     c=$(awk -F '\t' '$1 == "category" { print $2 }' "$CAT/$id.app")
-    case $c in internet|office|graphics|media|development) ;; *) bad="$bad $id:$c" ;; esac
+    case $c in internet|office|graphics|media|development|system) ;; *) bad="$bad $id:$c" ;; esac
 done
 check categories-valid '' 'echo $bad'
 # every app has an icon: a PNG under icons/ of at most 50 KB, a line in icons/SOURCES, and nothing else in the folder
@@ -194,11 +196,13 @@ check retired-firefox-installed-pkgs 'firefox-esr' 'app __pkgs firefox'
 check retired-firefox-install-refused 'kestrel-app: firefox is no longer offered' 'app install firefox'
 APPCAT=
 # rule parity with the app (AppCatalogTest reads the same files): needs, retired per distribution, exact ORDER lines, untrimmed fields
+# (the fixture is what engine level 1 lists: a copy of the program under test at level 1 reads it)
 PAR=$repo/tests/fixtures/catalog-parity
 APPCAT=$PAR/catalog
+mkdir -p "$T/engine1p/bin" "$T/engine1p/share"; cp "$repo/guest/session/share/desktop-sets.tsv" "$T/engine1p/share/"; cp "$APP" "$T/engine1p/bin/kestrel-app"; echo 1 > "$T/engine1p/CATALOG_ENGINE"
 for d in debian fedora; do
     newroot par-$d $d
-    check parity-$d "$(cat "$PAR/expected.$d")" 'app list | cut -f1,3'
+    check parity-$d "$(cat "$PAR/expected.$d")" 'KESTREL_APP_TEST=1 KESTREL_APP_CAT=$APPCAT KESTREL_APP_ROOT=$ROOT sh "$T/engine1p/bin/kestrel-app" list | cut -f1,3'
 done
 APPCAT=
 # the catalog pin (KESTREL_APP_CATALOG) of kestrel-desktopd: only a physical store/N folder with an ORDER file counts; in test mode
@@ -279,17 +283,23 @@ check pkgs-debian 'firefox-esr' 'app __pkgs firefox'
 # than the command have no such option
 if [ -z "${KESTREL_CATALOG_LEVEL:-}" ] || [ "$KESTREL_CATALOG_LEVEL" = "$(cat "$repo/guest/tools/CATALOG_ENGINE")" ]; then
 check listfull-first-three "$(app list)" 'app list --full | cut -f1,2,3'
-check listfull-six-fields '' 'app list --full | awk -F "\t" "NF != 6 { print }"'
-check listfull-gimp "gimp	installed	GIMP	graphics	$CAT/icons/gimp.png	Photo editor" 'app list --full | grep "^gimp	"'
+check listfull-eight-fields '' 'app list --full | awk -F "\t" "NF != 8 { print }"'
+check listfull-gimp "gimp	installed	GIMP	graphics	$CAT/icons/gimp.png	Photo editor		" 'app list --full | grep "^gimp	"'
 checkrc listfull-bad-argument 2 'app list --fulll'
 checkrc listfull-two-arguments 2 'app list --full x'
 newroot lf1 debian
 touchf "$ROOT/usr/share/applications/gimp.desktop"
 rm -rf "$T/cat-lf"; cp -R "$CAT" "$T/cat-lf"; sed 's|^icon\t.*|icon\ticons/none.png|' "$CAT/gimp.app" > "$T/cat-lf/gimp.app"
-check listfull-no-icon-file "gimp	installed	GIMP	graphics		Photo editor" 'APPCAT=$T/cat-lf app list --full | grep "^gimp	"'
+check listfull-no-icon-file "gimp	installed	GIMP	graphics		Photo editor		" 'APPCAT=$T/cat-lf app list --full | grep "^gimp	"'
 check listfull-debian-no-suffix '0' 'app list --full | cut -f6 | grep -c "Also updates" || true'
+# the last field is the "about" key, empty when the entry has none
+rm -rf "$T/cat-ab"; cp -R "$CAT" "$T/cat-ab"; printf 'about\tA longer text, with commas.\n' >> "$T/cat-ab/gimp.app"
+check listfull-about "A longer text, with commas." 'APPCAT=$T/cat-ab app list --full | grep "^gimp	" | cut -f7'
+check listfull-about-empty "" 'APPCAT=$T/cat-ab app list --full | grep "^inkscape	" | cut -f7'
+# the last field is a bundle's download size, empty for other entries
+check listfull-bundle-size-empty "" 'app list --full | grep "^gimp	" | cut -f8'
 newroot lf2 archarm
-check listfull-arch-suffix "gimp	missing	GIMP	graphics	$CAT/icons/gimp.png	Photo editor · Also updates the system" 'app list --full | grep "^gimp	"'
+check listfull-arch-suffix "gimp	missing	GIMP	graphics	$CAT/icons/gimp.png	Photo editor · Also updates the system		" 'app list --full | grep "^gimp	"'
 check listfull-arch-every-line '0' 'app list --full | cut -f6 | grep -vc " · Also updates the system\$" || true'
 check list-arch-plain-unchanged "$(app list | cut -f1,3 | sed -n 1p)" 'app list | cut -f1,3 | sed -n 1p'
 ROOT=$FIX/state/root
@@ -1088,6 +1098,14 @@ while read -r line <&3; do
     [ "$line" = quit ] && exit 0
     set -- $line
     verb=${2:-} t=${3:-} tok=${4:-}
+    # the open Windows programs: 3, answered with the token (an older installer: without it; a busy one: not at all)
+    if [ "$verb" = status ] && [ "$t" = windows ]; then
+        st=$(mktemp "$run/.t.XXXXXX")
+        if [ -e "$run/windows-old" ]; then echo "v2 state windows 3" > "$st"; mv -f "$st" "$run/desktop-status"
+        elif [ -e "$run/windows-silent" ]; then rm -f "$st"
+        else echo "v2 state windows#$tok 3" > "$st"; mv -f "$st" "$run/desktop-status"; fi
+        continue
+    fi
     [ "$verb" = size ] || continue
     n=$t#$tok
     echo "$t" >> "$run/seen-$(echo "$t" | tr ':,' '__')"
@@ -1119,6 +1137,16 @@ for i in 1 2 3 4 5 6 7 8 9 10; do [ -p "$ROOT/run/kestrel/desktop-request" ] && 
 echo 'v2 multi' > "$ROOT/run/kestrel/desktop-caps"
 printf 'multi:gimp,vlc#oldtoken 1 2 0\n' > "$ROOT/run/kestrel/desktop-size"
 check size-exact '1000000 5000000 exact' 'app size gimp vlc'
+# running-windows: the installer's count, by this request's token; an answer without it or none at all is not a count
+check windows-count-no-caps 'Restart Linux from Kestrel to count Windows programs.' 'app running-windows'
+printf 'v2 multi\nv2 bundle\n' > "$ROOT/run/kestrel/desktop-caps"
+check windows-count 3 'app running-windows'
+: > "$ROOT/run/kestrel/windows-old"
+checkrc windows-count-old-installer 1 'KESTREL_APP_WINDOWS_WAIT=1 app running-windows'
+rm -f "$ROOT/run/kestrel/windows-old"; : > "$ROOT/run/kestrel/windows-silent"
+checkrc windows-count-no-answer 1 'KESTREL_APP_WINDOWS_WAIT=1 app running-windows'
+rm -f "$ROOT/run/kestrel/windows-silent"
+echo 'v2 multi' > "$ROOT/run/kestrel/desktop-caps"
 check size-one-request '1' 'grep -c "^v2 size" "$ROOT/run/kestrel/requests"'
 check size-request 'v2 size multi:gimp,vlc k' 'sed -n 1p "$ROOT/run/kestrel/requests" | sed "s/k[0-9]*\$/k/"'
 check size-about '2500000 8000000 about' 'app size inkscape krita'
@@ -1478,6 +1506,416 @@ checkrc present-fedora-chrome-without 1 'app __repo-present google-chrome'
 touchf "$ROOT/etc/yum.repos.d/google-chrome.repo"
 checkrc present-fedora-chrome-with 0 'app __repo-present google-chrome'
 checkrc present-fedora-vscode-without 1 'app __repo-present vscode'
+
+# --- bundle entries (engine level 2): states, value checks, fetch, unpack, remove, running programs
+if [ "${KESTREL_CATALOG_LEVEL:-$(cat "$repo/guest/tools/CATALOG_ENGINE")}" -ge 2 ]; then
+B=$T/bundle
+mkdir -p "$B/srv"
+# a small bundle: DIR VERSION [share files...]; the files go to $B/srv/NAME
+mkb() { # NAME VERSION SHARE-FILE...
+    bn=$1 bv=$2; shift 2
+    rm -rf "$B/tree-$bn"; mkdir -p "$B/tree-$bn/wine/bin" "$B/tree-$bn/share"
+    echo "$bv" > "$B/tree-$bn/VERSION"
+    # (the stub wineserver logs its calls; with KESTREL_TEST_SPAWN=1 a Windows program starts just as it is asked to stop, and must be
+    # ended all the same)
+    cat > "$B/tree-$bn/wine/bin/wineserver" <<'WS'
+#!/bin/sh
+r=${0%/opt/*}
+echo "$WINEPREFIX $*" >> "$r/wineserver.log"
+if [ "${KESTREL_TEST_SPAWN:-}" = 1 ]; then
+    sleep 300 >/dev/null 2>&1 &
+    p=$!
+    mkdir -p "$r/proc/$p"; ln -s /opt/kestrel-windows/wine/bin/wine "$r/proc/$p/exe"
+    printf 'late.exe\000' > "$r/proc/$p/cmdline"; printf 'Uid:\t%s\n' "$(id -u)" > "$r/proc/$p/status"
+    echo "$p" > "$r/spawned"
+fi
+WS
+    chmod 755 "$B/tree-$bn/wine/bin/wineserver"
+    for sf in "$@"; do
+        case $sf in
+            kestrel-windows-open.desktop) printf '[Desktop Entry]\nName=Open\nExec=x %%f\nMimeType=application/x-ms-dos-executable;application/x-msi;application/x-msdownload;\n' > "$B/tree-$bn/share/$sf" ;;
+            *) echo "$sf" > "$B/tree-$bn/share/$sf" ;;
+        esac
+    done
+    (cd "$B/tree-$bn" && tar -cf - .) | zstd -q -c > "$B/srv/$bn"
+}
+# the entry in a copy of the catalog: name, packages, and the bundle values of FILE (KEY=VALUE arguments override one key)
+bcat() { # FILE VERSION [KEY=VALUE]...
+    bf=$1 bv=$2; shift 2
+    rm -rf "$T/cat-bd"; cp -R "$CAT" "$T/cat-bd"
+    grep -qxF windows-apps "$T/cat-bd/ORDER" || echo windows-apps >> "$T/cat-bd/ORDER"
+    {
+        printf 'name\tWindows apps\nline\tRun Windows programs\nletter\tW\nicon\ticons/gimp.png\nneeds\t2\n'
+        printf 'pkgs.debian\tlibx11-6 zstd\ninstalled\t/opt/kestrel-windows/VERSION\nlaunchers\tapp.kestrel.WindowsApps\n'
+        printf 'bundle-version\t%s\nbundle-file\t%s\nbundle-size\t%s\nbundle-unpacked\t%s\nbundle-sha256\t%s\nbundle-url\tfile://%s\nabout\tSlower without root.\n' \
+            "$bv" "$bf" "$(stat -c %s "$B/srv/$bf")" 5000 "$(sha256sum "$B/srv/$bf" | cut -d' ' -f1)" "$B/srv"
+    } > "$T/cat-bd/windows-apps.app"
+    for kv in "$@"; do
+        k=${kv%%=*} v=${kv#*=}
+        awk -F '\t' -v k="$k" -v v="$v" 'BEGIN { OFS = "\t" } $1 == k { $2 = v } { print }' "$T/cat-bd/windows-apps.app" > "$T/cat-bd/w.new" && mv "$T/cat-bd/w.new" "$T/cat-bd/windows-apps.app"
+    done
+    APPCAT=$T/cat-bd
+}
+mkb b1 11.16-k1
+bcat b1 11.16-k1
+newroot bd1 debian
+mkdir -p "$ROOT/var/log/kestrel"
+# states: absent, the same version, an older catalog, a newer catalog; no packages on this distribution
+check bundle-state-missing missing 'app check windows-apps'
+mkdir -p "$ROOT/opt/kestrel-windows"; echo 11.16-k1 > "$ROOT/opt/kestrel-windows/VERSION"
+check bundle-state-installed installed 'app check windows-apps'
+echo 11.16-k2 > "$ROOT/opt/kestrel-windows/VERSION"
+check bundle-state-catalog-older installed 'app check windows-apps'
+echo 11.16-k0 > "$ROOT/opt/kestrel-windows/VERSION"
+check bundle-state-update update 'app check windows-apps'
+checkrc bundle-state-update-status 1 'app check windows-apps'
+check bundle-list-update 'windows-apps	update	Windows apps' 'app list | grep "^windows-apps	"'
+check bundle-listfull-size "update	$(stat -c %s "$B/srv/b1")" 'app list --full | grep "^windows-apps	" | cut -f2,8'
+check bundle-patch-update 'Windows apps has nothing to patch.' 'app patch windows-apps'
+newroot bd0 fedora
+check bundle-state-unavailable unavailable 'app check windows-apps'
+# the version order: the shared table of pairs (A, B, A against B), A as the catalog's and B as the installed version
+VT=$repo/tests/fixtures/bundle-versions.tsv
+check bundle-versions-table yes '[ -s "$VT" ] && echo yes'
+newroot bdv debian
+mkdir -p "$ROOT/opt/kestrel-windows"
+bad=
+while IFS="$(printf '\t')" read -r va vb vw; do
+    case $va in ''|'#'*) continue ;; esac
+    bcat b1 "$va"
+    echo "$vb" > "$ROOT/opt/kestrel-windows/VERSION"
+    got=$(app check windows-apps 2>&1)
+    case $vw in newer) want=update ;; older|equal) want=installed ;; *) want="bad row" ;; esac
+    [ "$got" = "$want" ] || bad="$bad [$va $vb $vw: $got]"
+done < "$VT"
+check bundle-versions-order '' 'echo "$bad"'
+# every value is checked before a step uses it
+newroot bd2 debian
+for kv in 'bundle-file=a/b.tar.zst' 'bundle-file=..' 'bundle-file=a b' 'bundle-version=1_2' 'bundle-version=1/2' \
+          'bundle-sha256=abc' "bundle-sha256=$(printf '%064d' 0 | sed 's/0$/g/')" "bundle-sha256=$(printf 'A%063d' 0)" \
+          'bundle-size=12k' 'bundle-size=' 'bundle-size=012' 'bundle-size=00' 'bundle-unpacked=-1' 'bundle-unpacked=0100' 'bundle-url=http://example.com/w' 'bundle-url=ftp://x/y' \
+          'bundle-url=https:/x' 'bundle-url=http://127.0.0.2/w' 'bundle-url=http://127.0.0.1.example.com/w' 'installed=/usr/share/x/VERSION' 'installed=/opt/kestrel-x/../etc/VERSION'; do
+    bcat b1 11.16-k1 "$kv"
+    checkrc "bundle-value-refused-[$kv]" 1 'app __bundle-need windows-apps'
+    checkrc "bundle-value-refused-fetch-[$kv]" 1 'app __bundle-fetch windows-apps'
+done
+bcat b1 11.16-k1 'bundle-url=https://example.com/w'
+check bundle-value-https-ok "$(( $(stat -c %s "$B/srv/b1") + 5000 ))" 'app __bundle-need windows-apps'
+bcat b1 11.16-k1 'bundle-url=http://127.0.0.1:8090/windows'
+check bundle-value-loopback "$(( $(stat -c %s "$B/srv/b1") + 5000 ))" 'app __bundle-need windows-apps'
+bcat b1 11.16-k1
+mkdir -p "$ROOT/opt/kestrel-windows"
+check bundle-need-installed "$(( $(stat -c %s "$B/srv/b1") + 5000 ))" 'app __bundle-need windows-apps'
+check bundle-sizeinfo "windows-apps installed 1 $(stat -c %s "$B/srv/b1") libx11-6 zstd" 'echo 11.16-k1 > "$ROOT/opt/kestrel-windows/VERSION"; app __sizeinfo windows-apps'
+check bundle-plan-remove ok 'app __plan-remove windows-apps'
+# fetch: a hash that is not the file's leaves nothing behind
+newroot bd3 debian
+mkdir -p "$ROOT/var/log/kestrel"
+bcat b1 11.16-k1 "bundle-sha256=$(printf '%064d' 1)"
+check bundle-fetch-mismatch "The download did not match Kestrel's list." 'app __bundle-fetch windows-apps'
+check bundle-fetch-mismatch-nothing-left '' 'ls -A "$ROOT/var/cache/kestrel/windows-apps"'
+# a cut download keeps its part, and the next fetch continues it
+bcat b1 11.16-k1
+checkrc bundle-fetch-cut 1 'KESTREL_APP_FETCH_STOP=100 app __bundle-fetch windows-apps'
+check bundle-fetch-cut-part 100 'stat -c %s "$ROOT/var/cache/kestrel/windows-apps/b1.part"'
+checkrc bundle-fetch-resume 0 'app __bundle-fetch windows-apps'
+check bundle-fetch-resumed-file "$(sha256sum < "$B/srv/b1")" 'sha256sum < "$ROOT/var/cache/kestrel/windows-apps/b1"'
+check bundle-fetch-resumed-no-part '0' 'ls "$ROOT/var/cache/kestrel/windows-apps" | grep -c part'
+# a part whose first bytes are wrong fails the check and is deleted
+printf 'XXXX' > "$ROOT/var/cache/kestrel/windows-apps/b1.part"; rm -f "$ROOT/var/cache/kestrel/windows-apps/b1"
+checkrc bundle-fetch-bad-part 1 'app __bundle-fetch windows-apps'
+check bundle-fetch-bad-part-deleted '' 'ls -A "$ROOT/var/cache/kestrel/windows-apps"'
+# a complete file that matches is used again (the source is not read)
+app __bundle-fetch windows-apps >/dev/null 2>&1
+bcat b1 11.16-k1 "bundle-url=file://$B/none"
+checkrc bundle-fetch-reuse 0 'app __bundle-fetch windows-apps'
+# unpack: the folder, the share files the bundle has (the absent ones are skipped with a log line), the MIME defaults
+bcat b1 11.16-k1
+mkb b1 11.16-k1 kestrel-windows-open.desktop app.kestrel.WindowsApps.desktop
+bcat b1 11.16-k1
+app __bundle-fetch windows-apps >/dev/null 2>&1
+mkdir -p "$ROOT/usr/local/share/applications"
+printf '[Added Associations]\nx/y=a.desktop\n[Default Applications]\napplication/x-msi=other.desktop\n' > "$ROOT/usr/local/share/applications/mimeapps.list"
+echo mine > "$ROOT/usr/local/share/applications/mine.desktop"
+checkrc bundle-unpack 0 'app __bundle-unpack windows-apps'
+check bundle-unpack-version 11.16-k1 'cat "$ROOT/opt/kestrel-windows/VERSION"'
+check bundle-unpack-state installed 'app check windows-apps'
+check bundle-unpack-cache-gone '' 'ls -A "$ROOT/var/cache/kestrel/windows-apps"'
+check bundle-unpack-share 'app.kestrel.WindowsApps.desktop kestrel-windows-open.desktop mimeapps.list mine.desktop' 'echo $(ls "$ROOT/usr/local/share/applications")'
+check bundle-unpack-skipped '3' 'grep -c "the bundle has no share/" "$ROOT/var/log/kestrel/desktop-install.log"'
+check bundle-unpack-no-new-old '' 'ls -d "$ROOT"/opt/kestrel-windows.* 2>/dev/null'
+check bundle-mime-added '[Added Associations]
+x/y=a.desktop
+[Default Applications]
+application/x-ms-dos-executable=kestrel-windows-open.desktop
+application/x-msdownload=kestrel-windows-open.desktop
+application/x-msi=other.desktop' 'cat "$ROOT/usr/local/share/applications/mimeapps.list"'
+check bundle-mime-record 'application/x-ms-dos-executable=kestrel-windows-open.desktop
+application/x-msdownload=kestrel-windows-open.desktop' 'cat "$ROOT/var/lib/kestrel/apps/windows-apps.mime"'
+# an update: the newer bundle replaces the folder; the MIME lines are not added twice
+mkb b2 11.16-k2 kestrel-windows-open.desktop app.kestrel.WindowsApps.desktop
+bcat b2 11.16-k2
+check bundle-update-state update 'app check windows-apps'
+check bundle-update-need "$(( $(stat -c %s "$B/srv/b2") + 5000 ))" 'app __bundle-need windows-apps'
+checkrc bundle-update-fetch 0 'app __bundle-fetch windows-apps'
+checkrc bundle-update-unpack 0 'app __bundle-unpack windows-apps'
+check bundle-update-version '11.16-k2 installed' 'echo $(cat "$ROOT/opt/kestrel-windows/VERSION") $(app check windows-apps)'
+check bundle-update-mime-once '1' 'grep -c "^application/x-msdownload=" "$ROOT/usr/local/share/applications/mimeapps.list"'
+check bundle-update-record-once '2' 'wc -l < "$ROOT/var/lib/kestrel/apps/windows-apps.mime" | tr -d " "'
+# a failed unpack keeps the installed bundle: a version other than the catalog's, a name with "..", a damaged file
+mkb b3 11.16-k9
+python3 -I - "$B/srv/b4" <<'PY'
+import io, sys, tarfile
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w") as t:
+    for name, data in (("VERSION", b"11.16-k3\n"), ("../evil", b"x")):
+        ti = tarfile.TarInfo(name); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
+open(sys.argv[1] + ".tar", "wb").write(buf.getvalue())
+PY
+zstd -q -c "$B/srv/b4.tar" > "$B/srv/b4"; rm -f "$B/srv/b4.tar"
+head -c 3000 /dev/urandom > "$B/srv/b5"
+# links that point out of the folder: an absolute target, a target through "..", a hard link through ".."
+python3 -I - "$B/srv" <<'PY'
+import io, sys, tarfile
+for name, kind, target in (("b6", tarfile.SYMTYPE, "/etc/passwd"), ("b7", tarfile.SYMTYPE, "../../../etc"), ("b8", tarfile.LNKTYPE, "../x")):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as t:
+        ti = tarfile.TarInfo("VERSION"); d = b"11.16-k3\n"; ti.size = len(d); t.addfile(ti, io.BytesIO(d))
+        ti = tarfile.TarInfo("wine/link"); ti.type = kind; ti.linkname = target; t.addfile(ti)
+    open(sys.argv[1] + "/" + name + ".tar", "wb").write(buf.getvalue())
+PY
+for bk in b6 b7 b8; do zstd -q -c "$B/srv/$bk.tar" > "$B/srv/$bk"; rm -f "$B/srv/$bk.tar"; done
+for bk in b3 b4 b5 b6 b7 b8; do
+    bcat "$bk" 11.16-k3
+    app __bundle-fetch windows-apps >/dev/null 2>&1
+    checkrc "bundle-unpack-fails-$bk" 1 'app __bundle-unpack windows-apps'
+    check "bundle-unpack-fails-keeps-$bk" '11.16-k2' 'cat "$ROOT/opt/kestrel-windows/VERSION"'
+    check "bundle-unpack-fails-no-new-$bk" '' 'ls -d "$ROOT"/opt/kestrel-windows.* 2>/dev/null; ls "$ROOT/evil" 2>/dev/null'
+done
+check bundle-unpack-link-says 'Windows apps was not unpacked: it holds wine/link -> /etc/passwd.' 'bcat b6 11.16-k3; app __bundle-fetch windows-apps; app __bundle-unpack windows-apps'
+check bundle-unpack-fails-says-version "Windows apps was not unpacked: its version is '11.16-k9', Kestrel's list says 11.16-k4." 'bcat b3 11.16-k4; app __bundle-fetch windows-apps; app __bundle-unpack windows-apps'
+# never the same version again, never an older one (the download is allowed, the unpack refuses)
+mkb b2 11.16-k2 kestrel-windows-open.desktop app.kestrel.WindowsApps.desktop
+bcat b2 11.16-k2
+app __bundle-fetch windows-apps >/dev/null 2>&1
+check bundle-same-version-refused 'Windows apps 11.16-k2 is installed; Kestrel'"'"'s list names 11.16-k2, which is not newer.' 'app __bundle-unpack windows-apps'
+mkb b1 11.16-k1
+bcat b1 11.16-k1
+app __bundle-fetch windows-apps >/dev/null 2>&1
+check bundle-older-refused 'Windows apps 11.16-k2 is installed; Kestrel'"'"'s list names 11.16-k1, which is not newer.' 'app __bundle-unpack windows-apps'
+check bundle-older-keeps '11.16-k2 installed' 'echo $(cat "$ROOT/opt/kestrel-windows/VERSION") $(app check windows-apps)'
+check bundle-cli-install-installed 'Windows apps is installed and up to date.' 'app install windows-apps'
+# the cache holds the current file only; a resume the server refuses starts once more from byte 0
+mkdir -p "$ROOT/var/cache/kestrel/windows-apps"; echo old > "$ROOT/var/cache/kestrel/windows-apps/kestrel-windows_1-k1.tar.zst"; echo p > "$ROOT/var/cache/kestrel/windows-apps/x.part"
+rm -f "$ROOT/var/cache/kestrel/windows-apps/b1"; head -c 100 "$B/srv/b1" > "$ROOT/var/cache/kestrel/windows-apps/b1.part"
+checkrc bundle-fetch-noresume-restarts 0 'KESTREL_APP_FETCH_NORESUME=1 app __bundle-fetch windows-apps'
+check bundle-fetch-cache-only-current 'b1' 'ls -A "$ROOT/var/cache/kestrel/windows-apps"'
+head -c 100 "$B/srv/b1" > "$ROOT/var/cache/kestrel/windows-apps/b1.part"; rm -f "$ROOT/var/cache/kestrel/windows-apps/b1"
+check bundle-fetch-cut-keeps-part 'b1.part' 'KESTREL_APP_FETCH_STOP=200 app __bundle-fetch windows-apps 2>/dev/null; ls -A "$ROOT/var/cache/kestrel/windows-apps"'
+mkb b2 11.16-k2 kestrel-windows-open.desktop app.kestrel.WindowsApps.desktop
+# running programs: the caller's processes below the bundle's wine/ folder, without Wine's service programs; stop ends them all
+bcat b2 11.16-k2
+newproc() { # PID PROGRAM [PREFIX]
+    mkdir -p "$ROOT/proc/$1"
+    ln -sfn /opt/kestrel-windows/wine/bin/wine "$ROOT/proc/$1/exe"
+    printf '%s\000-x\000' "$2" > "$ROOT/proc/$1/cmdline"
+    printf 'Name:\twine\nUid:\t%s\t%s\t%s\t%s\n' "${4:-$(id -u)}" "${4:-$(id -u)}" "${4:-$(id -u)}" "${4:-$(id -u)}" > "$ROOT/proc/$1/status"
+    printf 'HOME=/home/u\000WINEPREFIX=%s\000' "${3:-/home/u/.local/share/kestrel/windows}" > "$ROOT/proc/$1/environ"
+}
+sleep 300 & bp1=$!
+sleep 300 & bp2=$!
+sleep 300 & bp3=$!
+bsleepers="$bp1 $bp2 $bp3"
+newproc "$bp1" 'C:\Program Files\Notepad++\notepad++.exe'
+newproc "$bp2" 'C:\windows\system32\services.exe'
+newproc "$bp3" '/opt/kestrel-windows/wine/bin/wineserver'
+mkdir -p "$ROOT/proc/1"; ln -sfn /usr/bin/other "$ROOT/proc/1/exe"
+check bundle-running '1' 'app __bundle-running windows-apps'
+check bundle-running-all-bundles '1' 'app __bundle-running'
+check bundle-running-other-user '0' 'KESTREL_APP_UID=99999 app __bundle-running windows-apps'
+check bundle-running-root '1' 'KESTREL_APP_UID=0 app __bundle-running windows-apps'
+# updaters that installers leave behind are no open programs (the copy of the list here, and the bundle's own list)
+sleep 300 & bp4=$!
+bsleepers="$bsleepers $bp4"
+newproc "$bp4" 'C:\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe'
+check bundle-running-updater-not-counted '1' 'app __bundle-running windows-apps'
+mkdir -p "$ROOT/opt/kestrel-windows/share"; grep -v '^#' "$repo/guest/windows/wine-services.list" > "$ROOT/opt/kestrel-windows/share/wine-services.list"
+check bundle-running-updater-not-counted-list '1' 'app __bundle-running windows-apps'
+rm -f "$ROOT/opt/kestrel-windows/share/wine-services.list"
+checkrc bundle-running-not-a-bundle 3 'app __bundle-running gimp'
+# the bundle's own list names the services when it has one (here: notepad++.exe too)
+mkdir -p "$ROOT/opt/kestrel-windows/share"; printf '# x\nnotepad++.exe\nservices.exe\nwineserver\nmicrosoftedgeupdate.exe\n' > "$ROOT/opt/kestrel-windows/share/wine-services.list"
+check bundle-running-bundle-list '0' 'app __bundle-running windows-apps'
+rm -f "$ROOT/opt/kestrel-windows/share/wine-services.list"
+# a launcher starting a program counts until its program runs (setting up the folder, waiting for another start); its program is
+# then counted once; the menu watcher and other scripts are no program
+newscript() { # PID INTERPRETER ARG... (the process's parent is NS_PP, else 1)
+    nsp=$1 nsi=$2; shift 2
+    mkdir -p "$ROOT/proc/$nsp"; ln -sfn "$nsi" "$ROOT/proc/$nsp/exe"
+    : > "$ROOT/proc/$nsp/cmdline"
+    for nsa in "$nsi" "$@"; do printf '%s\000' "$nsa" >> "$ROOT/proc/$nsp/cmdline"; done
+    printf 'Name:\tx\nUid:\t%s\nPPid:\t%s\n' "$(id -u)" "${NS_PP:-1}" > "$ROOT/proc/$nsp/status"
+}
+sleep 300 & bl1=$!
+sleep 300 & bl2=$!
+sleep 300 & bl3=$!
+sleep 300 & bl4=$!
+sleep 300 & bl5=$!
+bsleepers="$bsleepers $bl1 $bl2 $bl3 $bl4 $bl5"
+newscript "$bl1" /usr/bin/dash /opt/kestrel-windows/bin/kestrel-wine run 87168f59ee31df11
+# (a subshell of the launcher: the same command line, the launcher its parent)
+NS_PP=$bl1 newscript "$bl5" /usr/bin/dash /opt/kestrel-windows/bin/kestrel-wine run 87168f59ee31df11
+newscript "$bl2" /usr/bin/python3.13 /opt/kestrel-windows/bin/kestrel-windows-setup progress
+newscript "$bl3" /usr/bin/python3.13 /opt/kestrel-windows/bin/kestrel-windows-menu watch
+newscript "$bl4" /usr/bin/dash /opt/other/bin/kestrel-wine run 87168f59ee31df11
+check bundle-running-starting '2' 'app __bundle-running windows-apps'
+printf 'Name:\twine\nUid:\t%s\nPPid:\t%s\n' "$(id -u)" "$bl5" > "$ROOT/proc/$bp1/status"
+check bundle-running-started-once '1' 'app __bundle-running windows-apps'
+check bundle-running-starting-other-user '0' 'KESTREL_APP_UID=99999 app __bundle-running windows-apps'
+checkrc bundle-need-not-a-bundle 3 'app __bundle-need gimp'
+checkrc bundle-fetch-not-a-bundle 3 'app __bundle-fetch gimp'
+check bundle-file "/var/cache/kestrel/windows-apps/b2 $(stat -c %s "$B/srv/b2")" 'app __bundle-file windows-apps'
+rm -f "$ROOT/wineserver.log" "$ROOT/spawned"
+checkrc bundle-stop 0 'KESTREL_TEST_SPAWN=1 app __bundle-stop windows-apps'
+check bundle-stop-wineserver '/home/u/.local/share/kestrel/windows -k' 'cat "$ROOT/wineserver.log"'
+check bundle-stop-killed '' 'for p in $bp1 $bp2 $bp3 $bp4 $bl1 $bl2 $bl5; do kill -0 $p 2>/dev/null && echo $p; done'
+check bundle-stop-keeps-others "$bl3 $bl4" 'echo $(for p in $bl3 $bl4; do kill -0 $p 2>/dev/null && echo $p; done)'
+kill $bl3 $bl4 2>/dev/null || true
+check bundle-stop-killed-late-one '' 'p=$(cat "$ROOT/spawned" 2>/dev/null); [ -n "$p" ] || echo none; [ -z "$p" ] || ! kill -0 "$p" 2>/dev/null || echo "$p alive"'
+wait $bsleepers 2>/dev/null; bsleepers=
+rm -rf "$ROOT"/proc/[0-9]*
+# remove: the folder, the share files, exactly the recorded MIME lines and the record; a home and other files stay
+mkdir -p "$ROOT/home/u/.local/share/kestrel/windows"; echo x > "$ROOT/home/u/.local/share/kestrel/windows/system.reg"
+mkdir -p "$ROOT/var/cache/kestrel/windows-apps"; echo p > "$ROOT/var/cache/kestrel/windows-apps/b2.part"
+checkrc bundle-remove 0 'app __bundle-remove windows-apps'
+check bundle-remove-state missing 'app check windows-apps'
+check bundle-remove-cache '' 'ls -A "$ROOT/var/cache/kestrel"'
+check bundle-remove-folder '' 'ls -d "$ROOT"/opt/kestrel-windows* 2>/dev/null'
+check bundle-remove-share 'mimeapps.list mine.desktop' 'echo $(ls "$ROOT/usr/local/share/applications")'
+check bundle-remove-mime '[Added Associations]
+x/y=a.desktop
+[Default Applications]
+application/x-msi=other.desktop' 'cat "$ROOT/usr/local/share/applications/mimeapps.list"'
+check bundle-remove-record '' 'ls "$ROOT/var/lib/kestrel/apps/" 2>/dev/null'
+check bundle-remove-home-kept x 'cat "$ROOT/home/u/.local/share/kestrel/windows/system.reg"'
+# the menus are told after an install or a removal: their root files and the merged folder get a new time (no new content)
+mkdir -p "$ROOT/etc/xdg/menus/applications-merged"; printf '<Menu/>\n' > "$ROOT/etc/xdg/menus/xfce-applications.menu"
+touch -d '2001-01-01' "$ROOT/etc/xdg/menus/xfce-applications.menu" "$ROOT/etc/xdg/menus/applications-merged"
+app __bundle-remove windows-apps >/dev/null 2>&1
+check bundle-menu-not-poked-in-tests '2001' 'date -r "$ROOT/etc/xdg/menus/xfce-applications.menu" +%Y'
+KESTREL_APP_MENU_POKE=1 KESTREL_APP_MENU_DELAY=0 app __bundle-remove windows-apps >/dev/null 2>&1
+check bundle-menu-poked "$(date +%Y) $(date +%Y) <Menu/>" 'echo $(date -r "$ROOT/etc/xdg/menus/xfce-applications.menu" +%Y) $(date -r "$ROOT/etc/xdg/menus/applications-merged" +%Y) $(cat "$ROOT/etc/xdg/menus/xfce-applications.menu")'
+check bundle-menu-poke-makes-nothing 'applications-merged xfce-applications.menu' 'echo $(ls "$ROOT/etc/xdg/menus")'
+# an installed bundle whose download values the list no longer accepts: running, stop and remove need only its folder
+mkdir -p "$ROOT/opt/kestrel-windows"; echo 11.16-k2 > "$ROOT/opt/kestrel-windows/VERSION"
+bcat b2 11.16-k2 'bundle-url=ftp://x/y' 'bundle-sha256=bad'
+checkrc bundle-bad-values-fetch-refused 1 'app __bundle-fetch windows-apps'
+check bundle-bad-values-running 0 'app __bundle-running windows-apps'
+checkrc bundle-bad-values-stop 0 'app __bundle-stop windows-apps'
+checkrc bundle-bad-values-remove 0 'app __bundle-remove windows-apps'
+check bundle-bad-values-removed missing 'app check windows-apps'
+# a mimeapps.list without the section gets one
+newroot bd4 debian
+mkb b1 11.16-k1 kestrel-windows-open.desktop
+bcat b1 11.16-k1
+app __bundle-fetch windows-apps >/dev/null 2>&1
+app __bundle-unpack windows-apps >/dev/null 2>&1
+check bundle-mime-new-file '[Default Applications]
+application/x-ms-dos-executable=kestrel-windows-open.desktop
+application/x-msi=kestrel-windows-open.desktop
+application/x-msdownload=kestrel-windows-open.desktop' 'cat "$ROOT/usr/local/share/applications/mimeapps.list"'
+app __bundle-remove windows-apps >/dev/null 2>&1
+check bundle-mime-new-file-removed '[Default Applications]' 'cat "$ROOT/usr/local/share/applications/mimeapps.list"'
+# a tar that cannot make folders (as on a system without root where tar asks openat2() with RESOLVE_BENEATH): Python unpacks
+# it with the same rules; FTAR_HIDE=1 also lists nothing, so only Python's own check of each member stands
+mkdir -p "$T/ftar"
+cat > "$T/ftar/tar" <<FT
+#!/bin/sh
+case \$1 in
+    -x*) cat > /dev/null; echo "tar: wine/bin: Cannot mkdir: \${FTAR_ERR:-Function not implemented}" >&2; exit 2 ;;
+    -t*) if [ "\${FTAR_HIDE:-}" = 1 ]; then cat > /dev/null; exit 0; fi ;;
+esac
+exec $(command -v tar) "\$@"
+FT
+chmod 755 "$T/ftar/tar"
+ftapp() { (PATH=$T/ftar:$PATH; export PATH; umask 022; app "$@"); }
+fthide() { (FTAR_HIDE=1; export FTAR_HIDE; ftapp "$@"); }
+python3 -I - "$B/srv/b9.tar" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], mode="w", format=tarfile.GNU_FORMAT) as t:
+    def add(name, kind=tarfile.REGTYPE, mode=0o644, data=b"", link="", uid=1234):
+        ti = tarfile.TarInfo(name); ti.type = kind; ti.mode = mode; ti.uid = ti.gid = uid; ti.uname = ti.gname = "nobody"
+        ti.linkname = link; ti.size = len(data); ti.mtime = 1700000000
+        t.addfile(ti, io.BytesIO(data) if data else None)
+    add(".", tarfile.DIRTYPE, 0o755)
+    add("VERSION", data=b"11.16-k5\n")
+    add("wine", tarfile.DIRTYPE, 0o755)
+    add("wine/bin", tarfile.DIRTYPE, 0o777)
+    add("wine/bin/wine", mode=0o4777, data=b"#!/bin/sh\n")
+    add("wine/bin/wine64", tarfile.SYMTYPE, link="wine")
+    add("wine/lib/a/b/c", tarfile.DIRTYPE, 0o755)
+    add("wine/lib/a/b/c/x.so", mode=0o666, data=b"so")
+    add("wine/lib/a/b/y.so", tarfile.LNKTYPE, link="wine/lib/a/b/c/x.so")
+PY
+zstd -q -c "$B/srv/b9.tar" > "$B/srv/b9"; rm -f "$B/srv/b9.tar"
+newroot bd5 debian
+mkdir -p "$ROOT/var/log/kestrel"
+bcat b9 11.16-k5
+ftapp __bundle-fetch windows-apps >/dev/null 2>&1
+checkrc bundle-py-unpack 0 'ftapp __bundle-unpack windows-apps'
+check bundle-py-unpack-state '11.16-k5 installed' 'echo $(cat "$ROOT/opt/kestrel-windows/VERSION") $(app check windows-apps)'
+check bundle-py-unpack-logged 1 'grep -c "windows-apps: tar could not unpack (tar: wine/bin: Cannot mkdir: Function not implemented); unpacking with Python" "$ROOT/var/log/kestrel/desktop-install.log"'
+check bundle-py-unpack-modes '755 755 755 644 644' 'cd "$ROOT/opt/kestrel-windows" && stat -c %a wine wine/bin wine/bin/wine wine/lib/a/b/c/x.so wine/lib/a/b/y.so | paste -s -d " " -'
+check bundle-py-unpack-links 'wine 2' 'cd "$ROOT/opt/kestrel-windows" && echo $(readlink wine/bin/wine64) $(stat -c %h wine/lib/a/b/y.so)'
+check bundle-py-unpack-owner "$(id -u)" 'stat -c %u "$ROOT/opt/kestrel-windows/wine/lib/a/b/c/x.so"'
+check bundle-py-unpack-mtime 1700000000 'stat -c %Y "$ROOT/opt/kestrel-windows/wine/lib/a/b/c/x.so"'
+check bundle-py-unpack-no-new-old '' 'ls -d "$ROOT"/opt/kestrel-windows.* 2>/dev/null'
+# Python's own check of each member (the listing shows nothing): a name with "..", links out of the folder
+for bk in b4 b6 b7 b8; do
+    bcat "$bk" 11.16-k6
+    ftapp __bundle-fetch windows-apps >/dev/null 2>&1
+    checkrc "bundle-py-refuses-$bk" 1 'fthide __bundle-unpack windows-apps'
+    check "bundle-py-refuses-keeps-$bk" '11.16-k5' 'cat "$ROOT/opt/kestrel-windows/VERSION"'
+    check "bundle-py-refuses-no-new-$bk" '' 'ls -d "$ROOT"/opt/kestrel-windows.* "$ROOT/evil" "$ROOT/opt/evil" 2>/dev/null'
+done
+check bundle-py-refuses-says 'windows-apps: python3: refused: wine/link -> /etc/passwd' 'grep -o "windows-apps: python3: refused: [^ ]* -> [^ ]*" "$ROOT/var/log/kestrel/desktop-install.log" | head -n 1'
+# a damaged file fails in both
+bcat b5 11.16-k6
+ftapp __bundle-fetch windows-apps >/dev/null 2>&1
+checkrc bundle-py-damaged 1 'fthide __bundle-unpack windows-apps'
+check bundle-py-damaged-keeps '11.16-k5' 'cat "$ROOT/opt/kestrel-windows/VERSION"'
+# tar failing for any other reason: no second try
+bcat b9 11.16-k6
+ftapp __bundle-fetch windows-apps >/dev/null 2>&1
+BLOG=$ROOT/var/log/kestrel/desktop-install.log
+: > "$BLOG"
+checkrc bundle-py-other-error 1 '(FTAR_ERR="Permission denied"; export FTAR_ERR; ftapp __bundle-unpack windows-apps)'
+check bundle-py-other-error-no-python 0 'grep -c "unpacking with Python" "$BLOG"'
+check bundle-py-other-error-logged 1 'grep -c "windows-apps: tar: wine/bin: Cannot mkdir: Permission denied" "$BLOG"'
+check bundle-py-other-error-keeps '11.16-k5' 'cat "$ROOT/opt/kestrel-windows/VERSION"'
+# devices and pipes are refused by the listing check and by Python's
+python3 -I - "$B/srv" <<'PY'
+import io, sys, tarfile
+for name, kind in (("b10", tarfile.FIFOTYPE), ("b11", tarfile.CHRTYPE)):
+    with tarfile.open(sys.argv[1] + "/" + name + ".tar", mode="w", format=tarfile.GNU_FORMAT) as t:
+        ti = tarfile.TarInfo("VERSION"); d = b"11.16-k6\n"; ti.size = len(d); t.addfile(ti, io.BytesIO(d))
+        ti = tarfile.TarInfo("wine/dev"); ti.type = kind; ti.devmajor = 1; ti.devminor = 3; t.addfile(ti)
+PY
+for bk in b10 b11; do
+    zstd -q -c "$B/srv/$bk.tar" > "$B/srv/$bk"; rm -f "$B/srv/$bk.tar"
+    bcat "$bk" 11.16-k6
+    ftapp __bundle-fetch windows-apps >/dev/null 2>&1
+    check "bundle-special-refused-$bk" 'Windows apps was not unpacked: it holds wine/dev (a device or pipe).' 'app __bundle-unpack windows-apps'
+    : > "$BLOG"
+    checkrc "bundle-py-special-refused-$bk" 1 'fthide __bundle-unpack windows-apps'
+    check "bundle-py-special-says-$bk" 1 'grep -c "windows-apps: python3: refused: wine/dev (a device or pipe)" "$BLOG"'
+    check "bundle-special-keeps-$bk" '11.16-k5' 'cat "$ROOT/opt/kestrel-windows/VERSION"'
+done
+# Wine's service programs: the copy here is the bundle's list
+check bundle-services-copy-matches "$(grep -v '^#' "$repo/guest/windows/wine-services.list" | sort | paste -s -d ' ' -)" \
+    'sed -n "s/^BUNDLE_SERVICES=.\(.*\).$/\1/p" "$APP" | tr " " "\n" | grep . | sort | paste -s -d " " -'
+APPCAT=
+fi
 
 echo
 if [ -n "${skipped:-}" ]; then echo "SKIPPED: $skipped group(s) of cases need gpg, which is not installed here (key_refresh, shipped key fingerprints)"; fi

@@ -129,22 +129,30 @@ last= seen=" "
 for id in $ids; do
     [ -f "$CAT/$id.app" ] || continue
     cat=$(awk -F '\t' '$1 == "category" { v = $2 } END { print v }' "$CAT/$id.app")
-    case $cat in internet|office|graphics|media|development) ;; *) continue ;; esac
+    case $cat in internet|office|graphics|media|development|system) ;; *) continue ;; esac
     if [ "$cat" != "$last" ]; then
         case $seen in *" $cat "*) b="$b $id($cat)" ;; esac
         seen="$seen$cat "; last=$cat
     fi
 done
 check order-groups-categories '' 'echo $b'
-b=$(awk -F '\t' '
+# (the keys of a bundle and "about" have no distribution: the same values everywhere)
+keys_awk='
     /^#/ || NF == 0 { next }
     { k = $1; d = ""; if (k ~ /\./) { d = k; sub(/^[^.]*\./, "", d); sub(/\..*/, "", k) } }
-    k !~ /^(name|line|source|letter|icon|category|needs|retired|launchers|cmds|installed|patched|pkgs|repo|patch|approx)$/ { print FILENAME ": unknown key " $1; next }
+    k !~ /^(name|line|source|letter|icon|category|needs|retired|launchers|cmds|installed|patched|pkgs|repo|patch|approx|bundle-version|bundle-file|bundle-size|bundle-unpacked|bundle-sha256|bundle-url|about)$/ { print FILENAME ": unknown key " $1; next }
     d != "" && d !~ /^(debian|ubuntu|fedora|arch)$/ { print FILENAME ": unknown distribution in " $1; next }
-    d != "" && k ~ /^(name|line|source|letter|icon|category|needs|retired|cmds)$/ { print FILENAME ": " $1 " has no distribution"; next }
+    d != "" && k ~ /^(name|line|source|letter|icon|category|needs|retired|cmds|bundle-version|bundle-file|bundle-size|bundle-unpacked|bundle-sha256|bundle-url|about)$/ { print FILENAME ": " $1 " has no distribution"; next }
     d == "" && k ~ /^(pkgs|repo|patch|approx)$/ { print FILENAME ": " $1 " needs a distribution"; next }
-    NF != 2 || $2 == "" { print FILENAME ": bad line for " $1 }' "$CAT"/*.app)
+    NF != 2 || $2 == "" { print FILENAME ": bad line for " $1 }'
+b=$(awk -F '\t' "$keys_awk" "$CAT"/*.app)
 check app-keys '' 'echo "$b"'
+# the whitelist takes the bundle keys undotted and refuses them per distribution
+printf 'name\tX\nbundle-version\t1\nbundle-file\tx.tar.zst\nbundle-size\t1\nbundle-unpacked\t2\nbundle-sha256\t%064d\nbundle-url\thttps://e/x\nabout\tA text.\n' 0 > "$T/keys-ok.app"
+check app-keys-bundle-undotted '' 'awk -F "\t" "$keys_awk" "$T/keys-ok.app"'
+printf 'bundle-file.debian\tx\nabout.arch\ty\n' > "$T/keys-bad.app"
+check app-keys-bundle-dotted-refused "$T/keys-bad.app: bundle-file.debian has no distribution
+$T/keys-bad.app: about.arch has no distribution" 'awk -F "\t" "$keys_awk" "$T/keys-bad.app"'
 # the recipes: RECIPES holds recipe, script, keys (tab separated); every repo.* value is one of them
 recipes=$(awk -F '\t' '/^#/ || NF == 0 { next } { print $1 }' "$CAT/RECIPES" 2>/dev/null)
 b=
@@ -211,6 +219,74 @@ for id in $ids; do
         rm -rf "$R"
     done
 done
+
+# (e) the bundle values: tools/catalog.sh check and build, on a copy of the project's catalog (its windows-apps entry), signed with
+# throwaway keys
+BT=$T/bundle
+mkdir -p "$BT/home/.config/kestrel" "$BT/keys" "$BT/out"
+for n in catalog-signing catalog-test; do
+    openssl genpkey -algorithm ed25519 -out "$BT/home/.config/kestrel/$n.key" 2>/dev/null && openssl pkey -in "$BT/home/.config/kestrel/$n.key" -pubout -out "$BT/keys/$n.pub"
+done
+OWN=$repo/guest/tools/share/apps
+bcopy() { rm -rf "$BT/cat"; cp -R "$OWN" "$BT/cat"; }
+bset() { # KEY VALUE: one key of the copy's windows-apps.app (a line added when the key is absent; VALUE "-" deletes it)
+    awk -F '\t' -v OFS='\t' -v k="$1" -v v="$2" '$1 == k { f = 1; if (v == "-") next; $2 = v } { print } END { if (!f && v != "-") print k, v }' "$BT/cat/windows-apps.app" > "$BT/w.new" && mv "$BT/w.new" "$BT/cat/windows-apps.app"
+}
+bcheck() { bash "$here/catalog.sh" bump --dir "$BT/cat" >/dev/null && bash "$here/catalog.sh" check --dir "$BT/cat" 2>&1; }
+bbuild() { HOME=$BT/home KESTREL_CATALOG_PUBDIR=$BT/keys KESTREL_CATALOG_SRC=$BT/cat bash "$here/catalog.sh" build --out "$BT/out" "$@" 2>&1; }
+bzipped() { # KEY: its value in the windows-apps.app of the newest built zip
+    python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); print(z.read("windows-apps.app").decode())' "$(ls -t "$BT"/out/catalog-1-*.zip | head -n 1)" | awk -F '\t' -v k="$1" '$1 == k { print $2 }'
+}
+if [ -f "$OWN/windows-apps.app" ]; then
+    bcopy
+    check bundle-check-ok "serial $(($(sed -n 1p "$OWN/SERIAL") + 1)), content matches" 'bcheck'
+    while IFS='|' read -r bk bv bwant; do
+        [ -n "$bk" ] || continue
+        bcopy; bset "$bk" "$bv"
+        check "bundle-check-refuses-$bk=$bv" yes 'bcheck | grep -qF -- "$bwant" && echo yes'
+    done <<'EOF'
+bundle-file|a/b.tar.zst|is not a plain file name
+bundle-file|..|is not a plain file name
+bundle-file|a b|is not a plain file name
+bundle-version|1_2|has other characters
+bundle-version|1/2|has other characters
+bundle-sha256|abc|is not 64 hex digits
+bundle-sha256|AD5650DEFA5068752EBEDB926A9FB35969778B38C902A85C543261DAED326081|is not 64 hex digits
+bundle-size|12k|is not a number
+bundle-unpacked|-1|is not a number
+bundle-url|http://example.com/w|must start with https://
+bundle-url|http://127.0.0.1:8090/windows|must start with https://
+bundle-url|ftp://x/y|must start with https://
+bundle-sha256|-|needs all of
+installed|/usr/share/x/VERSION|installed path must be
+bundle-size|012|is not a number
+bundle-unpacked|00|is not a number
+needs|-|needs "needs 2" or higher
+needs|1|needs "needs 2" or higher
+needs|x|needs "needs 2" or higher
+EOF
+    bcopy; printf 'bundle-file.debian\tx.tar.zst\n' >> "$BT/cat/windows-apps.app"
+    check bundle-check-refuses-dotted yes 'bcheck | grep -qF "no .<distribution>" && echo yes'
+    # build for the real key: the values must be the lock's
+    bcopy; bash "$here/catalog.sh" bump --dir "$BT/cat" >/dev/null
+    check bundle-build-lock-ok yes 'bbuild | grep -q "^built " && echo yes'
+    bcopy; bset bundle-size 1; bash "$here/catalog.sh" bump --dir "$BT/cat" >/dev/null
+    check bundle-build-lock-differs yes 'bbuild | grep -qF "bundle-size is '"'"'1'"'"', windows/package.lock says" && echo yes'
+    check bundle-build-lock-differs-test-ok yes 'bbuild --test | grep -q "^built " && echo yes'
+    # a test catalog for a local bundle: its real size and sha256, served by tools/serve.sh
+    bcopy; bash "$here/catalog.sh" bump --dir "$BT/cat" >/dev/null
+    head -c 12345 /dev/urandom > "$BT/kestrel-windows_9.9-k9_arm64.tar.zst"
+    check bundle-file-needs-test yes 'bbuild --bundle-file "$BT/kestrel-windows_9.9-k9_arm64.tar.zst" | grep -qF "need --test" && echo yes'
+    check bundle-file-built yes 'bbuild --test --bundle-file "$BT/kestrel-windows_9.9-k9_arm64.tar.zst" --bundle-version 9.9-k9 | grep -q "^built " && echo yes'
+    check bundle-file-values "kestrel-windows_9.9-k9_arm64.tar.zst 12345 $(sha256sum "$BT/kestrel-windows_9.9-k9_arm64.tar.zst" | cut -d' ' -f1) http://127.0.0.1:8090/windows 9.9-k9 $(awk -F '\t' '$1 == "bundle-unpacked" { print $2 }' "$OWN/windows-apps.app")" \
+        'echo $(bzipped bundle-file) $(bzipped bundle-size) $(bzipped bundle-sha256) $(bzipped bundle-url) $(bzipped bundle-version) $(bzipped bundle-unpacked)'
+    check bundle-file-keeps-version "$(awk -F '\t' '$1 == "bundle-version" { print $2 }' "$OWN/windows-apps.app")" 'bbuild --test --bundle-file "$BT/kestrel-windows_9.9-k9_arm64.tar.zst" >/dev/null; bzipped bundle-version'
+    # a link to the bundle (build/windows holds links): the file it points at is measured, under the link's name
+    mkdir -p "$BT/link"; ln -sfn "$BT/kestrel-windows_9.9-k9_arm64.tar.zst" "$BT/link/kestrel-windows_9.9-k9_arm64.tar.zst"
+    check bundle-file-link "kestrel-windows_9.9-k9_arm64.tar.zst 12345 $(sha256sum "$BT/kestrel-windows_9.9-k9_arm64.tar.zst" | cut -d' ' -f1)" \
+        'bbuild --test --bundle-file "$BT/link/kestrel-windows_9.9-k9_arm64.tar.zst" >/dev/null; echo $(bzipped bundle-file) $(bzipped bundle-size) $(bzipped bundle-sha256)'
+    check bundle-version-needs-file yes 'bbuild --test --bundle-version 1 | grep -qF "needs --bundle-file" && echo yes'
+fi
 
 # (d) kestrel-app once per engine level, from 1 to the highest "needs" of the catalog (at most the current level)
 cur=$(sed -n 1p "$repo/guest/tools/CATALOG_ENGINE")

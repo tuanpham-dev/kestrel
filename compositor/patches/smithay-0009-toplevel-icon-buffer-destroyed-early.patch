@@ -1,0 +1,25 @@
+diff --git a/src/wayland/xdg_toplevel_icon.rs b/src/wayland/xdg_toplevel_icon.rs
+index c7148b6b..d534f1db 100644
+--- a/src/wayland/xdg_toplevel_icon.rs
++++ b/src/wayland/xdg_toplevel_icon.rs
+@@ -382,17 +382,9 @@ impl<D: XdgToplevelIconHandler> Dispatch2<XdgToplevelIconV1, D> for XdgToplevelI
+                     return;
+                 };
+ 
+-                // Let's listen for buffer destruction event to catch no_buffer protocol error
+-                // This hook has to be unregistered once the icon is destroyed
+-                self.register_buffer_destruction_hook(buffer.clone(), shm, {
+-                    let icon = icon.clone();
+-                    move || {
+-                        icon.post_error(
+-                            xdg_toplevel_icon_v1::Error::NoBuffer,
+-                            "The provided buffer has been destroyed before the toplevel icon",
+-                        )
+-                    }
+-                });
++                // A buffer destroyed before its icon is tolerated (no no_buffer error): Wine 11
++                // frees an old icon's buffer while that icon still exists, and other compositors
++                // accept it. Compositors copy the pixels when the icon is set.
+                 self.add_buffer(buffer.clone(), scale, shm);
+             }
+             Request::Destroy => {}

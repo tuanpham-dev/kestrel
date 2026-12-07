@@ -117,6 +117,10 @@ impl Server {
             timeout = Some(timeout.map_or(left, |t| t.min(left)));
         }
         self.event_loop.dispatch(timeout, &mut self.state)?;
+        // a text field enabled bare in this dispatch is shown now (ime.rs)
+        self.state.ime_flush();
+        // a pointer constraint removed in this dispatch (pointer_lock.rs)
+        self.state.constraint_flush();
         // the window bookkeeping reads every window's title and state: at once when windows come
         // or go, else at most every 100 ms on a paced (real) display, where a client drawing at
         // 120 fps would otherwise run it a few hundred times a second

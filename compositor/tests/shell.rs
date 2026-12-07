@@ -343,3 +343,145 @@ fn nested_desktop_picture_covers_the_output_whatever_its_buffer_scale() {
     c.roundtrip();
     assert_eq!(rect(&srv, &t.surface), (0, 0, 1280, 800));
 }
+
+impl wayland_client::Dispatch<wayland_client::protocol::wl_region::WlRegion, ()> for common::App {
+    fn event(_: &mut Self, _: &wayland_client::protocol::wl_region::WlRegion, _: wayland_client::protocol::wl_region::Event, _: &(), _: &wayland_client::Connection, _: &wayland_client::QueueHandle<Self>) {}
+}
+
+/// A 300x200 layer surface at the output's top-left on `layer`, mapped (`exclusive`: it asks
+/// for the keyboard).
+fn layer_at_corner(c: &mut common::Client, layer: zwlr_layer_shell_v1::Layer, exclusive: bool) -> wayland_client::protocol::wl_surface::WlSurface {
+    let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = c.registry.bind(&c.qh, 1..=4, ()).unwrap();
+    let ps = c.compositor.create_surface(&c.qh, ());
+    let l = shell.get_layer_surface(&ps, None, layer, "plugin".into(), &c.qh, ());
+    l.set_anchor(zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left);
+    l.set_size(300, 200);
+    if exclusive {
+        l.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+    }
+    ps.commit();
+    c.roundtrip();
+    l.ack_configure(c.app.layer_configures.last().unwrap().0);
+    let b = c.buffer(300, 200, 0);
+    ps.attach(Some(&b), 0, 0);
+    ps.commit();
+    c.roundtrip();
+    ps
+}
+
+/// The scene's surfaces, back to front (protocol ids).
+fn order(srv: &TestServer) -> Vec<u32> {
+    srv.last_scene().layers.iter().map(|l| l.surface.protocol_id()).collect()
+}
+
+fn under(srv: &TestServer) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    srv.run(move |k| tx.send(k.overlay_under_fullscreen()).unwrap());
+    rx.recv().unwrap()
+}
+
+/// What input at output point (x, y) goes to (protocol id).
+fn hit_at(srv: &TestServer, x: f64, y: f64) -> Option<u32> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    srv.run(move |k| {
+        use smithay::reexports::wayland_server::Resource;
+        tx.send(k.surface_under((x, y).into()).map(|(s, _)| s.id().protocol_id())).unwrap()
+    });
+    rx.recv().unwrap()
+}
+
+#[test]
+fn overlay_goes_under_a_fullscreen_window_on_the_desktop() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let panel = layer_at_corner(&mut c, zwlr_layer_shell_v1::Layer::Top, false);
+    let plugin = layer_at_corner(&mut c, zwlr_layer_shell_v1::Layer::Overlay, false);
+    let t = c.map_toplevel(400, 200, 0);
+    let (p, o, w) = (panel.id().protocol_id(), plugin.id().protocol_id(), t.surface.id().protocol_id());
+    // a window that is not fullscreen: panels and the overlay above it
+    assert!(!under(&srv));
+    assert_eq!(order(&srv), vec![w, p, o]);
+    // fullscreen: the window covers both (and the overlay comes after the panel, under the window)
+    t.toplevel.set_fullscreen(None);
+    c.roundtrip();
+    c.follow_configure(&t, (0, 0));
+    assert!(under(&srv));
+    assert_eq!(order(&srv), vec![p, o, w]);
+    assert_eq!(hit_at(&srv, 10.0, 10.0), Some(w));
+    // where the window lets input through, the covered overlay still takes none (the panel does,
+    // as it did before)
+    let empty = c.compositor.create_region(&c.qh, ());
+    t.surface.set_input_region(Some(&empty));
+    t.surface.commit();
+    c.roundtrip();
+    assert_eq!(hit_at(&srv, 10.0, 10.0), Some(p));
+    // back from fullscreen: as before
+    t.surface.set_input_region(None);
+    t.toplevel.unset_fullscreen();
+    c.roundtrip();
+    c.follow_configure(&t, (0, 0));
+    assert!(!under(&srv));
+    assert_eq!(*order(&srv).last().unwrap(), o);
+    assert_eq!(hit_at(&srv, 10.0, 10.0), Some(o));
+    // a fullscreen window that is not on top covers nothing
+    t.toplevel.set_fullscreen(None);
+    c.roundtrip();
+    c.follow_configure(&t, (0, 0));
+    assert!(under(&srv));
+    let other = c.map_toplevel(200, 100, 0);
+    assert!(!under(&srv));
+    assert_eq!(*order(&srv).last().unwrap(), o);
+    let _ = other;
+}
+
+#[test]
+fn touch_shell_overlay_stays_over_a_fullscreen_window() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    srv.run(|k| k.set_touch(true));
+    let bar = layer_at_corner(&mut c, zwlr_layer_shell_v1::Layer::Overlay, false);
+    let t = c.map_toplevel(400, 200, 0);
+    c.roundtrip();
+    c.follow_configure(&t, (0, 0));
+    t.toplevel.set_fullscreen(None);
+    c.roundtrip();
+    c.follow_configure(&t, (0, 0));
+    assert!(!under(&srv));
+    assert_eq!(*order(&srv).last().unwrap(), bar.id().protocol_id());
+    assert_eq!(hit_at(&srv, 10.0, 10.0), Some(bar.id().protocol_id()));
+    // the shell's switcher (exclusive) opens over it and takes the keyboard
+    let switcher = layer_at_corner(&mut c, zwlr_layer_shell_v1::Layer::Overlay, true);
+    assert_eq!(c.app.keyboard_enter.last(), Some(&switcher.id().protocol_id()));
+    assert_eq!(*order(&srv).last().unwrap(), switcher.id().protocol_id());
+}
+
+#[test]
+fn covered_overlay_gets_the_keyboard_only_once_uncovered() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let t = c.map_toplevel(400, 200, 0);
+    t.toplevel.set_fullscreen(None);
+    c.roundtrip();
+    c.follow_configure(&t, (0, 0));
+    let w = t.surface.id().protocol_id();
+    assert_eq!(c.app.keyboard_enter.last(), Some(&w));
+    // an overlay surface asking for the keyboard maps under the fullscreen window: keys stay with it
+    let ls = layer_at_corner(&mut c, zwlr_layer_shell_v1::Layer::Overlay, true);
+    assert_eq!(c.app.keyboard_enter.last(), Some(&w));
+    send(&srv, InputEvent::Key { code: 30, pressed: true, time: 1 });
+    send(&srv, InputEvent::Key { code: 30, pressed: false, time: 2 });
+    c.roundtrip();
+    assert_eq!(c.app.keys, vec![(30, true), (30, false)]);
+    // the window leaves fullscreen: the overlay surface is on top and takes the keyboard
+    t.toplevel.unset_fullscreen();
+    c.roundtrip();
+    c.follow_configure(&t, (0, 0));
+    c.roundtrip();
+    assert_eq!(c.app.keyboard_enter.last(), Some(&ls.id().protocol_id()));
+    // fullscreen again: the keyboard goes back to the window
+    t.toplevel.set_fullscreen(None);
+    c.roundtrip();
+    c.follow_configure(&t, (0, 0));
+    c.roundtrip();
+    assert_eq!(c.app.keyboard_enter.last(), Some(&w));
+}

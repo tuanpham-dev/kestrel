@@ -1,0 +1,882 @@
+#!/bin/sh
+# Kestrel's launcher for Windows programs: every start (the file manager, a menu entry, the Windows apps window, an
+# installer) goes through it, so the Windows folder's set-up, its size (DPI) and each program's options happen in one place.
+#
+#   kestrel-wine open FILE [ARGS...]  an .exe or .msi opened from outside the menu and the manager (the file manager, a
+#                                     terminal): asks once per file ("Run this Windows program?"), then starts it; an .exe
+#                                     is listed in recent.tsv ("Opened from files")
+#   kestrel-wine run HASH [ARGS...]   a program of programs.tsv or recent.tsv (menu entries, the manager); never asks
+#   kestrel-wine installer FILE [ARGS...]  an .exe or .msi chosen in the manager's "Run installer...", or a program's
+#                                     uninstaller with its arguments (Uninstall); never asks
+#   kestrel-wine stop                 ends every Windows program of this user and Wine's background processes
+#   (open, run and installer show "Opening NAME..." (kestrel-windows-setup banner) once the program is to start: after
+#   Run in "Run this Windows program?", at once for run and installer; it closes when another window comes to the front
+#   (the program's first one, "Setting up Windows apps", "Windows apps could not start"), when the program ends, or
+#   after 90 s, and comes back when the program starts after a set-up window; KESTREL_WINE_NO_BANNER=1 shows none)
+#   kestrel-wine restart              stop, then start again the programs that were started through run or open
+#   kestrel-wine dpi                  prints "WANTED WRITTEN": the DPI the size setting asks for now, and the one the
+#                                     Windows folder holds (0 before the first start)
+#   kestrel-wine status               prints the number of open Windows programs, followed by " stale" when the folder's
+#                                     DPI differs from the wanted one (programs then have the old size until a restart)
+#
+# The Windows folder (WINEPREFIX) is ~/.local/share/kestrel/windows; options are in ~/.config/kestrel/windows/:
+#   settings      "size follow" (the default) or "size N", N = 100-300 in steps of 25
+#   options.tsv   KEY, size (auto|enlarged|game), renderer (dxvk|opengl), theme (auto|light: the Windows theme follows the
+#                 desktop's light or dark, or is always light), tab separated (later fields are ignored); a program without a
+#                 line, a missing field or a value it does not know has "auto dxvk auto"
+#   asked         the files that were answered Run: path, size, mtime, sha256 of the first MiB (the newest 500)
+#   programs.tsv  the installed programs (written by kestrel-windows-menu): HASH, KEY, Windows path, arguments, name, icon
+#   recent.tsv    the programs opened from files, newest first (the newest 30): HASH, KEY, Windows path, file name
+#   lock          held from the first check until the Windows program has been started (flock; a link lock.pid where
+#                 flock is missing), so two starts never set up, update or change the folder at the same time
+#   setup-ui      the pid of the start holding the lock while it shows "Setting up Windows apps" (a waiting start then
+#                 shows no window of its own)
+# KEY is the program's full Windows path, lower-cased ("c:\program files\7-zip\7zfm.exe", "z:\home\me\game\game.exe"):
+# the path Wine holds as the process image path, as every program is started by exactly that path. HASH is the first 16
+# hex digits of the key's sha256.
+# What mirrors the registry of one Windows folder lives inside it, so it goes with it: .kestrel-wine-build (the bundle's
+# WINE_BUILD the folder was made or updated with), .kestrel-settings-rev (the revision of share/kestrel-settings.reg
+# imported), .kestrel-dpi (the DPI written), .kestrel-look (a checksum of the look written from the desktop's theme: Kestrel's
+# Windows theme file drive_c/windows/resources/themes/kestrel/kestrel.msstyles, the colours, title bars and fonts),
+# .kestrel-layers (the programs whose Layers value is written: KEY, TAB, the word; a line with the key alone is DPIUNAWARE,
+# as folders set up before the Game size have it).
+#
+# Set-up: the bundle's template/ is copied, then every file template/.copies lists is copied from wine/ (real copies, no
+# links), then the per-user fix-ups (the user's own folder name, the drive links, the Documents, Downloads, Music,
+# Pictures and Videos folders as links to the Linux home's). A folder whose .kestrel-wine-build differs from the
+# bundle's WINE_BUILD is updated with wineboot -u; one behind share/kestrel-settings.reg's revision imports it. Both show
+# "Setting up Windows apps" (kestrel-windows-setup progress); a failure shows "Windows apps could not start"
+# (kestrel-windows-setup error: Try again, Close, and below them Delete all Windows programs and data).
+#
+# POSIX sh; runs on Debian, Ubuntu, Fedora and Arch. Tests: tools/test-windows.sh sources it with KESTREL_WINE_LIB=1
+# (functions only) and KESTREL_WINE_TEST=1 (KESTREL_WINDOWS_ROOT then names the bundle instead of /opt/kestrel-windows).
+
+KW=/opt/kestrel-windows
+[ -z "${KESTREL_WINE_TEST:-}" ] || KW=${KESTREL_WINDOWS_ROOT:-$KW}
+WINE_DIR=$KW/wine
+SETUP_UI=$KW/bin/kestrel-windows-setup
+MENU=$KW/bin/kestrel-windows-menu
+MANAGER=$KW/bin/kestrel-windows-apps
+# Kestrel's Windows theme in the desktop theme's look (run with python3), or in tests a program named by KESTREL_WINE_THEME_CMD
+THEME=$KW/bin/kestrel-wine-theme THEME_CMD=
+[ -z "${KESTREL_WINE_TEST:-}" ] || THEME_CMD=${KESTREL_WINE_THEME_CMD:-}
+TAB=$(printf '\t')
+NL='
+'
+# Wine's own programs that run beside the ones a person opened: the bundle's list (share/wine-services.list)
+SERVICES=" $(grep -v '^#' "$KW/share/wine-services.list" 2>/dev/null | tr '\n' ' ')"
+[ "$SERVICES" != " " ] || SERVICES=' wineserver '
+DLLS_D3D=d3d8,d3d9,d3d10core,d3d11,dxgi
+LAYERS_KEY='HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+
+say_err() { printf 'kestrel-wine: %s\n' "$*" >&2; }
+die() { say_err "$*"; exit 1; }
+
+# --- paths: nothing is touched without a home
+paths() {
+    case ${HOME:-} in ""|/) say_err "HOME is not set"; return 1 ;; esac
+    PFX=$HOME/.local/share/kestrel/windows
+    CONF=$HOME/.config/kestrel/windows
+    ME=${USER:-$(id -un 2>/dev/null)}
+    [ -n "$ME" ] || { say_err "no user name"; return 1; }
+    RUNDIR=
+    [ -z "${XDG_RUNTIME_DIR:-}" ] || RUNDIR=$XDG_RUNTIME_DIR/kestrel-windows
+}
+
+# --- names and keys
+# lower-case: ASCII by tr; a name with other letters by Python, as kestrel-windows-menu does
+lower() {
+    if printf '%s' "$1" | LC_ALL=C grep -q '[^ -~]' && command -v python3 >/dev/null 2>&1; then
+        python3 -I -c 'import sys; sys.stdout.write(sys.argv[1].lower())' "$1"
+    else
+        printf '%s' "$1" | tr 'A-Z' 'a-z'
+    fi
+}
+hash_of() { printf '%s' "$1" | sha256sum | cut -c1-16; }
+# the Windows path of an absolute, resolved Linux path: below the folder's drive_c on C:, everything else on Z: (the drives
+# the set-up makes; as winepath -w names them)
+win_path() { # PATH [DRIVE_C]
+    wp_c=${2:-}
+    [ -n "$wp_c" ] || wp_c=$(realpath -- "$PFX/drive_c" 2>/dev/null) || wp_c=$PFX/drive_c
+    case $1 in
+        "$wp_c"/*) printf 'C:\\%s' "$(printf '%s' "${1#"$wp_c"/}" | tr '/' '\\')" ;;
+        *) printf 'Z:%s' "$(printf '%s' "$1" | tr '/' '\\')" ;;
+    esac
+}
+# the Linux path of a Windows path on C: or Z: (empty for any other drive)
+unix_path() { # WINPATH
+    up_rest=$(printf '%s' "${1#??}" | tr '\\' '/')
+    case $1 in
+        [Cc]:\\*) printf '%s/drive_c%s' "$PFX" "$up_rest" ;;
+        [Zz]:\\*) printf '%s' "$up_rest" ;;
+    esac
+}
+# Windows' own way of splitting a command line (a shortcut's arguments): one argument per output line
+split_args() { # STRING
+    printf '%s\n' "$1" | awk '{
+        s = $0; n = length(s); arg = ""; have = 0; q = 0; i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (c == "\\") {
+                b = 0; while (substr(s, i, 1) == "\\") { b++; i++ }
+                if (substr(s, i, 1) == "\"") {
+                    for (k = 0; k < int(b / 2); k++) arg = arg "\\"
+                    if (b % 2) { arg = arg "\""; i++ }
+                } else for (k = 0; k < b; k++) arg = arg "\\"
+                have = 1; continue
+            }
+            if (c == "\"") {
+                if (q && substr(s, i + 1, 1) == "\"") { arg = arg "\""; i += 2; continue }
+                q = !q; have = 1; i++; continue
+            }
+            if (!q && (c == " " || c == "\t")) { if (have) print arg; arg = ""; have = 0; i++; continue }
+            arg = arg c; have = 1; i++
+        }
+        if (have) print arg
+    }'
+}
+
+# --- options
+# the program's options as "SIZE RENDERER THEME" (defaults for a missing line or field, or a bad value)
+options_of() { # KEY
+    [ -f "$CONF/options.tsv" ] || { echo "auto dxvk auto"; return; }
+    K=$1 awk -F '\t' '$1 == ENVIRON["K"] { s = $2; r = $3; t = $4 } END {
+        if (s != "enlarged" && s != "game") s = "auto"; if (r != "opengl") r = "dxvk"; if (t != "light") t = "auto"
+        print s, r, t }' "$CONF/options.tsv"
+}
+# the environment of a Windows program, one change per line: NAME=VALUE, or -NAME to unset. THEME light gives it the Windows
+# theme's light variant and colours (WINE_THEME_COLOR, read by Kestrel's Wine for that process and the ones it starts)
+env_for() { # RENDERER [THEME]
+    printf 'WINEPREFIX=%s\n' "$PFX"
+    printf 'PATH=%s\n' "$WINE_DIR/bin:${PATH:-/usr/bin:/bin}"
+    case $1 in
+        opengl) printf 'WINEDLLOVERRIDES=mscoree,mshtml=;%s=b\n' "$DLLS_D3D" ;;
+        *) printf 'WINEDLLOVERRIDES=mscoree,mshtml=;%s=n,b\n' "$DLLS_D3D" ;;
+    esac
+    printf 'WINEDEBUG=%s\n' "${KESTREL_WINEDEBUG:--all}"
+    if [ "${2:-auto}" = light ]; then echo "WINE_THEME_COLOR=Light"; else echo "-WINE_THEME_COLOR"; fi
+    # always Wayland: Wine draws on X11 only when DISPLAY is set
+    echo "-DISPLAY"
+}
+# applies env_for's lines to this shell (call it in the subshell that starts Wine)
+apply_env() { # RENDERER [THEME]
+    ae_lines=$(env_for "$1" "${2:-auto}")
+    ae_ifs=$IFS; IFS=$NL
+    for ae_l in $ae_lines; do
+        case $ae_l in
+            -*) unset "${ae_l#-}" ;;
+            *) export "${ae_l%%=*}=${ae_l#*=}" ;;
+        esac
+    done
+    IFS=$ae_ifs
+}
+
+# --- the lock: held from the first check until the program has been started
+# A start waits for it at most LOCK_WAIT seconds (a set-up takes well under that). While the start that holds it shows its
+# "Setting up" window (its pid in $CONF/setup-ui), a waiting start shows none of its own, so one window stands for both;
+# otherwise the waiting start shows its own window after 2 s.
+LOCK_WAIT=300
+[ -z "${KESTREL_WINE_TEST:-}" ] || LOCK_WAIT=${KESTREL_WINE_LOCK_WAIT:-$LOCK_WAIT}
+lock_take() {
+    mkdir -p "$CONF" || return 1
+    LOCKFLOCK=
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$CONF/lock" || return 1
+        LOCKFLOCK=1
+    fi
+    lock_try && { LOCK_HELD=1; return 0; }
+    lt_end=$(( $(date +%s) + LOCK_WAIT ))
+    lock_wait_quiet
+    lt_rc=$?
+    # (the lock belongs to the open file or the link, so the wait may run in the window's pipeline)
+    [ "$lt_rc" != 2 ] || { with_progress lock_wait_shown; lt_rc=$?; }
+    [ "$lt_rc" = 0 ] && { LOCK_HELD=1; return 0; }
+    say_err "another start of a Windows program did not end within $LOCK_WAIT s"
+    [ -z "$LOCKFLOCK" ] || exec 9>&-
+    return 1
+}
+lock_try() { if [ -n "$LOCKFLOCK" ]; then flock -n 9; else lock_link; fi; }
+# yes while the start holding the lock shows its set-up window
+holder_ui() {
+    hu_pid=$(cat "$CONF/setup-ui" 2>/dev/null) || return 1
+    case $hu_pid in ""|*[!0-9]*) return 1 ;; esac
+    kill -0 "$hu_pid" 2>/dev/null
+}
+nap() { sleep 0.5 2>/dev/null || sleep 1; }
+# 0: the lock is ours; 1: LOCK_WAIT passed; 2: the holder shows no window for 2 s, so this start shows its own
+lock_wait_quiet() {
+    lq_n=0
+    while :; do
+        lock_try && return 0
+        [ "$(date +%s)" -lt "$lt_end" ] || return 1
+        if holder_ui; then lq_n=0; else lq_n=$((lq_n + 1)); [ "$lq_n" -le 4 ] || return 2; fi
+        nap
+    done
+}
+lock_wait_shown() {
+    step 5 "Waiting for another start of a Windows program"
+    while :; do
+        lock_try && return 0
+        [ "$(date +%s)" -lt "$lt_end" ] || return 1
+        nap
+    done
+}
+# without flock: a link whose content is the holder's pid, made in one step (a holder that is gone loses it)
+lock_link() {
+    if ln -s "$$" "$CONF/lock.pid" 2>/dev/null; then LOCKLINK=1; return 0; fi
+    ll_pid=$(readlink "$CONF/lock.pid" 2>/dev/null) || ll_pid=
+    case $ll_pid in ""|*[!0-9]*) ;; *) ! kill -0 "$ll_pid" 2>/dev/null || return 1 ;; esac
+    # the holder is gone: its link is replaced (one of the starts that see this wins the next ln)
+    rm -f "$CONF/lock.pid"
+    ln -s "$$" "$CONF/lock.pid" 2>/dev/null && { LOCKLINK=1; return 0; }
+    return 1
+}
+lock_drop() {
+    if [ -n "${LOCKLINK:-}" ]; then rm -f "$CONF/lock.pid"; LOCKLINK=; else exec 9>&-; fi
+    LOCK_HELD=
+}
+
+# --- Wine: every Wine program the launcher runs itself gets the folder and no lock
+w() { "$WINE_DIR/bin/wine" "$@" 9>&-; }
+ws() { "$WINE_DIR/bin/wineserver" "$@" 9>&-; }
+# a Wine step of the set-up that must end: at most STEP_WAIT seconds, then Wine's processes of the folder are ended and
+# the step fails (the error window follows)
+STEP_WAIT=180
+[ -z "${KESTREL_WINE_TEST:-}" ] || STEP_WAIT=${KESTREL_WINE_STEP_WAIT:-$STEP_WAIT}
+w_bounded() { # ARGS... (of wine)
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$STEP_WAIT" "$WINE_DIR/bin/wine" "$@" 9>&-
+        wb_rc=$?
+    else
+        "$WINE_DIR/bin/wine" "$@" 9>&- &
+        wb_pid=$!
+        ( sleep "$STEP_WAIT"; kill "$wb_pid" 2>/dev/null ) 9>&- &
+        wb_timer=$!
+        wait "$wb_pid"
+        wb_rc=$?
+        kill "$wb_timer" 2>/dev/null
+        [ "$wb_rc" -lt 128 ] || wb_rc=124
+    fi
+    if [ "$wb_rc" = 124 ]; then
+        say_err "wine $1 did not end within $STEP_WAIT s"
+        ws -k 2>/dev/null
+        return 1
+    fi
+    return "$wb_rc"
+}
+base_env() {
+    export WINEPREFIX="$PFX" WINEDEBUG="${KESTREL_WINEDEBUG:--all}"
+    export WINEDLLOVERRIDES="mscoree,mshtml=;$DLLS_D3D=n,b"
+    unset DISPLAY WINE_THEME_COLOR
+}
+# a Linux path as the Z: path Wine reads it by
+zpath() { printf 'Z:%s' "$(printf '%s' "$1" | tr '/' '\\')"; }
+
+# --- Wine processes of this user and this folder: lines "PID NAME" (NAME: the program's file name, lower case)
+wine_procs() {
+    ls -l /proc/[0-9]*/exe 2>/dev/null | W=$WINE_DIR/ awk '{
+        i = index($0, " -> "); if (!i) next
+        t = substr($0, i + 4); if (index(t, ENVIRON["W"]) != 1) next
+        p = substr($0, 1, i - 1); sub(/\/exe$/, "", p); sub(/.*\/proc\//, "", p); print p }' |
+    while read -r wp_pid; do
+        tr '\000' '\n' < "/proc/$wp_pid/environ" 2>/dev/null | grep -qxF "WINEPREFIX=$PFX" || continue
+        wp_a=$(tr '\000' '\n' < "/proc/$wp_pid/cmdline" 2>/dev/null | head -n 1) || wp_a=
+        wp_a=${wp_a##*/}; wp_a=${wp_a##*\\}
+        printf '%s %s\n' "$wp_pid" "$(printf '%s' "${wp_a:-wine}" | tr 'A-Z ' 'a-z_')"
+    done
+}
+# the number of open Windows programs (Wine's own background programs not counted)
+programs_open() {
+    wine_procs | awk -v svc="$SERVICES" 'index(svc, " " $2 " ") == 0 { n++ } END { print n + 0 }'
+}
+# --- the per-start files in RUNDIR (named by the program's pid: its id, then the arguments of the run, for restart)
+# a file stands for a running program while its pid is a Wine process of this folder, or in its first minute while the
+# pid lives (the program may not be Wine yet): a session that ended without removing it leaves a pid that another
+# program, or another user's, may have again
+start_file_live() { # FILE
+    sl_pid=${1##*/}
+    case $sl_pid in ""|*[!0-9]*) return 1 ;; esac
+    sl_exe=$(readlink "/proc/$sl_pid/exe" 2>/dev/null) || sl_exe=
+    case $sl_exe in
+        "$WINE_DIR"/*) tr '\000' '\n' < "/proc/$sl_pid/environ" 2>/dev/null | grep -qxF "WINEPREFIX=$PFX" && return 0 ;;
+    esac
+    [ -n "$(find "$1" -mmin -1 2>/dev/null)" ] && kill -0 "$sl_pid" 2>/dev/null
+}
+# removes the files of programs that no longer run
+start_files_clean() {
+    [ -n "$RUNDIR" ] && [ -d "$RUNDIR" ] || return 0
+    for sc_f in "$RUNDIR"/*; do
+        [ -f "$sc_f" ] || continue
+        start_file_live "$sc_f" || rm -f "$sc_f"
+    done
+}
+
+# --- the windows of kestrel-windows-setup (without them, or without a display: text on stderr)
+ui_ok() {
+    [ -z "${KESTREL_WINE_NO_UI:-}" ] && [ -x "$SETUP_UI" ] && { [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; }
+}
+# runs CMD with fd 3 open to the progress window ("N TEXT" lines); returns CMD's status
+with_progress() { # CMD...
+    if ui_ok; then
+        banner_stop  # (the set-up window takes its place)
+        wp_rc=$(mktemp) || return 1
+        # (a start holding the lock names itself as the one showing the window, for the starts that wait)
+        [ -z "${LOCK_HELD:-}" ] || echo "$$" > "$CONF/setup-ui" 2>/dev/null
+        { trap '' PIPE; "$@" 3>&1 >&2; echo $? > "$wp_rc"; } | "$SETUP_UI" progress "Setting up Windows apps" 9>&- >/dev/null 2>&1
+        [ -z "${LOCK_HELD:-}" ] || rm -f "$CONF/setup-ui"
+        wp_s=$(cat "$wp_rc"); rm -f "$wp_rc"
+        # the set-up window is gone: the banner again while the start goes on (settings, size, the program)
+        [ "${wp_s:-1}" != 0 ] || banner_resume
+        return "${wp_s:-1}"
+    fi
+    "$@" 3>/dev/null
+}
+step() { printf '%s %s\n' "$1" "$2" 2>/dev/null >&3 || true; }
+# "Opening NAME...": a window of its own, started in the background; it closes when the file BANNER names is gone (and by
+# itself when another window comes to the front, or after 90 s)
+banner_start() { # NAME
+    banner_stop
+    BANNER_NAME=$1
+    ui_ok || return 0
+    [ -z "${KESTREL_WINE_NO_BANNER:-}" ] || return 0
+    BANNER=$(mktemp "${TMPDIR:-/tmp}/kestrel-wine-banner.XXXXXX" 2>/dev/null) || { BANNER=; return 0; }
+    trap banner_stop EXIT
+    "$SETUP_UI" banner "$1" "$BANNER" 9>&- >/dev/null 2>&1 < /dev/null &
+}
+banner_stop() { [ -z "${BANNER:-}" ] || rm -f "$BANNER"; BANNER=; }
+# the banner again when a set-up or error window took its place: after the set-up window, and when the program starts
+# (the program may take seconds more to show its window)
+banner_resume() { [ -n "${BANNER:-}" ] || [ -z "${BANNER_NAME:-}" ] || banner_start "$BANNER_NAME"; }
+# 0 try again, 3 delete everything and set up again, other: give up
+ui_error() {
+    banner_stop
+    if ui_ok; then "$SETUP_UI" error 9>&- >/dev/null 2>&1; return $?; fi
+    say_err "Windows apps could not start: the Windows folder is damaged or was not set up completely"
+    return 1
+}
+# 0 for Run
+ui_ask() { # FILE
+    if ui_ok; then "$SETUP_UI" ask "$1" 9>&- >/dev/null 2>&1; return $?; fi
+    say_err "not started: $1 was never run before, and there is no display to ask on"
+    return 1
+}
+
+# --- the Windows folder
+# copies the files a .copies list names from wine/ into FOLDER: one cp per folder of names that keep their file name
+copies_apply() { # FOLDER LIST
+    ca_to=$1 ca_list=$2 ca_dir=
+    set --
+    while IFS=$TAB read -r ca_dst ca_src; do
+        [ -n "$ca_dst" ] && [ -n "$ca_src" ] || continue
+        case /$ca_dst/$ca_src/ in */../*|//*) say_err "bad line in $ca_list: $ca_dst"; return 1 ;; esac
+        ca_d=${ca_dst%/*}
+        [ "$ca_d" != "$ca_dst" ] || ca_d=.
+        if [ "${ca_dst##*/}" != "${ca_src##*/}" ]; then
+            mkdir -p "$ca_to/$ca_d" && cp -- "$WINE_DIR/$ca_src" "$ca_to/$ca_dst" || return 1
+            continue
+        fi
+        if [ "$ca_d" != "$ca_dir" ]; then
+            if [ $# -gt 0 ]; then cp -- "$@" "$ca_to/$ca_dir/" || return 1; fi
+            set --
+            ca_dir=$ca_d
+            mkdir -p "$ca_to/$ca_dir" || return 1
+        fi
+        set -- "$@" "$WINE_DIR/$ca_src"
+    done < "$ca_list"
+    if [ $# -gt 0 ]; then cp -- "$@" "$ca_to/$ca_dir/" || return 1; fi
+}
+# the user's own folder name, the drive links and the five folders of the Linux home
+fixups() { # FOLDER
+    fx_u=$1/drive_c/users/$ME
+    if [ "$ME" != user ] && [ -d "$1/drive_c/users/user" ]; then
+        mv "$1/drive_c/users/user" "$fx_u" || return 1
+        fx_esc=$(printf '%s' "$ME" | sed -e 's/[\\"]/\\\\&/g' -e 's/[&|]/\\&/g')
+        sed -i "s|^\"USERNAME\"=\"user\"\$|\"USERNAME\"=\"$fx_esc\"|" "$1/user.reg" || return 1
+        # every path the template's registry holds below C:\users\user (the temporary folder, the shell folders, the
+        # profile path): Wine never rewrites most of them, and the old folder no longer exists
+        for fx_r in user.reg system.reg userdef.reg; do
+            [ -f "$1/$fx_r" ] || continue
+            sed -i -e 's|\\\\users\\\\user\\\\|\\\\users\\\\'"$fx_esc"'\\\\|g' \
+                -e 's|\\\\users\\\\user"|\\\\users\\\\'"$fx_esc"'"|g' "$1/$fx_r" || return 1
+        done
+    fi
+    mkdir -p "$1/dosdevices" || return 1
+    ln -sfn ../drive_c "$1/dosdevices/c:" && ln -sfn / "$1/dosdevices/z:" || return 1
+    for fx_f in Documents:DOCUMENTS Downloads:DOWNLOAD Music:MUSIC Pictures:PICTURES Videos:VIDEOS; do
+        fx_t=
+        ! command -v xdg-user-dir >/dev/null 2>&1 || fx_t=$(xdg-user-dir "${fx_f#*:}" 2>/dev/null) || fx_t=
+        case $fx_t in ""|"$HOME"|"$HOME/") fx_t=$HOME/${fx_f%:*} ;; esac
+        mkdir -p "$fx_t" 2>/dev/null
+        [ -d "$fx_t" ] || continue
+        fx_p=$fx_u/${fx_f%:*}
+        [ -L "$fx_p" ] || rm -rf "$fx_p"
+        ln -sfn "$fx_t" "$fx_p" || return 1
+    done
+}
+# DXVK into the folder: the x64 build for system32, the x86 one for syswow64 (copies)
+dxvk_place() { # FOLDER
+    for dp in x64:system32 x32:syswow64; do
+        dp_from=$KW/dxvk/${dp%:*} dp_to=$1/drive_c/windows/${dp#*:}
+        [ -d "$dp_from" ] && [ -d "$dp_to" ] || continue
+        for dp_f in "$dp_from"/*.dll; do
+            [ -f "$dp_f" ] || continue
+            rm -f "$dp_to/${dp_f##*/}" && cp -- "$dp_f" "$dp_to/" || return 1
+        done
+    done
+}
+# removes a folder and everything below it, never what a link names (a link given is removed alone)
+tree_gone() { # PATH
+    if [ -L "$1" ]; then rm -f "$1"; return; fi
+    [ -d "$1" ] || return 0
+    # (folders without write permission first get it; chmod -R does not follow the links it meets)
+    chmod -R u+rwx "$1" 2>/dev/null
+    rm -rf "$1"
+}
+folder_setup() {
+    fs_new=$PFX.kestrel-new
+    step 2 "Setting up the Windows folder"
+    # a set-up that was interrupted (rm never follows the links into the home), and what a Delete all that was cut off
+    # left (it renames the folder first)
+    rm -rf "$fs_new"
+    tree_gone "$PFX.kestrel-deleting"
+    mkdir -p "${PFX%/*}" || return 1
+    cp -R "$KW/template" "$fs_new" || return 1
+    step 20 "Copying Windows files"
+    copies_apply "$fs_new" "$KW/template/.copies" || return 1
+    rm -f "$fs_new/.copies"
+    [ "$(cat "$fs_new/.update-timestamp" 2>/dev/null)" = 0 ] || echo 0 > "$fs_new/.update-timestamp" || return 1
+    step 80 "Linking your folders"
+    fixups "$fs_new" || return 1
+    dxvk_place "$fs_new" || return 1
+    cat "$KW/WINE_BUILD" > "$fs_new/.kestrel-wine-build" || return 1
+    [ -f "$fs_new/system.reg" ] || return 1
+    mv "$fs_new" "$PFX" || return 1
+    step 100 "Done"
+}
+folder_update() {
+    step 5 "Bringing the Windows folder up to date"
+    # (without a display: Wine's own "configuration is being updated" box would sit over Kestrel's progress window; wineboot
+    # then uses the null driver, and the next start, after wineserver has ended, opens on Wayland. An unset WAYLAND_DISPLAY
+    # is not enough: libwayland then tries wayland-0, so it names a socket that does not exist)
+    ( unset DISPLAY; WAYLAND_DISPLAY=/nonexistent/kestrel-no-display; export WAYLAND_DISPLAY
+      w_bounded wineboot -u ) > /dev/null 2>&1 || return 1
+    if command -v timeout >/dev/null 2>&1; then timeout "$STEP_WAIT" "$WINE_DIR/bin/wineserver" -w 9>&- || ws -k; else ws -w; fi
+    dxvk_place "$PFX" || return 1
+    cat "$KW/WINE_BUILD" > "$PFX/.kestrel-wine-build" || return 1
+    step 100 "Done"
+}
+# yes when the folder was made or updated by another Wine build than the bundle's
+needs_update() {
+    nu_want=$(cat "$KW/WINE_BUILD" 2>/dev/null) || nu_want=
+    nu_have=$(cat "$PFX/.kestrel-wine-build" 2>/dev/null) || nu_have=
+    [ -n "$nu_want" ] && [ "$nu_want" != "$nu_have" ]
+}
+# the revision of share/kestrel-settings.reg (its second line, "; kestrel-settings N"), when the folder is behind it
+settings_behind() {
+    sb_want=$(sed -n '2s/^; kestrel-settings \([0-9][0-9]*\)$/\1/p' "$KW/share/kestrel-settings.reg" 2>/dev/null)
+    sb_have=$(cat "$PFX/.kestrel-settings-rev" 2>/dev/null) || sb_have=
+    case $sb_have in ""|*[!0-9]*) sb_have=0 ;; esac
+    [ -n "$sb_want" ] && [ "$sb_have" -lt "$sb_want" ] && echo "$sb_want"
+}
+settings_sync() {
+    ss_rev=$(settings_behind) || return 0
+    w_bounded regedit /S "$(zpath "$KW/share/kestrel-settings.reg")" > /dev/null 2>&1 || return 1
+    echo "$ss_rev" > "$PFX/.kestrel-settings-rev"
+}
+# one round: set up, check, update, settings
+folder_check() {
+    if [ ! -e "$PFX" ]; then with_progress folder_setup || return 1; fi
+    [ -f "$PFX/system.reg" ] || return 1
+    if needs_update; then with_progress folder_update || return 1; fi
+    settings_sync
+}
+# with the lock held: the folder exists, matches the bundle and has Kestrel's settings
+folder_ready() {
+    fr_n=0
+    while :; do
+        folder_check && return 0
+        fr_n=$((fr_n + 1))
+        [ "$fr_n" -le 3 ] || return 1
+        ui_error
+        case $? in
+            0) ;;
+            3)
+                [ -x "$MANAGER" ] || { say_err "the Windows apps window is missing"; return 1; }
+                "$MANAGER" --delete-all 9>&- || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+# --- the size of Windows programs (DPI)
+# the scale the size setting asks for: a fixed size, else the desktop's (KDE: kscreen-doctor, GNOME: Mutter; XFCE and the
+# others, and KDE or GNOME when their tool is missing, fails or names no scale: the first line of Kestrel's /run/kestrel/scale),
+# else 1
+wanted_scale() {
+    ws_size=$(awk '$1 == "size" { v = $2 } END { print v }' "$CONF/settings" 2>/dev/null)
+    case $ws_size in
+        100|125|150|175|200|225|250|275|300) awk -v s="$ws_size" 'BEGIN { printf "%.2f\n", s / 100 }'; return ;;
+    esac
+    ws_v=
+    case ${XDG_CURRENT_DESKTOP:-} in
+        *KDE*) ! command -v kscreen-doctor >/dev/null 2>&1 || ws_v=$(scale_ok "$(kscreen-doctor -j 2>/dev/null | scale_kde)") ;;
+        *GNOME*) ! command -v gdbus >/dev/null 2>&1 || ws_v=$(scale_ok "$(gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+                --object-path /org/gnome/Mutter/DisplayConfig \
+                --method org.gnome.Mutter.DisplayConfig.GetCurrentState 2>/dev/null | scale_gnome)") ;;
+    esac
+    [ -n "$ws_v" ] || ws_v=$(scale_ok "$(head -n 1 "${KESTREL_SCALE_FILE:-/run/kestrel/scale}" 2>/dev/null)")
+    printf '%s\n' "${ws_v:-1.00}"
+}
+# a scale of 1 to 4 as "N.NN", else nothing
+scale_ok() { awk -v s="$1" 'BEGIN { if (s ~ /^[0-9]+(\.[0-9]+)?$/ && s + 0 >= 1 && s + 0 <= 4) printf "%.2f\n", s }'; }
+# KDE: kscreen-doctor -j, the scale of the first enabled output
+scale_kde() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I -c '
+import json, sys
+try:
+    outs = json.load(sys.stdin).get("outputs", [])
+    for o in outs:
+        if o.get("enabled", True):
+            print(o.get("scale", 1)); break
+except Exception:
+    pass'
+    else
+        tr ',' '\n' | sed -n 's/.*"scale"[^0-9]*\([0-9.][0-9.]*\).*/\1/p' | head -n 1
+    fi
+}
+# GNOME: Mutter's GetCurrentState reply, the scale of the primary logical monitor (else the first)
+scale_gnome() {
+    awk '{ t = t $0 } END {
+        s = ""; r = t
+        while (match(r, /\(-?[0-9]+, -?[0-9]+, [0-9.]+, (uint32 )?[0-9]+, (true|false), \[/)) {
+            m = substr(r, RSTART, RLENGTH); r = substr(r, RSTART + RLENGTH)
+            split(m, f, ", "); v = f[3]
+            if (s == "") s = v
+            if (m ~ /, true, \[$/) { s = v; break }
+        }
+        print s }'
+}
+dpi_of() { awk -v s="$1" 'BEGIN { printf "%d\n", s * 96 + 0.5 }'; }
+wanted_dpi() { dpi_of "$(wanted_scale)"; }
+written_dpi() { wd=$(cat "$PFX/.kestrel-dpi" 2>/dev/null) || wd=; case $wd in ""|*[!0-9]*) echo 0 ;; *) echo "$wd" ;; esac; }
+# Kestrel's Windows theme (kestrel-wine-theme): the registry text for DPI (the theme, colours, title bars, fonts), empty
+# without it; and its theme file, written into the folder
+look_theme() { # reg DPI | msstyles DPI FILE
+    if [ -n "$THEME_CMD" ]; then "$THEME_CMD" "$@"; return; fi
+    command -v python3 >/dev/null 2>&1 && [ -f "$THEME" ] || return 1
+    python3 -I "$THEME" "$@"
+}
+look_reg() { look_theme reg "$1" 2>/dev/null | grep -v '^REGEDIT4$'; }
+THEME_FILE=drive_c/windows/resources/themes/kestrel/kestrel.msstyles
+# with the lock held, before a start: the wanted DPI and the desktop theme's look (Kestrel's Windows theme file and the
+# registry values that select it) written into the folder when no Windows program runs (Wine reads both when its first
+# process starts); .kestrel-dpi and .kestrel-look (a checksum) say what is written. The look is made for the DPI (its
+# images), so a new DPI writes it again; a theme file that is missing is written again too
+dpi_sync() {
+    ds_want=$(wanted_dpi)
+    ds_look=$(look_reg "$ds_want")
+    ds_sum=
+    [ -z "$ds_look" ] || ds_sum=$(printf '%s\n' "$ds_look" | sha256sum | cut -c1-16)
+    ds_dpi=; [ "$ds_want" = "$(written_dpi)" ] || ds_dpi=1
+    [ "$ds_sum" != "$(cat "$PFX/.kestrel-look" 2>/dev/null)" ] || [ ! -f "$PFX/$THEME_FILE" ] || ds_sum=
+    [ -n "$ds_dpi" ] || [ -n "$ds_sum" ] || return 0
+    [ "$(programs_open)" = 0 ] || return 0
+    # (the theme file first: the registry names it, and a folder without it would fall back to Wine's own look)
+    if [ -n "$ds_sum" ] && ! look_theme msstyles "$ds_want" "$PFX/$THEME_FILE" > /dev/null 2>&1; then
+        say_err "the Windows theme could not be written"
+        ds_sum=
+        [ -n "$ds_dpi" ] || return 1
+    fi
+    ds_reg=$(mktemp) || return 1
+    ds_hex=$(printf '%08x' "$ds_want")
+    {
+        printf 'REGEDIT4\n'
+        [ -z "$ds_dpi" ] ||
+            printf '\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n"LogPixels"=dword:%s\n\n[HKEY_CURRENT_USER\\Software\\Wine\\Fonts]\n"LogPixels"=dword:%s\n' \
+                "$ds_hex" "$ds_hex"
+        [ -z "$ds_sum" ] || printf '%s\n' "$ds_look"
+    } > "$ds_reg"
+    w regedit /S "$(zpath "$ds_reg")" > /dev/null 2>&1
+    ds_rc=$?
+    rm -f "$ds_reg"
+    [ "$ds_rc" = 0 ] || return 1
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 20 "$WINE_DIR/bin/wineserver" -w 9>&- || ws -k
+    else
+        ws -w
+    fi
+    [ -z "$ds_dpi" ] || echo "$ds_want" > "$PFX/.kestrel-dpi"
+    [ -z "$ds_sum" ] || echo "$ds_sum" > "$PFX/.kestrel-look"
+}
+
+# --- per-program registry values, each written only when it changes (the folder's own lists say what is written)
+# Wine reads AppCompatFlags\Layers at each process start, the value named by the program's full path (lower case, as the
+# key) first. Size Enlarged: "~ DPIUNAWARE" lays the program out at 96 DPI and enlarges its picture. Size Game:
+# "~ HIGHDPIAWARE" makes it system-DPI aware, so it sees the screen's real pixels and a fullscreen game at the screen's
+# own resolution fills it.
+layer_word() { # SIZE: the Layers word the size wants, nothing for auto
+    case $1 in
+        enlarged) echo DPIUNAWARE ;;
+        game) echo HIGHDPIAWARE ;;
+    esac
+}
+# the word .kestrel-layers holds for KEY, nothing when none is written
+layer_written() { # KEY
+    [ -f "$PFX/.kestrel-layers" ] || return 0
+    K=$1 awk -F '\t' '$1 == ENVIRON["K"] { w = (NF > 1 && $2 != "") ? $2 : "DPIUNAWARE" } END { if (w != "") print w }' \
+        "$PFX/.kestrel-layers"
+}
+layers_sync() { # KEY SIZE (auto|enlarged|game)
+    ls_f=$PFX/.kestrel-layers
+    ls_want=$(layer_word "$2")
+    ls_have=$(layer_written "$1")
+    [ "$ls_want" = "$ls_have" ] && return 0
+    if [ -n "$ls_want" ]; then
+        w reg add "$LAYERS_KEY" /v "$1" /d "~ $ls_want" /f > /dev/null 2>&1 || return 1
+    elif ! w reg delete "$LAYERS_KEY" /v "$1" /f > /dev/null 2>&1 &&
+        w reg query "$LAYERS_KEY" /v "$1" > /dev/null 2>&1; then
+        return 1 # still there (not merely missing): the line stays, so the next start tries again
+    fi
+    { [ -f "$ls_f" ] && K=$1 awk -F '\t' '$1 != ENVIRON["K"]' "$ls_f"
+      [ -z "$ls_want" ] || printf '%s\t%s\n' "$1" "$ls_want"; } | replace "$ls_f"
+}
+
+# --- lists
+# the line of programs.tsv or recent.tsv for HASH: "KEY<TAB>WINPATH<TAB>ARGS"
+# a program's name: programs.tsv's name or recent.tsv's file name, else the last part of its Windows path
+name_of() { # HASH WINPATH
+    no_n=$(H=$1 awk -F '\t' '$1 == ENVIRON["H"] && $5 != "" { print $5; exit }' "$CONF/programs.tsv" 2>/dev/null)
+    [ -n "$no_n" ] || no_n=$(H=$1 awk -F '\t' '$1 == ENVIRON["H"] && $4 != "" { print $4; exit }' "$CONF/recent.tsv" 2>/dev/null)
+    [ -n "$no_n" ] || no_n=${2##*\\}
+    printf '%s\n' "$no_n"
+}
+lookup() { # HASH
+    H=$1 awk -F '\t' '$1 == ENVIRON["H"] { print $2 "\t" $3 "\t" $4; f = 1; exit } END { exit !f }' "$CONF/programs.tsv" 2>/dev/null &&
+        return 0
+    H=$1 awk -F '\t' '$1 == ENVIRON["H"] { print $2 "\t" $3 "\t"; f = 1; exit } END { exit !f }' "$CONF/recent.tsv" 2>/dev/null
+}
+# writes FILE from stdin, atomically
+replace() { # FILE
+    rp_t=$(mktemp "$1.XXXXXX") || return 1
+    cat > "$rp_t" && mv -f "$rp_t" "$1" || { rm -f "$rp_t"; return 1; }
+}
+# an .exe opened from a file goes to the top of recent.tsv (unless it is an installed program)
+recent_add() { # HASH KEY WINPATH NAME
+    case $2$3$4 in *"$TAB"*|*"$NL"*) return 0 ;; esac
+    ! K=$2 awk -F '\t' '$2 == ENVIRON["K"] { f = 1 } END { exit !f }' "$CONF/programs.tsv" 2>/dev/null || return 0
+    { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"
+      H=$1 awk -F '\t' '$1 != ENVIRON["H"]' "$CONF/recent.tsv" 2>/dev/null; } | head -n 30 | replace "$CONF/recent.tsv"
+}
+
+# --- the one-time question ("Run this Windows program?"): once per file at its place with its content
+ask_record() { # FILE (resolved): "path<TAB>size<TAB>mtime<TAB>sha256 of the first MiB"
+    ar_sm=$(stat -c '%s %Y' -- "$1") || return 1
+    ar_h=$(head -c 1048576 -- "$1" | sha256sum | cut -d' ' -f1) || return 1
+    printf '%s\t%s\t%s\t%s\n' "$1" "${ar_sm% *}" "${ar_sm#* }" "$ar_h"
+}
+ask_once() { # FILE (resolved): 0 = start
+    case $1 in *"$NL"*) ui_ask "$1"; return ;; esac
+    ao_rec=$(ask_record "$1") || return 1
+    [ -f "$CONF/asked" ] && grep -qxF -- "$ao_rec" "$CONF/asked" && return 0
+    ui_ask "$1" || return 1
+    mkdir -p "$CONF" || return 1
+    { cat "$CONF/asked" 2>/dev/null; printf '%s\n' "$ao_rec"; } | tail -n 500 | replace "$CONF/asked"
+    return 0
+}
+
+# --- starting
+# the menu's watcher (kestrel-windows-menu watch): one at a time (a second one exits), in a session of its own
+menu_watch() {
+    [ -x "$MENU" ] || return 0
+    if command -v setsid > /dev/null 2>&1; then
+        setsid "$MENU" watch > /dev/null 2>&1 < /dev/null 9>&- &
+    else
+        nohup "$MENU" watch > /dev/null 2>&1 < /dev/null 9>&- &
+    fi
+}
+# with the lock held: prepares the folder for the program, starts it, drops the lock, waits for it, syncs the menu
+start_program() { # KEY WINPATH KIND (exe|msi) RUNHASH ARGFILE [ARGS...]
+    sp_key=$1 sp_win=$2 sp_kind=$3 sp_hash=$4 sp_argf=$5
+    shift 5
+    set -- $(options_of "$sp_key") "$@"
+    sp_size=$1 sp_rend=$2 sp_theme=$3
+    shift 3
+    dpi_sync || say_err "the size of Windows programs could not be set"
+    layers_sync "$sp_key" "$sp_size" || say_err "the program's size could not be set"
+    # the shortcut's own arguments come first, then the ones given here
+    sp_n=$#
+    if [ -n "$sp_argf" ] && [ -s "$sp_argf" ]; then
+        while IFS= read -r sp_a; do set -- "$@" "$sp_a"; done < "$sp_argf"
+        while [ "$sp_n" -gt 0 ]; do sp_a=$1; shift; set -- "$@" "$sp_a"; sp_n=$((sp_n - 1)); done
+    fi
+    if [ "$sp_kind" = msi ]; then set -- msiexec /i "$sp_win" "$@"; else set -- "$sp_win" "$@"; fi
+    sp_dir=$(unix_path "$sp_win")
+    sp_dir=${sp_dir%/*}
+    [ -z "${START_DIR:-}" ] || sp_dir=$START_DIR
+    banner_resume
+    # (a program started from a terminal keeps its input: an asynchronous list would otherwise read /dev/null)
+    exec 8<&0
+    (
+        apply_env "$sp_rend" "$sp_theme"
+        [ -z "$sp_dir" ] || cd "$sp_dir" 2>/dev/null || cd "$HOME" || true
+        exec "$WINE_DIR/bin/wine" "$@" 0<&8 8<&- 9>&-
+    ) &
+    sp_pid=$!
+    exec 8<&-
+    # Wine's menu builder writes visible entries while an installer runs: the watcher hides them (and writes Kestrel's)
+    # within seconds, not only after the installer ends
+    menu_watch
+    # for restart: the program's id and the arguments given here, one per line, in a file named by the pid (the files of
+    # programs that ended without removing theirs go first)
+    start_files_clean
+    if [ -n "$sp_hash" ] && [ -n "$RUNDIR" ] && mkdir -p "$RUNDIR" 2>/dev/null; then
+        printf '%s\n%s' "$sp_hash" "${RUN_EXTRA:-}" > "$RUNDIR/$sp_pid"
+    fi
+    lock_drop
+    wait "$sp_pid"
+    sp_rc=$?
+    banner_stop  # (the program ended: also when it never showed a window)
+    BANNER_NAME=
+    [ -z "$RUNDIR" ] || rm -f "$RUNDIR/$sp_pid"
+    if [ -x "$MENU" ]; then
+        "$MENU" sync > /dev/null 2>&1 || true
+        # an installer may leave another process at work (an uninstaller copies itself and ends at once): the watcher
+        # syncs again while programs of the folder run
+        menu_watch
+    fi
+    return "$sp_rc"
+}
+# RUN_EXTRA: the extra arguments of a run, one per line, kept for restart
+extra_lines() { RUN_EXTRA=; for ex_a in "$@"; do RUN_EXTRA=$RUN_EXTRA$ex_a$NL; done; }
+
+cmd_open() { # FILE [ARGS...]
+    [ $# -ge 1 ] || die "usage: kestrel-wine open FILE [ARGS...]"
+    [ -f "$1" ] || die "no such file: $1"
+    co_real=$(realpath -- "$1") || die "no such file: $1"
+    shift
+    case $(lower "$co_real") in *.msi) co_kind=msi ;; *) co_kind=exe ;; esac
+    ask_once "$co_real" || exit 0
+    banner_start "${co_real##*/}"
+    lock_take || die "the lock in $CONF could not be taken"
+    base_env
+    folder_ready || exit 1
+    co_win=$(win_path "$co_real")
+    co_key=$(lower "$co_win")
+    co_hash=
+    if [ "$co_kind" = exe ]; then
+        co_hash=$(hash_of "$co_key")
+        recent_add "$co_hash" "$co_key" "$co_win" "${co_real##*/}"
+    fi
+    extra_lines "$@"
+    start_program "$co_key" "$co_win" "$co_kind" "$co_hash" "" "$@"
+}
+cmd_run() { # HASH [ARGS...]
+    [ $# -ge 1 ] || die "usage: kestrel-wine run HASH [ARGS...]"
+    cr_hash=$1
+    shift
+    case $cr_hash in ""|*[!0-9A-Za-z]*) die "not a program id: $cr_hash" ;; esac
+    cr_line=$(lookup "$cr_hash") || die "no Windows program has the id $cr_hash"
+    cr_key=${cr_line%%"$TAB"*}; cr_rest=${cr_line#*"$TAB"}
+    cr_win=${cr_rest%%"$TAB"*}; cr_args=${cr_rest#*"$TAB"}
+    banner_start "$(name_of "$cr_hash" "$cr_win")"
+    lock_take || die "the lock in $CONF could not be taken"
+    base_env
+    folder_ready || exit 1
+    cr_argf=
+    if [ -n "$cr_args" ]; then
+        cr_argf=$(mktemp) || exit 1
+        split_args "$cr_args" > "$cr_argf"
+    fi
+    extra_lines "$@"
+    start_program "$cr_key" "$cr_win" exe "$cr_hash" "$cr_argf" "$@"
+    cr_rc=$?
+    [ -z "$cr_argf" ] || rm -f "$cr_argf"
+    return "$cr_rc"
+}
+cmd_installer() { # FILE [ARGS...]
+    [ $# -ge 1 ] || die "usage: kestrel-wine installer FILE [ARGS...]"
+    [ -f "$1" ] || die "no such file: $1"
+    ci_real=$(realpath -- "$1") || die "no such file: $1"
+    shift
+    case $(lower "$ci_real") in *.msi) ci_kind=msi ;; *) ci_kind=exe ;; esac
+    banner_start "${ci_real##*/}"
+    lock_take || die "the lock in $CONF could not be taken"
+    base_env
+    folder_ready || exit 1
+    ci_win=$(win_path "$ci_real")
+    # a program inside the Windows folder (a program's uninstaller, as the manager's Uninstall starts it) starts in a
+    # neutral folder, C:\windows: started in its program's folder it keeps that folder in use, and its first try to delete
+    # it fails (Inno Setup's uninstaller retries later, others may leave it); an installer from elsewhere starts in its own
+    # folder
+    START_DIR=
+    case $ci_win in [Cc]:\\*) START_DIR=$PFX/drive_c/windows ;; esac
+    RUN_EXTRA=
+    start_program "$(lower "$ci_win")" "$ci_win" "$ci_kind" "" "" "$@"
+}
+cmd_stop() {
+    [ -d "$PFX" ] || return 0
+    base_env
+    [ -z "$(wine_procs)" ] && return 0
+    if command -v timeout >/dev/null 2>&1; then timeout 10 "$WINE_DIR/bin/wineserver" -k; else ws -k; fi 2>/dev/null
+    cs_i=0
+    while [ "$cs_i" -lt 10 ]; do
+        [ -n "$(wine_procs)" ] || return 0
+        sleep 0.5 2>/dev/null || sleep 1
+        cs_i=$((cs_i + 1))
+    done
+    cs_left=$(wine_procs | cut -d' ' -f1 | tr '\n' ' ')
+    [ -z "$cs_left" ] || kill $cs_left 2>/dev/null
+    sleep 1
+    for cs_p in $cs_left; do ! kill -0 "$cs_p" 2>/dev/null || kill -9 "$cs_p" 2>/dev/null; done
+    return 0
+}
+cmd_restart() {
+    cr_list=
+    start_files_clean
+    if [ -n "$RUNDIR" ] && [ -d "$RUNDIR" ]; then
+        for cr_f in "$RUNDIR"/*; do
+            [ -f "$cr_f" ] && cr_list="$cr_list $cr_f"
+        done
+    fi
+    cr_keep=$(mktemp -d) || exit 1
+    for cr_f in $cr_list; do cp "$cr_f" "$cr_keep/${cr_f##*/}"; done
+    cmd_stop
+    for cr_f in "$cr_keep"/*; do
+        [ -f "$cr_f" ] || continue
+        (
+            set --
+            while IFS= read -r cr_a; do set -- "$@" "$cr_a"; done < "$cr_f"
+            [ $# -ge 1 ] || exit 0
+            KESTREL_WINE_NO_BANNER=1 nohup "$0" run "$@" > /dev/null 2>&1 &
+        )
+    done
+    rm -rf "$cr_keep"
+}
+cmd_dpi() { echo "$(wanted_dpi) $(written_dpi)"; }
+cmd_status() {
+    # (the manager asks every few seconds while it is shown: the files of programs that ended go)
+    start_files_clean
+    cs_n=$(programs_open)
+    if [ "$(wanted_dpi)" != "$(written_dpi)" ] && [ -d "$PFX" ]; then echo "$cs_n stale"; else echo "$cs_n"; fi
+}
+
+main() {
+    paths || exit 1
+    [ -x "$WINE_DIR/bin/wine" ] || die "Windows apps are not installed"
+    cmd=${1:-}
+    [ $# = 0 ] || shift
+    case $cmd in
+        open) cmd_open "$@" ;;
+        run) cmd_run "$@" ;;
+        installer) cmd_installer "$@" ;;
+        stop) cmd_stop ;;
+        restart) cmd_restart ;;
+        dpi) cmd_dpi ;;
+        status) cmd_status ;;
+        *) echo "usage: kestrel-wine open FILE [ARGS...] | run HASH [ARGS...] | installer FILE [ARGS...] | stop | restart | dpi | status" >&2
+           exit 2 ;;
+    esac
+}
+
+[ -n "${KESTREL_WINE_LIB:-}" ] || main "$@"

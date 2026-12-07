@@ -154,12 +154,16 @@ class AppCatalogTest {
         val c = AppCatalog(repoFile("guest/tools/share/apps"))
         assertEquals(15, c.apps.size)
         assertEquals("firefox", c.apps.first().id)
-        assertEquals("vscode", c.apps.last().id) // ORDER groups the categories (Place by category), development last
+        assertEquals("vscode", c.apps.last().id) // ORDER groups the categories (Place by category), development last at level 1
         assertNotNull(c.find("vscode"))
         for (a in c.apps) assertNotNull("${a.id} has a shipped icon", c.iconFile(a))
         for (a in c.apps) assertTrue("${a.id} has a valid category", a.category.isNotEmpty())
         assertEquals(listOf("firefox", "chromium", "google-chrome", "thunderbird", "qbittorrent"), c.apps.filter { it.category == "internet" }.map { it.id })
         assertEquals(listOf("vscode"), c.apps.filter { it.category == "development" }.map { it.id })
+        // at level 2 the System category's Windows apps follows, last
+        val c2 = AppCatalog(repoFile("guest/tools/share/apps"), 2)
+        assertEquals("windows-apps", c2.apps.last().id)
+        assertEquals(listOf("windows-apps"), c2.apps.filter { it.category == "system" }.map { it.id })
         assertEquals(listOf("com.microsoft.VSCode", "code", "com.microsoft.VSCode.UrlHandler", "code-url-handler"), c.find("vscode")!!.launchers("debian"))
         assertFalse(c.find("vscode")!!.available("arch"))
         assertTrue(c.find("gimp")!!.available("arch"))
@@ -274,5 +278,144 @@ class AppCatalogTest {
         // tools with share/apps-builtin: the store's choice, running or not
         File(t, "share/apps-builtin").mkdirs()
         assertEquals(chosen, AppCatalog.folderFor(t, true) { chosen })
+    }
+
+    // ---- bundle entries: keys, the update state, version order ----
+
+    private fun bundleApp(id: String, version: String, vararg more: String) = app(id, "name\tW", "needs\t2", "pkgs.debian\tlibw zstd tar",
+        "installed\t/opt/w/VERSION", "bundle-version\t$version", "bundle-file\tw_${version}_arm64.tar.zst", "bundle-size\t1000",
+        "bundle-unpacked\t5000", "bundle-sha256\t" + "0".repeat(64), "bundle-url\thttps://example.invalid/w", *more)
+
+    private fun version(v: String) { File(root, "opt/w").mkdirs(); File(root, "opt/w/VERSION").writeText(v) }
+
+    @Test fun bundleKeysAreRead() {
+        bundleApp("w", "11.16-k2", "about\tPrograms start slower.")
+        app("a", "name\tA", "pkgs.debian\ta", "bundle-size\t77")
+        app("b", "name\tB", "bundle-file\tb.tar.zst", "bundle-version\t1/2", "bundle-size\t12x")
+        order("w", "a", "b")
+        val c = AppCatalog(cat, 2)
+        val (w, a, b) = c.apps
+        assertTrue(w.isBundle)
+        assertEquals("11.16-k2", w.bundleVersion)
+        assertEquals(1000L, w.bundleSize)
+        assertEquals("Programs start slower.", w.about)
+        // not a bundle without bundle-file; no about is empty
+        assertFalse(a.isBundle)
+        assertEquals(0L, a.bundleSize)
+        assertEquals("", a.about)
+        // values outside the guest's checks are not used
+        assertTrue(b.isBundle)
+        assertEquals(null, b.bundleVersion)
+        assertEquals(0L, b.bundleSize)
+    }
+
+    @Test fun bundleStates() {
+        bundleApp("w", "11.16-k2")
+        order("w")
+        val w = AppCatalog(cat, 2).apps[0]
+        assertEquals(State.NOT_INSTALLED, AppCatalog.state(w, root, "debian"))
+        assertEquals(State.NOT_AVAILABLE, AppCatalog.state(w, root, "arch"))
+        version("11.16-k1\n")
+        assertEquals(State.UPDATE, AppCatalog.state(w, root, "debian"))
+        // installed wins over not available, as for packages
+        assertEquals(State.UPDATE, AppCatalog.state(w, root, "arch"))
+        version("11.16-k2\n")
+        assertEquals(State.INSTALLED, AppCatalog.state(w, root, "debian"))
+        version("11.16-k2")
+        assertEquals(State.INSTALLED, AppCatalog.state(w, root, "debian"))
+        // a catalog older than what is installed changes nothing
+        version("11.16-k10\n")
+        assertEquals(State.INSTALLED, AppCatalog.state(w, root, "debian"))
+        version("12.0-k1\n")
+        assertEquals(State.INSTALLED, AppCatalog.state(w, root, "debian"))
+        // only the first line counts
+        version("11.16-k1\n11.16-k3\n")
+        assertEquals(State.UPDATE, AppCatalog.state(w, root, "debian"))
+        // an empty VERSION is older than any catalog version
+        version("")
+        assertEquals(State.UPDATE, AppCatalog.state(w, root, "debian"))
+    }
+
+    @Test fun anUnreadableVersionFileIsInstalledNotUpdate() {
+        bundleApp("w", "11.16-k2")
+        order("w")
+        val w = AppCatalog(cat, 2).apps[0]
+        // there but not readable as a file (a folder in its place): no version known, so no Update
+        File(root, "opt/w/VERSION").mkdirs()
+        assertEquals(State.INSTALLED, AppCatalog.state(w, root, "debian"))
+        File(root, "opt/w/VERSION").delete()
+        // a file without read permission (where the test user's permissions apply)
+        version("11.16-k1\n")
+        val f = File(root, "opt/w/VERSION")
+        if (f.setReadable(false, false) && !f.canRead()) assertEquals(State.INSTALLED, AppCatalog.state(w, root, "debian"))
+        f.setReadable(true, false)
+        // readable and empty: older than any version
+        version("")
+        assertEquals(State.UPDATE, AppCatalog.state(w, root, "debian"))
+    }
+
+    @Test fun bundleVersionFileIsFoundThroughLinksLikeInstalledPaths() {
+        bundleApp("w", "11.16-k2")
+        order("w")
+        val w = AppCatalog(cat, 2).apps[0]
+        File(root, "srv/w-1").mkdirs()
+        File(root, "srv/w-1/VERSION").writeText("11.16-k1\n")
+        link("opt/w", "/srv/w-1")
+        assertEquals(State.UPDATE, AppCatalog.state(w, root, "debian"))
+        // a link out of the root is not followed: not installed
+        File(tmp, "outside").mkdirs()
+        File(tmp, "outside/VERSION").writeText("11.16-k2\n")
+        Files.delete(File(root, "opt/w").toPath())
+        link("opt/w", "../../outside")
+        assertEquals(State.NOT_INSTALLED, AppCatalog.state(w, root, "debian"))
+    }
+
+    @Test fun anUnusableCatalogVersionIsNeverAnUpdate() {
+        app("w", "name\tW", "pkgs.debian\tw", "installed\t/opt/w/VERSION", "bundle-file\tw.tar.zst", "bundle-version\t99 beta")
+        order("w")
+        version("1\n")
+        assertEquals(State.INSTALLED, AppCatalog.state(AppCatalog(cat, 2).apps[0], root, "debian"))
+    }
+
+    @Test fun bundleEntryIsHiddenBelowLevelTwo() {
+        bundleApp("w", "11.16-k1")
+        app("a", "name\tA", "pkgs.debian\ta")
+        order("a", "w")
+        assertEquals(listOf("a"), AppCatalog(cat, 1).apps.map { it.id })
+        assertEquals(listOf("a", "w"), AppCatalog(cat, 2).apps.map { it.id })
+        // the repository's catalog: the bundle entry shows at level 2 only
+        val repo = repoFile("guest/tools/share/apps")
+        assertEquals(null, AppCatalog(repo, 1).find("windows-apps"))
+        val w = AppCatalog(repo, 2).find("windows-apps")
+        assertNotNull(w)
+        assertTrue(w!!.isBundle)
+        assertNotNull(w.bundleVersion)
+        assertTrue(w.bundleSize > 0)
+    }
+
+    @Test fun sizeIncludesTheBundle() {
+        bundleApp("w", "11.16-k1")
+        app("a", "name\tA", "pkgs.debian\ta", "bundle-size\t77")
+        order("a", "w")
+        val c = AppCatalog(cat, 2)
+        assertEquals(1000L, c.bundleBytes(listOf("a", "w")))
+        assertEquals(1000L, c.bundleBytes(listOf("w", "w")))
+        assertEquals(0L, c.bundleBytes(listOf("a", "unknown")))
+        // below level 2 the entry is not listed, so it adds nothing
+        assertEquals(0L, AppCatalog(cat, 1).bundleBytes(listOf("w")))
+    }
+
+    /** The pairs `tools/test-kestrel-app.sh` checks the guest's comparison (`sort -V`) with: A, B and whether A is newer, older or equal. */
+    @Test fun versionOrderIsTheOneOfSortV() {
+        val rows = repoFile("tests/fixtures/bundle-versions.tsv").readLines().filter { it.isNotEmpty() }.map { it.split('\t') }
+        assertTrue(rows.size >= 4)
+        for (r in rows) {
+            assertEquals(r.joinToString(" "), 3, r.size)
+            val got = AppCatalog.versionCompare(r[0], r[1]).let { if (it > 0) "newer" else if (it < 0) "older" else "equal" }
+            assertEquals("${r[0]} vs ${r[1]}", r[2], got)
+            // the other way round gives the opposite
+            val back = AppCatalog.versionCompare(r[1], r[0]).let { if (it > 0) "newer" else if (it < 0) "older" else "equal" }
+            assertEquals("${r[1]} vs ${r[0]}", mapOf("newer" to "older", "older" to "newer", "equal" to "equal")[r[2]], back)
+        }
     }
 }

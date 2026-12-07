@@ -1,6 +1,18 @@
-# Kestrel: web and mail links open in Android. A user's own choice
-# (~/.config/mimeapps.list) still wins.
+# Kestrel: web and mail links open in Android; Windows programs and packages open with Kestrel's Windows apps handler, which
+# hands them to Windows apps when it is installed and otherwise offers it. A user's own choice (~/.config/mimeapps.list)
+# still wins.
 [Default Applications]
 x-scheme-handler/http=kestrel-open.desktop
 x-scheme-handler/https=kestrel-open.desktop
 x-scheme-handler/mailto=kestrel-open.desktop
+application/x-kestrel-windows-program=kestrel-windows-offer.desktop
+application/x-ms-dos-executable=kestrel-windows-offer.desktop
+application/x-msdos-program=kestrel-windows-offer.desktop
+application/vnd.microsoft.portable-executable=kestrel-windows-offer.desktop
+application/x-msi=kestrel-windows-offer.desktop
+application/x-ms-installer=kestrel-windows-offer.desktop
+application/msix=kestrel-windows-offer.desktop
+application/msixbundle=kestrel-windows-offer.desktop
+application/appx=kestrel-windows-offer.desktop
+application/appxbundle=kestrel-windows-offer.desktop
+application/appinstaller=kestrel-windows-offer.desktop

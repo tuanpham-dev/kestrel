@@ -653,8 +653,19 @@ impl Kestrel {
         }
         choice(&app).unwrap_or(match self.windows[i].kind {
             crate::window::Kind::X11(_) => Handling::Kestrel,
+            // a client that never asked for touch (Wine's Wayland driver) would get none of a
+            // drag: one finger goes as the mouse, as on a header bar, two still scroll and pinch
+            crate::window::Kind::Wayland(_) if !self.client_takes_touch(&root) => Handling::Header,
             crate::window::Kind::Wayland(_) => Handling::Own,
         })
+    }
+
+    /// Whether the client of `surface` holds a wl_touch (it handles touch itself).
+    pub(crate) fn client_takes_touch(&self, surface: &WlSurface) -> bool {
+        use smithay::reexports::wayland_server::Resource;
+        let (Some(touch), Ok(client)) = (self.seat.get_touch(), self.dh.get_client(surface.id())) else { return true };
+        let any = touch.client_touch(&client).next().is_some();
+        any
     }
 
     /// Replays the recogniser's output.
@@ -851,7 +862,7 @@ impl Kestrel {
             if !moved {
                 // Away is out of the surface, past its nearest edge: a GTK 3 icon view or button activates on a release
                 // over what was pressed (a step of the slop stayed inside a large icon or button and opened it).
-                let hit = self.hit_list().iter().rev().find(|(s, r)| s.is_alive() && r.to_f64().contains(*loc) && takes_input(s, *loc - r.loc.to_f64())).map(|(s, r)| (s.clone(), *r));
+                let hit = self.input_hit(*loc);
                 let (focus, to) = match hit {
                     Some((s, r)) => {
                         let (l, t) = (loc.x - r.loc.x as f64, loc.y - r.loc.y as f64);
@@ -1024,12 +1035,31 @@ impl Kestrel {
     /// whose input region leaves the point out lets it through to what is below (Firefox draws its
     /// pages in a subsurface with an empty input region: touch and clicks went to that surface,
     /// which GTK does not know, and were lost).
+    /// An overlay-layer surface drawn under a fullscreen window takes no input at all, not even
+    /// where the window's input region lets a point through.
     pub fn surface_under(&self, p: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.input_hit(p).map(|(s, r)| {
+            // a menu drawn smaller than its size: the origin that gives the position on it at its
+            // own size (desktop_mode.rs, keep_menus_in_app_window)
+            let origin = r.loc.to_f64();
+            let f = self.hit_scale.iter().find(|(id, _)| *id == s.id()).map(|(_, f)| *f);
+            let origin = match f {
+                Some(f) if f > 0.0 => p - (p - origin).downscale(f),
+                _ => origin,
+            };
+            (s, origin)
+        })
+    }
+
+    /// [`Kestrel::surface_under`] with the surface's whole rectangle: the one lookup every input
+    /// target comes from.
+    fn input_hit(&self, p: Point<f64, Logical>) -> Option<(WlSurface, smithay::utils::Rectangle<i32, Logical>)> {
+        let covered = self.overlay_under_fullscreen();
         self.hit_list()
             .iter()
             .rev()
-            .find(|(s, r)| s.is_alive() && r.to_f64().contains(p) && takes_input(s, p - r.loc.to_f64()))
-            .map(|(s, r)| (s.clone(), r.loc.to_f64()))
+            .find(|(s, r)| s.is_alive() && r.to_f64().contains(p) && takes_input(s, p - r.loc.to_f64()) && !(covered && self.is_overlay_layer(s)))
+            .map(|(s, r)| (s.clone(), *r))
     }
 
     /// Raise and focus the window under `p`; dismiss popups if the press lands outside them.

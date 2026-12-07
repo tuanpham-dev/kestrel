@@ -180,6 +180,12 @@ impl Kestrel {
     }
 
     pub fn set_maximized(&mut self, surface: &WlSurface, on: bool) {
+        // a per-app window: its Android window is maximized or restored, and the client is
+        // answered at once with the window's present size (desktop_mode.rs)
+        if self.per_app {
+            self.app_window_maximize(surface, on);
+            return;
+        }
         // touch shell: a main window stays maximized (it has nowhere else to be)
         if !on && self.touch && self.window_index(surface).map(|i| self.windows[i].parent_id(&self.windows).is_none()).unwrap_or(false) {
             return;

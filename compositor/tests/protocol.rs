@@ -211,3 +211,214 @@ fn copy_paste_between_clients() {
     assert_eq!(got, "xin chào, 日本語");
     let _ = db;
 }
+
+/// Releases of one buffer the client has seen.
+fn releases(c: &common::Client, b: &wayland_client::protocol::wl_buffer::WlBuffer) -> usize {
+    c.app.released.iter().filter(|r| **r == id(b)).count()
+}
+
+#[test]
+fn buffer_replaced_before_presented_is_released() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let t = c.map_toplevel(200, 100, 0xff);
+    // two commits in one batch: the first buffer never reaches a scene
+    let a = c.buffer(200, 100, 0xff00);
+    let b = c.buffer(200, 100, 0xff0000);
+    t.surface.attach(Some(&a), 0, 0);
+    t.surface.commit();
+    t.surface.attach(Some(&b), 0, 0);
+    t.surface.commit();
+    c.roundtrip();
+    c.roundtrip();
+    assert_eq!(releases(&c, &a), 1, "{:?}", c.app.released);
+}
+
+#[test]
+fn buffer_presented_attached_again_and_replaced_is_released_once() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let t = c.map_toplevel(200, 100, 0xff);
+    let a = c.buffer(200, 100, 0xff00);
+    t.surface.attach(Some(&a), 0, 0);
+    t.surface.commit();
+    c.roundtrip();
+    c.roundtrip();
+    assert!(srv.last_scene().layers.iter().any(|l| smithay::reexports::wayland_server::Resource::id(&l.buffer).protocol_id() == id(&a)), "a is shown");
+    assert_eq!(releases(&c, &a), 0);
+    // a again (new damage), then b, before the next scene
+    let b = c.buffer(200, 100, 0xff0000);
+    t.surface.attach(Some(&a), 0, 0);
+    t.surface.commit();
+    t.surface.attach(Some(&b), 0, 0);
+    t.surface.commit();
+    c.roundtrip();
+    c.roundtrip();
+    // and further scenes after it
+    let d = c.buffer(200, 100, 0xff);
+    t.surface.attach(Some(&d), 0, 0);
+    t.surface.commit();
+    c.roundtrip();
+    c.roundtrip();
+    assert_eq!(releases(&c, &a), 1, "{:?}", c.app.released);
+    assert_eq!(releases(&c, &b), 1, "{:?}", c.app.released);
+}
+
+#[test]
+fn buffer_unmapped_before_presented_is_released() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let t = c.map_toplevel(200, 100, 0xff);
+    // a buffer, then no buffer, before any scene shows it (a client hiding its window at once)
+    let a = c.buffer(200, 100, 0xff00);
+    t.surface.attach(Some(&a), 0, 0);
+    t.surface.commit();
+    t.surface.attach(None, 0, 0);
+    t.surface.commit();
+    c.roundtrip();
+    c.roundtrip();
+    assert_eq!(releases(&c, &a), 1, "{:?}", c.app.released);
+}
+
+#[test]
+fn buffer_of_destroyed_surface_is_released() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let t = c.map_toplevel(200, 100, 0xff);
+    // the surface goes with a buffer no scene showed; the client keeps the buffer for its next surface
+    let a = c.buffer(200, 100, 0xff00);
+    t.surface.attach(Some(&a), 0, 0);
+    t.surface.commit();
+    t.toplevel.destroy();
+    t.xdg.destroy();
+    t.surface.destroy();
+    c.roundtrip();
+    c.roundtrip();
+    assert_eq!(releases(&c, &a), 1, "{:?}", c.app.released);
+}
+
+mod toplevel_icon {
+    use super::common::{App, TestServer};
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_protocols::xdg::toplevel_icon::v1::client::{
+        xdg_toplevel_icon_manager_v1::{self, XdgToplevelIconManagerV1},
+        xdg_toplevel_icon_v1::XdgToplevelIconV1,
+    };
+
+    // the sizes the manager announced, kept per test thread
+    std::thread_local! { static SIZES: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+    impl Dispatch<XdgToplevelIconManagerV1, ()> for App {
+        fn event(_: &mut Self, _: &XdgToplevelIconManagerV1, e: xdg_toplevel_icon_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let xdg_toplevel_icon_manager_v1::Event::IconSize { size } = e {
+                SIZES.with(|s| s.borrow_mut().push(size));
+            }
+        }
+    }
+    impl Dispatch<XdgToplevelIconV1, ()> for App {
+        fn event(_: &mut Self, _: &XdgToplevelIconV1, _: <XdgToplevelIconV1 as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    /// The own icon of the one window: side and first pixel (RGBA).
+    fn own_icon(srv: &TestServer) -> Option<(u32, [u8; 4])> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        srv.run(move |k| {
+            let i = k.windows.first().and_then(|w| w.own_icon.clone()).map(|i| (i.w, [i.rgba[0], i.rgba[1], i.rgba[2], i.rgba[3]]));
+            tx.send(i).unwrap();
+        });
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn window_takes_the_icon_it_sets() {
+        let srv = TestServer::start();
+        let mut c = srv.connect();
+        let m: XdgToplevelIconManagerV1 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+        c.roundtrip();
+        let mut sizes = SIZES.with(|s| s.borrow().clone());
+        sizes.sort();
+        assert_eq!(sizes, vec![32, 48, 64, 128]);
+        let t = c.map_toplevel(200, 100, 0xff);
+        assert_eq!(own_icon(&srv), None);
+        // two sizes: the larger is kept; XRGB 0x00102030 is R 0x10, G 0x20, B 0x30, opaque
+        let icon = m.create_icon(&c.qh, ());
+        let small = c.buffer(32, 32, 0x00ff0000);
+        let big = c.buffer(64, 64, 0x00102030);
+        icon.add_buffer(&small, 1);
+        icon.add_buffer(&big, 1);
+        m.set_icon(&t.toplevel, Some(&icon));
+        // the client may let go of the icon at once; it applies with the next commit
+        icon.destroy();
+        c.roundtrip();
+        assert_eq!(own_icon(&srv), None, "double-buffered");
+        t.surface.commit();
+        c.roundtrip();
+        assert_eq!(own_icon(&srv), Some((64, [0x10, 0x20, 0x30, 0xff])));
+        // a name only: no pixels, no icon
+        let named = m.create_icon(&c.qh, ());
+        named.set_name("wine".into());
+        m.set_icon(&t.toplevel, Some(&named));
+        t.surface.commit();
+        c.roundtrip();
+        assert_eq!(own_icon(&srv), None);
+        // unset
+        let again = m.create_icon(&c.qh, ());
+        again.add_buffer(&small, 1);
+        m.set_icon(&t.toplevel, Some(&again));
+        t.surface.commit();
+        c.roundtrip();
+        assert_eq!(own_icon(&srv).map(|i| i.0), Some(32));
+        m.set_icon(&t.toplevel, None);
+        t.surface.commit();
+        c.roundtrip();
+        assert_eq!(own_icon(&srv), None);
+    }
+    #[test]
+    fn a_buffer_destroyed_before_its_icon_is_no_error() {
+        let srv = TestServer::start();
+        let mut c = srv.connect();
+        let m: XdgToplevelIconManagerV1 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+        let t = c.map_toplevel(200, 100, 0xff);
+        // as Wine 11 does: the icon is set, then its buffer goes while the icon object lives;
+        // the commit that applies it comes after
+        let icon = m.create_icon(&c.qh, ());
+        let b = c.buffer(48, 48, 0x00102030);
+        icon.add_buffer(&b, 1);
+        m.set_icon(&t.toplevel, Some(&icon));
+        b.destroy();
+        assert_eq!(c.try_roundtrip(), Ok(()), "no protocol error");
+        t.surface.commit();
+        assert_eq!(c.try_roundtrip(), Ok(()));
+        // the pixels were copied when the icon was set
+        assert_eq!(own_icon(&srv), Some((48, [0x10, 0x20, 0x30, 0xff])));
+        // a buffer destroyed before the icon is set: no icon, still no error
+        let icon2 = m.create_icon(&c.qh, ());
+        let b2 = c.buffer(32, 32, 0xff);
+        icon2.add_buffer(&b2, 1);
+        b2.destroy();
+        m.set_icon(&t.toplevel, Some(&icon2));
+        t.surface.commit();
+        assert_eq!(c.try_roundtrip(), Ok(()));
+        assert_eq!(own_icon(&srv), None);
+        // more buffers added to an icon after one of its buffers went: one of another size (the
+        // dead one is looked at), then one of the dead one's size (it takes the dead one's place)
+        let icon3 = m.create_icon(&c.qh, ());
+        let b3 = c.buffer(48, 48, 0xff);
+        icon3.add_buffer(&b3, 1);
+        b3.destroy();
+        assert_eq!(c.try_roundtrip(), Ok(()));
+        let b4 = c.buffer(32, 32, 0xff);
+        icon3.add_buffer(&b4, 1);
+        let b5 = c.buffer(48, 48, 0x00405060);
+        icon3.add_buffer(&b5, 1);
+        assert_eq!(c.try_roundtrip(), Ok(()), "no protocol error, the compositor still answers");
+        m.set_icon(&t.toplevel, Some(&icon3));
+        t.surface.commit();
+        assert_eq!(c.try_roundtrip(), Ok(()));
+        assert_eq!(own_icon(&srv), Some((48, [0x40, 0x50, 0x60, 0xff])));
+        icon.destroy();
+        icon2.destroy();
+        icon3.destroy();
+        assert_eq!(c.try_roundtrip(), Ok(()));
+    }
+}

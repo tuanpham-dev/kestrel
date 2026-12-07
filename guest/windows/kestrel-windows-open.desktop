@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Windows apps
+Comment=Run a Windows program
+Icon=app.kestrel.WindowsApps
+Exec=/opt/kestrel-windows/bin/kestrel-wine open %f
+TryExec=/opt/kestrel-windows/bin/kestrel-wine
+MimeType=application/x-ms-dos-executable;application/x-msdos-program;application/vnd.microsoft.portable-executable;application/x-msi;application/x-ms-installer;
+NoDisplay=true
+Terminal=false

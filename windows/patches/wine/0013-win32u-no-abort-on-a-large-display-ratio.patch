@@ -1,0 +1,40 @@
+win32u: keep a display ratio that does not fit 16 bits instead of aborting
+
+A monitor's raw DPI is the system DPI times the physical size over the current one, reduced
+to a ratio of 16-bit terms (make_ratio asserts that they fit). With mode emulation the
+current size is the mode a program set and the physical size is the host's. On Kestrel the
+host size can be any size: with per-app windows the output follows the desktop's Android
+window, 888x1331 in a pop-up. Wine then offers the turned size 1331x888 as a mode; a game
+that sets it (SuperTux at "full resolution") gets a raw DPI of 96 * 888 / 1331 = 85248 / 1331,
+whose terms share no factor, and aborts at its first window ("make_ratio: Assertion
+'num / d < 65536' failed").
+
+The ratio is now halved until both terms fit: the DPI keeps 16 bits of precision (an error
+far below a pixel at any screen size) and nothing aborts.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -320,9 +320,20 @@
+ static struct ratio make_ratio( UINT num, UINT den )
+ {
+     UINT d = gcd( num, den );
+-    struct ratio r = { num / d, den / d };
+-    assert( num / d < 65536 );
+-    assert( den / d < 65536 );
++    struct ratio r;
++
++    num /= d;
++    den /= d;
++    /* A host display of any size (a per-app window's output, 888x1331) against an emulated
++     * mode (its turned size, 1331x888) can leave terms of 17 bits (85248 / 1331), which
++     * overflow where ratios are multiplied: the ratio is kept, with less precision. */
++    while (num >= 65536 || den >= 65536)
++    {
++        num = (num + 1) / 2;
++        den = (den + 1) / 2;
++    }
++    r.num = num;
++    r.den = den;
+     return r;
+ }
+ 

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Windows apps setup
+Comment=Open a Windows program, or offer to install Windows apps
+Icon=application-x-executable
+Exec=/opt/kestrel/tools/bin/kestrel-windows-offer %f
+MimeType=application/x-kestrel-windows-program;application/x-ms-dos-executable;application/x-msdos-program;application/vnd.microsoft.portable-executable;application/x-msi;application/x-ms-installer;application/msix;application/msixbundle;application/appx;application/appxbundle;application/appinstaller;
+NoDisplay=true
+Terminal=false

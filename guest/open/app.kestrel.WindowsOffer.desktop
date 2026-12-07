@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Windows apps setup
+Comment=The window that offers Windows apps or says a file's format isn't supported
+Icon=app.kestrel.WindowsOffer
+Exec=/opt/kestrel/tools/bin/kestrel-windows-offer %f
+NoDisplay=true
+Terminal=false

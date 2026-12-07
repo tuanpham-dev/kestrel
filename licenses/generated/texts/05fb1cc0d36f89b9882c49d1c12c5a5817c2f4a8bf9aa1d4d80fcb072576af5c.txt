@@ -25,3 +25,5 @@ kdenlive	icons/kdenlive.png	kdenlive-data 24.12.3-2+deb13u1	/usr/share/icons/hic
 obs-studio	icons/obs-studio.png	obs-studio 30.2.3+dfsg-3	/usr/share/icons/hicolor/128x128/apps/com.obsproject.Studio.png	GPL-2.0-or-later	Lain Bailey / The OBS Developers (UI/cmake/linux/icons/obs-logo-128.png)	https://www.gnu.org/licenses/old-licenses/gpl-2.0.html	-
 audacity	icons/audacity.png	audacity-data 3.7.3+dfsg-1 (rendered)	/usr/share/icons/hicolor/scalable/apps/audacity.svg	CC-BY-3.0 OR GPL-2.0-or-later	Audacity Team (images/audacity.svg)	https://creativecommons.org/licenses/by/3.0/legalcode	-
 qbittorrent	icons/qbittorrent.png	qbittorrent 5.1.0-2	/usr/share/icons/hicolor/128x128/apps/qbittorrent.png	GPL-3.0-or-later	qBittorrent project (dist/unix/menuicons/128x128/apps/qbittorrent.png; its COPYING puts the images under GPLv3+)	https://www.gnu.org/licenses/gpl-3.0.html	-
+# windows-apps: Kestrel's own drawing, made for the project (no package; under the project's licence).
+windows-apps	icons/windows-apps.png	-	-	GPL-3.0-or-later	Kestrel (drawn for Kestrel: a window of four panes)	https://www.gnu.org/licenses/gpl-3.0.html	-

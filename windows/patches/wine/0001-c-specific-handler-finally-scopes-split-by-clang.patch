@@ -1,0 +1,130 @@
+msvcrt, ntdll: keep a __finally whose block holds the unwind target when clang split its scope
+
+clang can describe the code of one __try/__finally block with several scope
+records that share the same __finally handler. __C_specific_handler compared
+the target of an unwind only with the record it was running, so a target
+inside another record of the same block counted as outside, and the
+__finally ran although the unwind stays inside its block.
+
+Wine's own C++ runtime is built with clang for ARM64EC, where call_catch_block4
+puts a __try/__except in a __try/__finally and the scope table gets two
+records for the __finally (call_catch_block has the same shape). A rethrow
+(`throw;`) from a catch block of an x64 program then ran cxx_catch_cleanup
+early (the exception object was destroyed while being rethrown) and once more
+in the next unwind, where _FindAndUnlinkFrame walked an empty frame list and
+read address 8, and the program crashed (seen with Ogre's Direct3D 11 render
+system, which rethrows when a shader does not compile).
+
+The target now counts as inside when it lies in any record with the same
+handler and jump target.
+
+--- a/dlls/msvcrt/except.c
++++ b/dlls/msvcrt/except.c
+@@ -1091,6 +1091,22 @@
+ } while(0)
+ 
+ LONG __C_ExecuteExceptionFilter( EXCEPTION_POINTERS *ptrs, void *frame, PEXCEPTION_FILTER filter, BYTE *nonvolatile );
++
++/* clang can split the code of one __try block over several scope records that share the
++ * __finally handler; the unwind target is inside the block when it is inside any of them. */
++static BOOL scope_contains_target( const SCOPE_TABLE *table, unsigned int scope, ULONG_PTR base, ULONG_PTR target )
++{
++    unsigned int i;
++
++    for (i = 0; i < table->Count; i++)
++    {
++        if (table->ScopeRecord[i].HandlerAddress != table->ScopeRecord[scope].HandlerAddress) continue;
++        if (table->ScopeRecord[i].JumpTarget != table->ScopeRecord[scope].JumpTarget) continue;
++        if (target >= base + table->ScopeRecord[i].BeginAddress &&
++            target < base + table->ScopeRecord[i].EndAddress) return TRUE;
++    }
++    return FALSE;
++}
+ #endif
+ 
+ #if defined(__aarch64__)  || defined(__arm64ec__)
+@@ -1123,8 +1139,7 @@
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
++                scope_contains_target( table, i, base, dispatch->TargetPc ))
+             {
+                 break;
+             }
+@@ -1201,8 +1216,7 @@
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
++                scope_contains_target( table, i, base, dispatch->TargetPc ))
+             {
+                 break;
+             }
+@@ -1278,8 +1292,7 @@
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetIp < base + table->ScopeRecord[i].EndAddress)
++                scope_contains_target( table, i, base, dispatch->TargetIp ))
+             {
+                 break;
+             }
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -51,6 +51,22 @@
+                    (char *)base + table->ScopeRecord[i].JumpTarget );   \
+     } while(0)
+ 
++/* clang can split the code of one __try block over several scope records that share the
++ * __finally handler; the unwind target is inside the block when it is inside any of them. */
++static BOOL scope_contains_target( const SCOPE_TABLE *table, unsigned int scope, ULONG_PTR base, ULONG_PTR target )
++{
++    unsigned int i;
++
++    for (i = 0; i < table->Count; i++)
++    {
++        if (table->ScopeRecord[i].HandlerAddress != table->ScopeRecord[scope].HandlerAddress) continue;
++        if (table->ScopeRecord[i].JumpTarget != table->ScopeRecord[scope].JumpTarget) continue;
++        if (target >= base + table->ScopeRecord[i].BeginAddress &&
++            target < base + table->ScopeRecord[i].EndAddress) return TRUE;
++    }
++    return FALSE;
++}
++
+ 
+ /***********************************************************************
+  * Dynamic unwind tables
+@@ -884,8 +900,7 @@
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
++                scope_contains_target( table, i, base, dispatch->TargetPc ))
+             {
+                 break;
+             }
+@@ -1576,8 +1591,7 @@
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
++                scope_contains_target( table, i, base, dispatch->TargetPc ))
+             {
+                 break;
+             }
+@@ -2268,8 +2282,7 @@
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetIp < base + table->ScopeRecord[i].EndAddress)
++                scope_contains_target( table, i, base, dispatch->TargetIp ))
+             {
+                 break;
+             }

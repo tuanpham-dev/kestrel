@@ -1,0 +1,23 @@
+comctl32: status bar height not tied to the caption buttons
+
+A status bar is at least as high as the caption buttons (SM_CYSIZE). With the
+default metrics that is 22 pixels at 96 DPI, a little more than its text; with
+caption buttons made tall for touch (34 logical pixels) every status bar grows
+to their height, far taller than its one line of text.
+
+The least height is now the caption buttons' height but no more than a small
+icon (SM_CYSMICON) and 6 pixels: 22 at the default metrics, as before.
+
+--- a/dlls/comctl32/status.c
++++ b/dlls/comctl32/status.c
+@@ -880,7 +880,9 @@
+     infoPtr->horizontalBorder = HORZ_BORDER;
+     infoPtr->verticalBorder = VERT_BORDER;
+     infoPtr->horizontalGap = HORZ_GAP;
+-    infoPtr->minHeight = GetSystemMetrics(SM_CYSIZE);
++    /* the caption buttons' height, but no more than a small icon needs: a theme with tall caption
++     * buttons (for touch) would otherwise give every status bar their height */
++    infoPtr->minHeight = min(GetSystemMetrics(SM_CYSIZE), GetSystemMetrics(SM_CYSMICON) + 6);
+     if (infoPtr->minHeight & 1) infoPtr->minHeight--;
+ 
+     STATUSBAR_NotifyFormat(infoPtr, infoPtr->Notify, NF_REQUERY);

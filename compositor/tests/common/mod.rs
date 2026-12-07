@@ -203,6 +203,8 @@ pub struct Client {
     pub registry: wayland_client::globals::GlobalList,
     pub pointer: wl_pointer::WlPointer,
     pub output: wl_output::WlOutput,
+    /// The seat's touch (a test releases it to be a client without touch).
+    pub touch: wl_touch::WlTouch,
 }
 
 pub struct Toplevel {
@@ -242,11 +244,11 @@ impl Client {
         let viewporter = globals.bind(&qh, 1..=1, ()).unwrap();
         let output: wl_output::WlOutput = globals.bind(&qh, 1..=4, ()).unwrap();
         seat.get_keyboard(&qh, ());
-        seat.get_touch(&qh, ());
+        let touch = seat.get_touch(&qh, ());
         let pointer = seat.get_pointer(&qh, ());
         let mut app = App::default();
         queue.roundtrip(&mut app).unwrap();
-        Client { conn, queue, qh, app, compositor, subcompositor, shm, wm, seat, ddm, viewporter, globals: names, registry: globals, pointer, output }
+        Client { conn, queue, qh, app, compositor, subcompositor, shm, wm, seat, ddm, viewporter, globals: names, registry: globals, pointer, output, touch }
     }
 
     pub fn roundtrip(&mut self) {

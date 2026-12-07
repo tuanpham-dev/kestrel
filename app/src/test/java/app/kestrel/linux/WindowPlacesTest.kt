@@ -94,4 +94,44 @@ class WindowPlacesTest {
         assertEquals(Place(false, 170, 170, 800, 600), WindowPlaces.launchPlace(Place(false, 100, 100, 800, 600), 1, 70, screen))
         assertEquals(Place(false, 2160, 1248, 800, 600), WindowPlaces.launchPlace(Place(false, 2160, 1248, 800, 600), 1, 70, screen))
     }
+    @Test fun startPlaceKeepsANormalWindowWhereItOpenedBefore() {
+        // near the top-left, or centred over its parent, as long as it fits
+        assertEquals(Place(false, 100, 100, 800, 600), WindowPlaces.startPlace(800, 600, null, null, screen))
+        assertEquals(Place(false, 1080, 624, 800, 600), WindowPlaces.startPlace(800, 600, 1480, 924, screen))
+        // past an edge: moved back inside
+        assertEquals(Place(false, 2160, 1248, 800, 600), WindowPlaces.startPlace(800, 600, 2900, 1800, screen))
+        assertEquals(null, WindowPlaces.startPlace(0, 600, null, null, screen))
+    }
+
+    @Test fun startPlaceMaximizesWhatCannotFit() {
+        // a fullscreen program asks for the whole display: maximized on the work area, nothing off the screen
+        assertEquals(Place(true, 0, 0, 2960, 1848), WindowPlaces.startPlace(2960, 1848, null, null, screen))
+        val area = Area(0, 60, 2960, 1800)
+        assertEquals(Place(true, 0, 60, 2960, 1740), WindowPlaces.startPlace(2960, 1848, null, null, area))
+        // as wide as the area only
+        assertEquals(true, WindowPlaces.startPlace(2960, 900, null, null, area)?.max)
+        assertEquals(false, WindowPlaces.startPlace(2959, 900, null, null, area)?.max)
+    }
+
+    @Test fun usableAreaStartsWhereOneUiPutsAWindow() {
+        val area = Area(0, 42, 2960, 1848)
+        assertEquals(area, WindowPlaces.usable(area, 0))
+        assertEquals(Area(0, 120, 2960, 1848), WindowPlaces.usable(area, 120))
+        // nonsense is ignored
+        assertEquals(area, WindowPlaces.usable(area, 2000))
+        // a window remembered as tall as the work area opens fully inside the screen
+        val p = WindowPlaces.launchPlace(Place(false, 1, 42, 2959, 1780), 0, 70, WindowPlaces.usable(area, 120))
+        assertEquals(Place(false, 1, 120, 2959, 1728), p)
+        assertEquals(true, p.y + p.h <= 1848)
+        // after rotation: the remembered place shrinks to the portrait screen
+        val portrait = WindowPlaces.usable(Area(0, 42, 1848, 2960), 120)
+        val q = WindowPlaces.launchPlace(Place(false, 1, 42, 2959, 1780), 0, 70, portrait)
+        assertEquals(true, q.x >= 0 && q.x + q.w <= 1848 && q.y >= 120 && q.y + q.h <= 2960)
+    }
+
+    @Test fun theLowestTopIsLearnedWhenOneUiMovesAWindowDown() {
+        assertEquals(120, WindowPlaces.learnTop(0, 42, 120))
+        assertEquals(120, WindowPlaces.learnTop(120, 300, 300))
+        assertEquals(0, WindowPlaces.learnTop(0, 300, 300))
+    }
 }

@@ -1,0 +1,28 @@
+# --show ID: the All chip, the row scrolled into view and focused once the list is read; the same request sent to the open
+# window (a second start) after another chip was chosen; an id the list does not have changes nothing.
+#args --show vscode
+list list-debian.txt
+watch 0 distro\tdebian\tDebian
+watch 0 caps\tmulti
+watch 0 catalog\t1\tabc
+watch 0 idle
+@wait-idle
+@expect-chip All
+@expect-in-view vscode
+@expect-focus btn-vscode
+@click-chip Graphics
+@expect-rows gimp,inkscape,krita,blender
+@show audacity
+@expect-chip All
+@expect-in-view audacity
+@expect-focus btn-audacity
+@show nosuch
+@sleep 300
+@expect-chip All
+@expect-focus btn-audacity
+@resize 360 640
+@wait-idle 200
+@expect-narrow true
+@show vscode
+@expect-in-view vscode
+@expect-focus btn-vscode

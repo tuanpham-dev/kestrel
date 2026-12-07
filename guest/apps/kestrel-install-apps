@@ -2,14 +2,19 @@
 # Kestrel's Install apps window: the phone's
 # Install apps page as a window inside the Linux desktop, so apps can be installed from the desktop itself.
 #
-# It acts only through `kestrel-app` (list --full, watch, size, plan-remove, install, remove, patch, cancel), started as
-# child processes with an argument list: it never opens the catalog, /run/kestrel or the installer's pipe, never runs a
-# package manager, sudo or a shell. What it shows comes from `kestrel-app watch`, whoever started the operation.
+# It acts only through `kestrel-app` (list --full, watch, size, plan-remove, install, remove, patch, cancel, running-windows),
+# started as child processes with an argument list: it never opens the catalog, /run/kestrel or the installer's pipe, never runs a
+# package manager, sudo or a shell. What it shows comes from `kestrel-app watch`, whoever started the operation. The one other
+# program it starts is an installed bundle's own window (Open: gtk-launch, else the desktop file).
 #
 # Two halves, like guest/shell/kestrel-shell:
 #   - Model: pure Python (no GTK import). Lines of `list --full` and of `watch` in; rows, the top line, the whole-selection
 #     message and the bar out. `--selftest` runs it anywhere and exits before `import gi`.
 #   - the GTK 4 view.
+#
+# --show ID: the All chip, the row of ID scrolled into view and focused, once the list is read (an ID the list does not have
+# is ignored). A window that is already open gets the same request through its application id (the action "show") and comes
+# to the front; the second start then ends.
 #
 # Test mode (KESTREL_INSTALL_APPS_TEST=1; both are refused without it):
 #   KESTREL_APP_CMD=FILE   the command to spawn instead of kestrel-app (tests/fixtures/install-apps/kestrel-app-stub)
@@ -22,7 +27,7 @@ import os
 import sys
 
 # ---- the model: no GTK in it, so --selftest runs anywhere ----
-CHIPS = ["All", "Internet", "Office", "Graphics", "Media", "Development"]
+CHIPS = ["All", "Internet", "Office", "Graphics", "Media", "Development", "System"]
 MAX_TICKS = 15  # at most 15 apps ticked at once
 CUT = 300  # every sentence and activity text is cut to this length
 DESKTOPS = {"xfce": "XFCE", "plasma": "KDE Plasma", "gnome": "GNOME", "touch": "Touch shell", "apps": "The desktop's apps"}
@@ -32,7 +37,21 @@ GONE = "Linux's installer is not running. Restart Linux from Kestrel."
 NO_LIST = "Kestrel's app list is missing. Restart Linux from Kestrel."
 TOO_MANY = "At most 15 apps at a time"
 NO_CANCEL = "Cannot be cancelled while installing"
-LIST_STATES = {"missing": "install", "unpatched": "patch", "installed": "installed", "unavailable": "unavailable"}
+LIST_STATES = {"missing": "install", "unpatched": "patch", "installed": "installed", "unavailable": "unavailable", "update": "update"}
+# the entries that carry a bundle (state update: a newer bundle is in the list), with the application id their Open starts
+BUNDLE_OPEN = {"windows-apps": "app.kestrel.WindowsApps"}
+
+
+def running_question(n):
+    """The question before a bundle's Remove or Update while its programs are open ("" when none is; n None: the count is not
+    known, so the question says they may be)."""
+    if n is None:
+        return "Windows programs may be open. Stop them and continue?"
+    if n <= 0:
+        return ""
+    if n == 1:
+        return "1 Windows program is open. Stop it and continue?"
+    return "%d Windows programs are open. Stop them and continue?" % n
 
 
 def clean(s, n=CUT):
@@ -56,6 +75,16 @@ def fmt_mb(b):
 def size_label(download, approx=0):
     """'640 MB', 'about 640 MB', '1,480 MB' (about: some app's source is not on the system yet)."""
     return "%s%s MB" % ("about " if approx > 0 else "", fmt_mb(download + approx))
+
+
+# what a row that cannot be ticked says in Select mode, by its state
+SELECT_REASON = {"installed": "Installed", "update": "Update separately", "patch": "Patch separately",
+                 "unavailable": "Not available"}
+
+
+def short_size(b):
+    """'166 MB' below a gigabyte, '1.7 GB' from one on (the phone's page words a row's size so)."""
+    return "%.1f GB" % (b / 1e9) if b >= 1000000000 else "%d MB" % (max(0, b) // 1000000)
 
 
 def join_names(names):
@@ -91,16 +120,18 @@ def progress_text(r):
 
 
 class Row:
-    """One app as the view draws it. state: install | working | failed | patch | installed | unavailable."""
+    """One app as the view draws it. state: install | working | failed | patch | installed | update | unavailable."""
 
     def __init__(self, **kw):
         self.id = ""
         self.name = ""
         self.line = ""
+        self.about = ""  # the longer description, under the line
         self.icon = ""
         self.state = "install"
         self.label = ""  # the button's text, "" when there is none
         self.enabled = False  # the button
+        self.more = []  # the texts of the buttons after it (a bundle's Open and Remove), as enabled as it
         self.status = ""  # Waiting / Downloading / Installing while a selection runs
         self.progress = None  # (fraction or None, text, activity) of a single operation
         self.note = ""  # "Cannot be cancelled while installing"
@@ -117,7 +148,7 @@ class Row:
 
 class Model:
     def __init__(self):
-        self.apps = []  # dicts in the list's order: id state name cat icon line
+        self.apps = []  # dicts in the list's order: id state name cat icon line about
         self.by_id = {}
         self.loaded = False  # a list has been read
         self.distro_key = None
@@ -148,10 +179,10 @@ class Model:
             f = line.split("\t")
             if len(f) < 3 or not f[0].strip() or " " in f[0] or f[0] in seen:
                 continue
-            f += [""] * (6 - len(f))
+            f += [""] * (8 - len(f))  # (the about and bundle-size fields are absent on older tools: empty)
             seen.add(f[0])
             apps.append({"id": f[0], "state": f[1] if f[1] in LIST_STATES else "unavailable", "name": clean(f[2]),
-                         "cat": f[3], "icon": f[4], "line": clean(f[5])})
+                         "cat": f[3], "icon": f[4], "line": clean(f[5]), "about": clean(f[6]), "bsize": to_int(f[7])})
         self.apps = apps
         self.by_id = {a["id"]: a for a in apps}
         self.loaded = True
@@ -289,8 +320,9 @@ class Model:
 
     # ---- helpers
     def _tickable(self, app_id):
+        """A row that Select mode can tick: an app that is not installed, and no bundle (one is installed on its own)."""
         a = self.by_id.get(app_id)
-        return a is not None and a["state"] == "missing"
+        return a is not None and a["state"] == "missing" and not (a["bsize"] > 0 or app_id in BUNDLE_OPEN)
 
     def _foreign(self):
         """A running line that names something the list does not have: only 'another operation is running'."""
@@ -315,6 +347,16 @@ class Model:
     def cancel_offered(self):
         r = self.running
         return r is not None and r["phase"] == "download" and r["tkind"] in ("app", "multi") and not self._foreign()
+
+    def is_bundle(self, app_id):
+        a = self.by_id.get(app_id)
+        return a is not None and (app_id in BUNDLE_OPEN or a["state"] == "update")
+
+    def installed_buttons(self, app_id, state):
+        """The buttons of an installed row: Remove; a bundle's Open and Remove, after Update when a newer one is listed."""
+        if not self.is_bundle(app_id):
+            return ["Remove"]
+        return (["Update"] if state == "update" else []) + (["Open"] if app_id in BUNDLE_OPEN else []) + ["Remove"]
 
     def selection(self):
         """The ticked ids in the list's order."""
@@ -392,9 +434,13 @@ class Model:
             if not all_chips and self.chip != "All" and cat != self.chip.lower():
                 continue
             i = a["id"]
-            row = Row(id=i, name=a["name"], line=a["line"], icon=a["icon"])
+            line = a["line"]
+            if a["bsize"] > 0 and a["state"] in ("missing", "update"):
+                # a bundle's download, before it is installed or updated; no line break inside "· 90 MB download"
+                line += " \u00b7\u00a0%s\u00a0download" % short_size(a["bsize"]).replace(" ", "\u00a0")
+            row = Row(id=i, name=a["name"], line=line, about=a["about"], icon=a["icon"])
             st = LIST_STATES[a["state"]]
-            row.tickable = a["state"] == "missing"
+            row.tickable = self._tickable(i)
             fail = self.failures.get(i, "")
             if st == "unavailable":
                 row.state = "unavailable"
@@ -413,7 +459,8 @@ class Model:
                 row.status = {"downloading": "Downloading", "installing": "Installing"}.get(self.rec_apps.get(i, ("waiting",))[0], "Waiting")
             elif multi and i in r["ids"] and self.rec_apps.get(i, ("",))[0] == "installed" and st == "install":
                 row.state = "installed"  # this app's result is known while the others go on
-                row.label, row.enabled = "Remove", self.controls_on()
+                b = self.installed_buttons(i, "installed")
+                row.label, row.more, row.enabled = b[0], b[1:], self.controls_on()
             elif fail and st == "install":
                 row.state = "failed"
                 row.sentence = fail
@@ -421,16 +468,22 @@ class Model:
             else:
                 row.state = st
                 row.sentence = fail
-                row.label = {"install": "Install", "patch": "Patch", "installed": "Remove"}[st]
+                if st in ("installed", "update"):
+                    b = self.installed_buttons(i, st)
+                    row.label, row.more = b[0], b[1:]
+                else:
+                    row.label = {"install": "Install", "patch": "Patch"}[st]
                 row.enabled = self.controls_on()
             if self.selecting:
                 if row.tickable and row.state != "working":
                     row.checkbox = i in self.ticks
                     row.check_enabled = self.controls_on()
-                    row.label, row.enabled = "", False
+                    row.label, row.more, row.enabled = "", [], False
                 elif row.state != "working":
+                    # a row that cannot be ticked says why where its button was (Select mode installs; the rest is one app at a time)
                     row.dimmed = True
-                    row.label, row.enabled = "", False
+                    row.label, row.more, row.enabled = "", [], False
+                    row.status = "Install separately" if row.state == "install" else SELECT_REASON.get(row.state, "")
             out.append(row)
         return out
 
@@ -718,7 +771,7 @@ def selftest():
     m.set_chip("Bogus")
     eq("chip-bogus-ignored", m.chip, "Development")
     m.set_chip("All")
-    eq("odd-category-only-under-all", ("odd" in [r.id for r in m.rows()], m.chips()), (True, ["All", "Internet", "Office", "Graphics", "Media", "Development"]))
+    eq("odd-category-only-under-all", ("odd" in [r.id for r in m.rows()], m.chips()), (True, ["All", "Internet", "Office", "Graphics", "Media", "Development", "System"]))
     for c in CHIPS[1:]:
         m.set_chip(c)
         eq("odd-not-under-" + c, "odd" in [r.id for r in m.rows()], False)
@@ -732,12 +785,67 @@ def selftest():
     eq("progress-text-download", progress_text({"kind": "install", "phase": "download", "done": 48000000, "total": 112000000, "pct": 43, "text": "x"}),
        "Downloading 48 of 112 MB · 43%")
     eq("progress-text-install", progress_text({"kind": "install", "phase": "install", "done": 0, "total": 0, "pct": 60, "text": "Installing (12 s)"}), "Installing (12 s) · 60%")
+    # a bundle entry (windows-apps): Update beside Open and Remove when a newer one is listed, Open and Remove when installed,
+    # Install when missing; the about text under the line; other rows keep their one button; an older tools' list has no about
+    bl = LIST + "windows-apps\tupdate\tWindows apps\tmedia\t\tRun Windows programs and games\tPrograms start slower without root.\n"
+    m = mk(bl)
+    w = row(m, "windows-apps")
+    eq("bundle-update-buttons", (w.state, w.label, w.more, w.enabled, w.about), ("update", "Update", ["Open", "Remove"], True, "Programs start slower without root."))
+    eq("bundle-update-not-tickable", w.tickable, False)
+    w = row(mk(bl.replace("windows-apps\tupdate", "windows-apps\tinstalled")), "windows-apps")
+    eq("bundle-installed-buttons", (w.state, w.label, w.more), ("installed", "Open", ["Remove"]))
+    w = row(mk(bl.replace("windows-apps\tupdate", "windows-apps\tmissing")), "windows-apps")
+    eq("bundle-missing-buttons", (w.state, w.label, w.more, w.tickable), ("install", "Install", [], False))
+    mb = mk(bl.replace("windows-apps\tupdate", "windows-apps\tmissing"))
+    mb.select(True)
+    w = row(mb, "windows-apps")
+    eq("bundle-select-mode-install-separately", (w.checkbox, w.dimmed, w.status, mb.tick_app("windows-apps")),
+       (None, True, "Install separately", False))
+    eq("other-rows-one-button", [(r.label, r.more) for r in m.rows(True) if r.id in ("firefox", "chromium", "thunderbird")],
+       [("Remove", []), ("Patch", []), ("Install", [])])
+    eq("about-empty-elsewhere", row(m, "firefox").about, "")
+    eq("about-absent-on-older-tools", row(mk(LIST), "gimp").about, "")
+    m = mk(bl, ["running|app:firefox|install|download|5|0|0|Downloading|"])
+    w = row(m, "windows-apps")
+    eq("bundle-buttons-disabled-while-busy", (w.label, w.more, w.enabled), ("Update", ["Open", "Remove"], False))
+    m = mk(bl)
+    m.select(True)
+    w = row(m, "windows-apps")
+    eq("bundle-select-mode-no-buttons", (w.label, w.more, w.dimmed), ("", [], True))
+    eq("bundle-select-mode-reason", w.status, "Update separately")
+    m2 = mk(bl.replace("windows-apps\tupdate", "windows-apps\tinstalled"))
+    m2.select(True)
+    eq("select-mode-reasons", [(r.id, r.status) for r in m2.rows() if r.dimmed],
+       [("firefox", "Installed"), ("chromium", "Patch separately"), ("google-chrome", "Not available"), ("windows-apps", "Installed")])
+    m = mk(bl, ["running|app:windows-apps|install|download|43|48000000|112000000|Downloading|"])
+    w = row(m, "windows-apps")
+    eq("bundle-updating-row", (w.state, w.label, w.more), ("working", "Cancel", []))
+    m = mk(bl, ["failed|app:windows-apps|The download did not match Kestrel's list."])
+    w = row(m, "windows-apps")
+    eq("bundle-update-failed", (w.state, w.label, w.more, w.sentence), ("update", "Update", ["Open", "Remove"], "The download did not match Kestrel's list."))
+    eq("bundle-line-size-update", row(mk(bl.replace("slower without root.\n", "slower without root.\t166148444\n")), "windows-apps").line,
+       "Run Windows programs and games \u00b7\u00a0166\u00a0MB\u00a0download")
+    blm = bl.replace("windows-apps\tupdate", "windows-apps\tmissing").replace("slower without root.\n", "slower without root.\t1715277824\n")
+    eq("bundle-line-size-missing-gb", row(mk(blm), "windows-apps").line, "Run Windows programs and games \u00b7\u00a01.7\u00a0GB\u00a0download")
+    eq("bundle-line-no-size-installed", row(mk(blm.replace("windows-apps\tmissing", "windows-apps\tinstalled")), "windows-apps").line,
+       "Run Windows programs and games")
+    eq("bundle-line-no-size-older-tools", row(mk(bl), "windows-apps").line, "Run Windows programs and games")
+    eq("other-line-no-size", row(mk(bl), "gimp").line, "Photo editor")
+    eq("bundle-is-bundle", (m.is_bundle("windows-apps"), m.is_bundle("firefox"), m.is_bundle("nope")), (True, False, False))
+    # the question before Remove or Update while Windows programs are open
+    eq("question-none", running_question(0), "")
+    eq("question-one", running_question(1), "1 Windows program is open. Stop it and continue?")
+    eq("question-two", running_question(2), "2 Windows programs are open. Stop them and continue?")
+    eq("question-negative", running_question(-1), "")
+    eq("question-unknown", running_question(None), "Windows programs may be open. Stop them and continue?")
+    eq("count-parse-junk-is-unknown", running_question(to_int("x", None)), "Windows programs may be open. Stop them and continue?")
+
     print("selftest ok")
 
 
 # ---- the view ----
 def usage():
-    print("usage: kestrel-install-apps [--selftest]", file=sys.stderr)
+    print("usage: kestrel-install-apps [--selftest] [--show ID]", file=sys.stderr)
     return 2
 
 
@@ -750,21 +858,28 @@ def app_command(test):
     return own if os.path.isfile(own) else "/opt/kestrel/tools/bin/kestrel-app"
 
 
+def show_id_ok(rid):
+    """An id --show accepts: a catalog id's characters only (letters, digits, dot, dash, underscore), at most 64."""
+    return 0 < len(rid) <= 64 and all(c.isascii() and (c.isalnum() or c in "._-") for c in rid)
+
+
 def load_runner():
     """Test mode only: the step runner lives in tests/fixtures/install-apps/runner.py (KESTREL_INSTALL_APPS_RUNNER names another)."""
     import importlib.util
     path = os.environ.get("KESTREL_INSTALL_APPS_RUNNER") or os.path.join(
         os.path.dirname(os.path.realpath(__file__)), "..", "..", "tests", "fixtures", "install-apps", "runner.py")
+    sys.dont_write_bytecode = True  # (no __pycache__ beside the module, which lives in a read-only or shared folder)
     spec = importlib.util.spec_from_file_location("kestrel_install_apps_runner", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-# The window's own CSS: sizes only. No colors and no fonts, so the desktop's theme decides the look.
-CSS = b"""
+# The window's own CSS: sizes only, added after the shared style sheet of Kestrel's windows (kestrel-gtk-theme.py: the
+# desktop theme's colours, the title bar, the buttons, the rounded category chips, the thin scrollbar), which decides the
+# look. No colours and no fonts here.
+CSS = """
 .kestrel-touch { min-height: 0; padding-top: 0; padding-bottom: 0; }
-.kestrel-row { padding: 4px 0; }
 """
 # GTK's own tick mark is the theme's "object-select-symbolic". On Ubuntu with the Touch shell, under GTK's Vulkan renderer,
 # drawing it makes GSK ask for a zero-size image and the process aborts on the first tick ("Gsk:ERROR: gskvulkanimage.c:395:
@@ -774,8 +889,34 @@ VULKAN_CSS = b"""check:checked { -gtk-icon-source: -gtk-icontheme("checkbox-chec
 """
 NARROW = 520  # under this width a row's button sits under its text
 CAP = 900  # the list's content is at most this wide and centred in a wider window
-TOUCH = 44  # every control's total height, theme padding and border included
-BUTTON_COL = 120  # the width of the column of row buttons, whatever state a row is in
+TOUCH = 36  # every control's total height, theme padding and border included
+CHIP = 28  # a category chip's total height
+ROW = 64  # a row's least height
+ICON = 40  # a row's icon
+BUTTON_COL = 84  # the width of the column of row buttons, whatever state a row is in
+DIALOG_BUTTON = 88  # a dialog's buttons are at least this wide
+# a bundle's row (Update, Open and Remove) keeps its buttons side by side on the right of its text from this window width
+# on: the icon, a text column of at least about 170 px and three button widths fit; under it they sit under the text
+SIDE_BY_SIDE = 660
+
+
+def load_look():
+    """The desktop theme's look module (kestrel-gtk-theme.py: the tools' lib folder, or guest/tools/lib in a checkout); None
+    without it."""
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, "..", "lib", "kestrel-gtk-theme.py"), os.path.join(here, "..", "tools", "lib", "kestrel-gtk-theme.py")):
+        if not os.path.isfile(path):
+            continue
+        try:
+            sys.dont_write_bytecode = True  # (no __pycache__ beside the module, which lives in a read-only or shared folder)
+            spec = importlib.util.spec_from_file_location("kestrel_gtk_theme", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception:  # (unreadable: GTK's own look stays, with the window's own sizes)
+            return None
+    return None
 
 
 def main(argv):
@@ -784,13 +925,18 @@ def main(argv):
         return 0
     test = os.environ.get("KESTREL_INSTALL_APPS_TEST") == "1"
     script = None
+    show = None
     args = list(argv)
     while args:
         a = args.pop(0)
         if a == "--script" and args:
             script = args.pop(0)
+        elif a == "--show" and args:
+            show = args.pop(0)
         else:
             return usage()
+    if show is not None and not show_id_ok(show):
+        show = None  # never a row: ignored like an id the list does not have
     if (script is not None or os.environ.get("KESTREL_APP_CMD")) and not test:
         print("kestrel-install-apps: --script and KESTREL_APP_CMD are only for tests (KESTREL_INSTALL_APPS_TEST=1)", file=sys.stderr)
         return 2
@@ -803,6 +949,8 @@ def main(argv):
         except ValueError:
             pass
 
+    # GTK 4's default GL renderer drops glyphs on Android's GPUs (a letter missing here and there); cairo draws them all
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
@@ -889,6 +1037,7 @@ def main(argv):
             self.cancel = None
             for lab, cls, cb, is_cancel in buttons:
                 b = touch(Gtk.Button(label=lab))
+                b.set_size_request(DIALOG_BUTTON, TOUCH)
                 b.set_name("dlg-" + lab)
                 if cls:
                     b.add_css_class(cls)
@@ -985,7 +1134,8 @@ def main(argv):
             for side in ("start", "end"):
                 getattr(self.outer, "set_margin_" + side)(12)
             for side in ("top", "bottom"):
-                getattr(self.outer, "set_margin_" + side)(4)
+                getattr(self.outer, "set_margin_" + side)(8)
+            self.outer.set_size_request(-1, ROW - 16)
             self.row.append(self.outer)
             self.row.append(Gtk.Separator())
             head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, hexpand=True)
@@ -998,8 +1148,8 @@ def main(argv):
             self.check.add_controller(ctl)
             self.check.connect("toggled", self.on_toggled)
             head.append(self.check)
-            self.icon_box = Gtk.Box(valign=Gtk.Align.START)
-            self.icon_box.set_size_request(36, 36)
+            self.icon_box = Gtk.Box(valign=Gtk.Align.CENTER)
+            self.icon_box.set_size_request(ICON, ICON)
             head.append(self.icon_box)
             self.icon_path = None
             text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True, valign=Gtk.Align.CENTER)
@@ -1009,8 +1159,12 @@ def main(argv):
             bold.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
             self.name.set_attributes(bold)  # bold without markup
             text.append(self.name)
-            self.line = label(xalign=0, wrap=True)  # no dim-label: the theme's dimmed text is under 4.5:1 in some themes
+            self.line = label(xalign=0, wrap=True)
+            self.line.add_css_class("dim-label")  # the shared style sheet's dim text: 4.5:1 in every theme
             text.append(self.line)
+            self.about = label(xalign=0, wrap=True, visible=False)
+            self.about.set_name("about-" + rid)
+            text.append(self.about)
             self.extra = label(xalign=0, wrap=True, visible=False)
             self.extra.set_name("extra-" + rid)
             text.append(self.extra)
@@ -1033,6 +1187,16 @@ def main(argv):
             self.button.set_name("btn-" + rid)
             self.button.connect("clicked", self.on_click)
             self.col.append(self.button)
+            # a bundle's Open and Remove, under its first button
+            self.more = []
+            for n in (2, 3):
+                b = touch(Gtk.Button(visible=False))
+                b.set_name("btn%d-%s" % (n, rid))
+                b.connect("clicked", self.on_click)
+                self.col.append(b)
+                self.more.append(b)
+            self.col.set_spacing(6)
+            self.grouped = True  # the column is in the view's size group (one width for every row's buttons)
             self.status = label(xalign=1, visible=False, valign=Gtk.Align.CENTER, selectable=False)
             self.status.set_name("status-" + rid)
             self.status.set_size_request(-1, TOUCH)
@@ -1060,17 +1224,32 @@ def main(argv):
             app.on_long_press(rid)
 
         def set_narrow(self, narrow):
-            self.outer.set_orientation(Gtk.Orientation.VERTICAL if narrow else Gtk.Orientation.HORIZONTAL)
-            self.outer.set_spacing(8 if narrow else 12)
-            self.col.set_halign(Gtk.Align.FILL if narrow else Gtk.Align.END)
-            self.col.set_size_request(-1 if narrow else BUTTON_COL, -1)
-            self.status.set_xalign(0 if narrow else 1)
             self.view.buttons.set_mode(Gtk.SizeGroupMode.NONE if narrow else Gtk.SizeGroupMode.HORIZONTAL)
             self.show_col()
 
         def show_col(self):
-            """Wide: the column is always there, so the text never moves. Narrow: it is there only when it has something."""
-            self.col.set_visible(not self.view.narrow or self.button.get_visible() or self.status.get_visible())
+            """The row's layout. Wide: the button column on the right, always there, so the text never moves; a bundle's two or
+            three buttons side by side there, each as wide as another row's button, while the window has room for them
+            (SIDE_BY_SIDE), else under the text. Narrow: the column under the text, there only when it has something."""
+            side = self.more[0].get_visible()
+            narrow = self.view.narrow or (side and not self.view.room)
+            beside = side and not narrow
+            self.outer.set_orientation(Gtk.Orientation.VERTICAL if narrow else Gtk.Orientation.HORIZONTAL)
+            self.outer.set_spacing(8 if narrow else 12)
+            self.col.set_halign(Gtk.Align.FILL if narrow else Gtk.Align.END)
+            self.col.set_size_request(-1 if narrow or beside else BUTTON_COL, -1)
+            self.status.set_xalign(0 if narrow else 1)
+            self.col.set_orientation(Gtk.Orientation.HORIZONTAL if side else Gtk.Orientation.VERTICAL)
+            for b in [self.button] + self.more:
+                b.set_size_request(BUTTON_COL if beside else -1, TOUCH)
+            # (a bundle's column holds a row of buttons, wider than the others: out of the size group, which would widen every row's)
+            if self.grouped == side:
+                self.grouped = not side
+                if side:
+                    self.view.buttons.remove_widget(self.col)
+                else:
+                    self.view.buttons.add_widget(self.col)
+            self.col.set_visible(not narrow or self.button.get_visible() or self.status.get_visible())
 
         def on_row_click(self, g, n, x, y):
             """A click anywhere on a tickable row ticks it; the check box and the buttons take their own clicks."""
@@ -1100,9 +1279,9 @@ def main(argv):
             if path and os.path.isfile(path):
                 try:
                     pic = Gtk.Image.new_from_paintable(Gdk.Texture.new_from_filename(path))
-                    pic.set_pixel_size(36)
+                    pic.set_pixel_size(ICON)
                     pic.set_halign(Gtk.Align.START)
-                    pic.set_valign(Gtk.Align.START)
+                    pic.set_valign(Gtk.Align.CENTER)
                 except GLib.Error:
                     pic = None
             if pic is None:
@@ -1114,6 +1293,8 @@ def main(argv):
             self.set_icon(r.icon, r.name)
             self.name.set_text(r.name)
             self.line.set_text(r.line)
+            self.about.set_text(r.about)
+            self.about.set_visible(bool(r.about))
             failed = bool(r.sentence) and r.state != "unavailable" and not r.status and not r.progress
             extra = "" if failed else ((r.progress[1] if r.progress else "") or (r.sentence if not r.status else ""))
             self.extra.set_text(extra)
@@ -1141,10 +1322,21 @@ def main(argv):
             if checking == r.id and lab == "Remove":
                 lab = "Checking"
             self.button.set_visible(bool(lab))
+            # an update is the row's main action: the selection blue
+            (self.button.add_css_class if lab == "Update" else self.button.remove_css_class)("suggested-action")
             if lab:
                 self.button.set_label(lab)
                 self.button.set_sensitive(enabled)
                 set_a11y(self.button, "%s %s" % (lab, r.name))
+            for n, b in enumerate(self.more):
+                more = r.more[n] if n < len(r.more) else ""
+                if checking == r.id and more == "Remove":
+                    more = "Checking"
+                b.set_visible(bool(more))
+                if more:
+                    b.set_label(more)
+                    b.set_sensitive(enabled)
+                    set_a11y(b, "%s %s" % (more, r.name))
             tick = r.checkbox is not None
             # in Select mode a row that cannot be ticked keeps the box's room (hidden, insensitive): icons and names do not jog
             hold = not tick and self.view.app.model.selecting
@@ -1172,15 +1364,27 @@ def main(argv):
             self.app = app
             self.ready = False
             self.narrow = False
+            self.room = True  # wide enough for a bundle's buttons side by side (SIDE_BY_SIDE)
             self.side = -1
             self.updating = False
             self.rw = {}
             self.order = []
             self.buttons = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)  # the row buttons are one width
             display = Gdk.Display.get_default()
-            css = Gtk.CssProvider()
-            css.load_from_data(CSS)
-            Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            # the desktop theme's colours and the sizes of Kestrel's GTK 4 windows (GTK 4 cannot read a GTK 3 theme), shared
+            # with Kestrel's other GTK 4 windows and reloaded when the theme or light/dark changes; this window's own sizes
+            # after them. Under a test's GTK_THEME the colours are that theme's.
+            look = load_look()
+            self.live = None
+            if look is not None:
+                try:
+                    self.live = look.Live(Gtk, Gio, GLib, display, extra=CSS)
+                except Exception as e:  # (GTK's own look, with the window's own sizes)
+                    print("kestrel-install-apps: the theme's look could not be loaded: %s" % e, file=sys.stderr)
+            if self.live is None:
+                css = Gtk.CssProvider()
+                css.load_from_data(CSS.encode())
+                Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             root.add_css_class("kestrel-content")
             self.set_child(root)
@@ -1195,20 +1399,22 @@ def main(argv):
 
             # chips and Select
             self.chiprow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            self.chiprow.set_margin_top(8)
-            self.chiprow.set_margin_bottom(8)
+            self.chiprow.set_margin_top(10)
+            self.chiprow.set_margin_bottom(10)
             self.chip_scroll = Gtk.ScrolledWindow(hexpand=True, hscrollbar_policy=Gtk.PolicyType.EXTERNAL,
                                                   vscrollbar_policy=Gtk.PolicyType.NEVER)
             self.chip_scroll.set_min_content_width(0)
             self.chip_scroll.set_propagate_natural_height(True)
-            self.chip_scroll.set_min_content_height(TOUCH)
+            self.chip_scroll.set_min_content_height(CHIP)
             self.chip_scroll.set_focusable(False)
             chips = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             self.chip_scroll.set_child(chips)
             self.chips = {}
             first = None
             for name in CHIPS:
-                b = touch(Gtk.ToggleButton(label=name))
+                b = touch(Gtk.ToggleButton(label=name, valign=Gtk.Align.CENTER))
+                b.set_size_request(-1, CHIP)
+                b.add_css_class("kestrel-chip")  # rounded; chosen: the selection blue (the shared style sheet)
                 b.set_name("chip-" + name)
                 if first is None:
                     first = b
@@ -1219,7 +1425,7 @@ def main(argv):
                 chips.append(b)
             self.chips["All"].set_active(True)
             self.chiprow.append(self.chip_scroll)
-            self.select_btn = touch(Gtk.ToggleButton(label="Select", valign=Gtk.Align.START))
+            self.select_btn = touch(Gtk.ToggleButton(label="Select", valign=Gtk.Align.CENTER))
             self.select_btn.set_name("select")
             self.select_btn.connect("toggled", self.on_select)
             self.chiprow.append(self.select_btn)
@@ -1265,16 +1471,15 @@ def main(argv):
             self.listbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             self.scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
             self.scroll.set_overlay_scrolling(False)  # the scrollbar takes its own room and never covers the buttons
+            self.scroll.add_css_class("kestrel-list")
             self.scroll.set_min_content_height(80)
             self.scroll.set_focusable(False)
             self.scroll.set_child(Clamp(self.listbox, CAP))
-            # a thin line under the header, there only while the list is scrolled (it keeps its 1 px either way)
+            # a thin line under the chips
             self.header_line = Gtk.Separator()
-            self.header_line.set_opacity(0.0)
             root.append(self.header_line)
             root.append(self.scroll)
             adj = self.scroll.get_vadjustment()
-            adj.connect("value-changed", lambda a: self.header_line.set_opacity(1.0 if a.get_value() > 0.5 else 0.0))
             adj.connect("changed", lambda a: GLib.idle_add(self.check_width))
 
             # the bottom bar
@@ -1351,6 +1556,10 @@ def main(argv):
                     self.side = gutter
                     for c in self.centred:
                         c.set_margin_end(gutter)
+            if w > 0 and (w >= SIDE_BY_SIDE) != self.room:
+                self.room = w >= SIDE_BY_SIDE
+                for r in self.rw.values():
+                    r.show_col()
             if w > 0 and (w < NARROW) != self.narrow:
                 self.narrow = w < NARROW
                 for r in self.rw.values():
@@ -1434,6 +1643,40 @@ def main(argv):
                 self.updating = False
             self.check_width()
 
+        def reveal(self, rid):
+            """Scroll the row of rid into the middle of the list (as far as the list goes) and focus its button, or its tick box
+            in Select mode, once the row has its place."""
+            tries = [0]
+
+            def step():
+                w = self.rw.get(rid)
+                if w is None:
+                    return False
+                ok, b = w.row.compute_bounds(self.listbox)
+                if not ok or b.get_height() <= 0 or not w.row.get_mapped():
+                    tries[0] += 1
+                    return tries[0] < 100  # (5 s: the list is laid out long before)
+                adj = self.scroll.get_vadjustment()
+                page = adj.get_page_size()
+                top = b.get_y() - max(0.0, (page - b.get_height()) / 2.0)
+                want = max(adj.get_lower(), min(top, adj.get_upper() - page))
+                if placed[0] is not None and abs(adj.get_value() - placed[0]) > 1:
+                    return False  # the person scrolled: leave the list where it is
+                if placed[0] is None:
+                    for target in (w.button, w.check):
+                        if target.get_visible() and target.get_sensitive() and target.get_focusable():
+                            target.grab_focus()
+                            break
+                adj.set_value(want)
+                placed[0] = adj.get_value()
+                # (a window the desktop sizes after showing it, as GNOME does, changes the list's height and length for a
+                # moment: the row is placed again on every tick for 2 s)
+                settle[0] += 1
+                return settle[0] < 40
+            placed = [None]
+            settle = [0]
+            GLib.timeout_add(50, step)
+
         def bar_label(self):
             if not self.bar.get_visible():
                 return ""
@@ -1464,6 +1707,10 @@ def main(argv):
             self.size_timer = 0
             self.size_debounce = 0
             self.size_seen = False
+            self.show_id = show  # --show ID, kept until the list has been read
+            act = Gio.SimpleAction.new("show", GLib.VariantType.new("s"))
+            act.connect("activate", self.on_show_action)
+            self.add_action(act)
 
         def do_activate(self):
             if self.win is None:
@@ -1475,6 +1722,30 @@ def main(argv):
                 if steps is not None:
                     Runner(self, steps).start()
             self.win.present()
+
+        # -- --show ID, or the same request from a second start (the action "show" on the application id)
+        def on_show_action(self, action, param):
+            rid = param.get_string()
+            if not show_id_ok(rid):
+                return
+            self.show_id = rid
+            if self.win is not None:
+                self.apply_show()
+                self.win.present()
+
+        def apply_show(self):
+            """Once a list has been read: the All chip, then the row scrolled into view and focused. An id the list does not have
+            changes nothing."""
+            rid = self.show_id
+            if rid is None or self.win is None or not self.model.loaded:
+                return
+            self.show_id = None
+            if rid not in self.model.by_id:
+                return
+            if self.model.chip != "All":
+                self.model.set_chip("All")
+                self.win.refresh()
+            self.win.reveal(rid)
 
         # -- children of kestrel-app
         def spawn(self, args, flags):
@@ -1569,6 +1840,7 @@ def main(argv):
                 self.selection_changed(from_list=True)
             self.close_stale_confirm()
             self.win.refresh()
+            self.apply_show()
             if self.list_again:
                 self.list_again = False
                 self.read_list()
@@ -1631,6 +1903,13 @@ def main(argv):
                 return
             if lab in ("Install", "Try again"):
                 self.install([rid])
+            elif lab == "Update":
+                self.ask_running(rid, lambda: self.install([rid]))
+            elif lab == "Open":
+                self.open_bundle(rid)
+            elif lab == "Remove" and self.model.is_bundle(rid):
+                # (asked once: the question replaces the removal's own confirmation when programs are open)
+                self.ask_running(rid, lambda: self.start_remove(rid), lambda: self.request(["remove", "-y", rid], [rid]))
             elif lab == "Remove":
                 self.start_remove(rid)
             elif lab == "Patch":
@@ -1640,6 +1919,59 @@ def main(argv):
 
         def on_cancel(self):
             self.request(["cancel"], [])  # nothing else changes until watch reports
+
+        # -- a bundle: its window, and the question before Remove or Update while its programs are open
+        def open_bundle(self, rid):
+            aid = BUNDLE_OPEN.get(rid)
+            if aid is None:
+                return
+            import shutil
+            gl = shutil.which("gtk-launch")
+            try:
+                if gl:
+                    Gio.Subprocess.new([gl, aid], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
+                    return
+                info = Gio.DesktopAppInfo.new(aid + ".desktop")
+                if info is not None and info.launch([], None):
+                    return
+            except GLib.Error:
+                pass
+            self.message("%s could not be opened." % self.model.by_id[rid]["name"])
+
+        def ask_running(self, rid, then, after_question=None):
+            """`running-windows` (the installer counts every user's programs, as the phone's page asks it); above 0, or no count,
+            the question, whose Continue goes on with after_question (else then); none open: then. The installer stops the programs
+            itself."""
+            self.checking = rid
+            self.win.refresh()
+            proc = self.spawn(["running-windows"], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+            if proc is None:
+                self.checking = None
+                self.win.refresh()
+                Dialog(self, "", running_question(None), [("Cancel", None, None, True),
+                                                          ("Continue", "suggested-action", after_question or then, False)])
+                return
+            self.waiters.add(proc)
+            proc.communicate_utf8_async(None, None, self.on_running, (rid, then, after_question or then))
+
+        def on_running(self, proc, res, data):
+            rid, then, after_question = data
+            self.waiters.discard(proc)
+            if self.quitting:
+                return
+            self.checking = None
+            try:
+                ok, out, _ = proc.communicate_utf8_finish(res)
+            except GLib.Error:
+                ok, out = False, ""
+            self.win.refresh()
+            # (a failed or empty answer is no count: the question says the programs may be open)
+            n = to_int((out or "").strip(), None) if ok and proc.get_exit_status() == 0 else None
+            q = running_question(n)
+            if not q:
+                then()
+                return
+            Dialog(self, "", q, [("Cancel", None, None, True), ("Continue", "suggested-action", after_question, False)])
 
         def install(self, ids):
             """Install one or several apps; on Arch Linux after a confirmation."""
@@ -1913,6 +2245,14 @@ def main(argv):
 
     Runner = runner_mod.build(Gtk, GLib, Graphene, walk, to_int) if runner_mod else None
     app = App()
+    if show is not None and not test:
+        # a window that is open already gets the request; run() below then only brings it to the front and returns
+        try:
+            app.register(None)
+        except GLib.Error:
+            pass
+        if app.get_is_remote():
+            app.activate_action("show", GLib.Variant("s", show))
     app.run([sys.argv[0]])
     return app.exit_code
 

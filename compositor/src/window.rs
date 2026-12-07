@@ -44,11 +44,62 @@ pub struct Window {
     pub deco_server: bool,
     /// An X11 window's maximized state before per-app mode maximized it (given back after).
     pre_tile_maximized: Option<bool>,
+    /// The icon the client gave the window itself (xdg-toplevel-icon), for windows no desktop
+    /// entry names.
+    pub own_icon: Option<std::sync::Arc<OwnIcon>>,
+    /// Per-app window: the size the client last drew instead of its Android window's size, after
+    /// it had taken that size and was asked for it again (it is not asked twice for one size).
+    pub host_size_asked: Option<Size<i32, Logical>>,
+}
+
+/// Icon sides (logical) the compositor asks clients for.
+pub const OWN_ICON_SIZES: [i32; 4] = [32, 48, 64, 128];
+/// The side of the icon kept when a client offers several: the largest not above it.
+pub const OWN_ICON_WANT: i32 = 256;
+/// No icon buffer larger than this is read.
+pub const OWN_ICON_MAX: i32 = 512;
+
+/// A window's own icon: premultiplied RGBA, rows packed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnIcon {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+    /// FNV-1a of the size and pixels: a changed icon is drawn again.
+    pub hash: u32,
+}
+
+/// Which of the icon buffers of sides `sides` to keep: the largest at most
+/// [`OWN_ICON_WANT`], else the smallest at most [`OWN_ICON_MAX`].
+pub fn pick_own_icon(sides: &[i32]) -> Option<usize> {
+    let ok = |s: i32| s > 0 && s <= OWN_ICON_MAX;
+    let small = sides.iter().enumerate().filter(|(_, s)| ok(**s) && **s <= OWN_ICON_WANT).max_by_key(|(_, s)| **s);
+    let big = || sides.iter().enumerate().filter(|(_, s)| ok(**s)).min_by_key(|(_, s)| **s);
+    small.or_else(big).map(|(i, _)| i)
+}
+
+/// An icon copied from wl_shm pixels (`px` from the buffer's offset to the pool's end): ARGB8888
+/// or, `opaque`, XRGB8888 (little-endian, so B, G, R, A bytes). None when the size is out of
+/// range, the stride is not exactly one row, or the pool is too short.
+pub fn own_icon_from_shm(px: &[u8], w: i32, h: i32, stride: i32, opaque: bool) -> Option<OwnIcon> {
+    if w <= 0 || h <= 0 || w > OWN_ICON_MAX || h > OWN_ICON_MAX || stride != w * 4 {
+        return None;
+    }
+    let len = (stride as usize).checked_mul(h as usize)?;
+    let src = px.get(..len)?;
+    let mut rgba = Vec::with_capacity(len);
+    for p in src.chunks_exact(4) {
+        rgba.extend_from_slice(&[p[2], p[1], p[0], if opaque { 255 } else { p[3] }]);
+    }
+    let mut head = (w as u32).to_le_bytes().to_vec();
+    head.extend((h as u32).to_le_bytes());
+    let hash = crate::switcher_feed::fnv1a(&[head, rgba.clone()].concat());
+    Some(OwnIcon { w: w as u32, h: h as u32, rgba, hash })
 }
 
 impl Window {
     pub fn new(kind: Kind) -> Window {
-        Window { kind, loc: (0, 0).into(), mapped: false, minimized: false, restore: None, restore_full: None, workspace: 0, id: next_id(), modal_hint: false, deco_req: None, deco_client_asked: false, deco_server: false, pre_tile_maximized: None }
+        Window { kind, loc: (0, 0).into(), mapped: false, minimized: false, restore: None, restore_full: None, workspace: 0, id: next_id(), modal_hint: false, deco_req: None, deco_client_asked: false, deco_server: false, pre_tile_maximized: None, own_icon: None, host_size_asked: None }
     }
 
     /// The surface the window's content is on (an X11 window gets one once Xwayland associates it).
@@ -294,5 +345,51 @@ mod listable_tests {
         for t in [T::Utility, T::Splash, T::Dock, T::Desktop] {
             assert!(!x11_listable(false, Some(t), false), "{t:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod own_icon_tests {
+    use super::*;
+
+    #[test]
+    fn the_largest_up_to_256_else_the_smallest_up_to_512() {
+        assert_eq!(pick_own_icon(&[32, 256, 48]), Some(1));
+        assert_eq!(pick_own_icon(&[16, 300, 128]), Some(2));
+        // none small enough: the smallest that is readable at all
+        assert_eq!(pick_own_icon(&[512, 300, 1024]), Some(1));
+        assert_eq!(pick_own_icon(&[1024, 513]), None);
+        assert_eq!(pick_own_icon(&[0, -4]), None);
+        assert_eq!(pick_own_icon(&[]), None);
+    }
+
+    #[test]
+    fn shm_pixels_become_rgba() {
+        // two pixels a row, two rows: B, G, R, A bytes
+        let px = [1, 2, 3, 128, 4, 5, 6, 255, 7, 8, 9, 0, 10, 11, 12, 64];
+        let i = own_icon_from_shm(&px, 2, 2, 8, false).unwrap();
+        assert_eq!((i.w, i.h), (2, 2));
+        assert_eq!(i.rgba, vec![3, 2, 1, 128, 6, 5, 4, 255, 9, 8, 7, 0, 12, 11, 10, 64]);
+        // XRGB: alpha is whatever the byte says, the icon is opaque
+        let x = own_icon_from_shm(&px, 2, 2, 8, true).unwrap();
+        assert!(x.rgba.chunks(4).all(|p| p[3] == 255));
+        assert_ne!(i.hash, x.hash, "other pixels, other hash");
+        // the pool may run on past the icon
+        let mut long = px.to_vec();
+        long.extend([0; 32]);
+        assert_eq!(own_icon_from_shm(&long, 2, 2, 8, false).unwrap(), i);
+    }
+
+    #[test]
+    fn bad_shm_icons_are_refused() {
+        let px = vec![0u8; 16 * 16 * 4 + 64];
+        assert!(own_icon_from_shm(&px, 16, 16, 64, false).is_some());
+        assert!(own_icon_from_shm(&px, 16, 16, 68, false).is_none(), "padded rows");
+        assert!(own_icon_from_shm(&px, 16, 16, 60, false).is_none(), "stride below a row");
+        assert!(own_icon_from_shm(&px[..16 * 16 * 4 - 1], 16, 16, 64, false).is_none(), "pool too short");
+        assert!(own_icon_from_shm(&px, 0, 0, 0, false).is_none());
+        let big = vec![0u8; 513 * 513 * 4];
+        assert!(own_icon_from_shm(&big, 513, 513, 513 * 4, false).is_none(), "above 512");
+        assert!(own_icon_from_shm(&big, 512, 512, 512 * 4, false).is_some());
     }
 }

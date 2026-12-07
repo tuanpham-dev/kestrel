@@ -1,0 +1,19 @@
+REGEDIT4
+; kestrel-settings 2
+; Registry settings Kestrel relies on in every Windows folder. The launcher imports this file whenever the
+; folder's .kestrel-settings-rev is below the number above; raise it whenever a value here changes.
+
+; Fullscreen programs are offered lower resolutions, which Wine fits into the screen itself.
+[HKEY_CURRENT_USER\Software\Wine\X11 Driver]
+"EmulateModeset"="Y"
+
+; Wine's own file associations stay off: Windows programs start only through Kestrel's launcher.
+[HKEY_CURRENT_USER\Software\Wine\FileOpenAssociations]
+"Enable"="N"
+
+; The temporary folder follows the user's own folder (an expandable string). Folders set up by revision 1 name
+; C:\users\user here, a folder that does not exist, and Inno Setup installers stop at once.
+; Value: %USERPROFILE%\AppData\Local\Temp
+[HKEY_CURRENT_USER\Environment]
+"TEMP"=hex(2):25,55,53,45,52,50,52,4f,46,49,4c,45,25,5c,41,70,70,44,61,74,61,5c,4c,6f,63,61,6c,5c,54,65,6d,70,00
+"TMP"=hex(2):25,55,53,45,52,50,52,4f,46,49,4c,45,25,5c,41,70,70,44,61,74,61,5c,4c,6f,63,61,6c,5c,54,65,6d,70,00

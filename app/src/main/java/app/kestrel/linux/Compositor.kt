@@ -261,6 +261,23 @@ object Compositor {
     fun appWindowGone(id: Int) = nativeAppWindowGone(id)
 
     /**
+     * The icon Linux window [id] gave itself (Windows programs do; most Linux apps leave it to
+     * their desktop entry), or null. Asks the compositor thread and waits for it: call off the UI thread.
+     */
+    fun windowIcon(id: Int): android.graphics.Bitmap? {
+        val b = nativeWindowIcon(id) ?: return null
+        if (b.size < 8) return null
+        val head = java.nio.ByteBuffer.wrap(b)
+        val w = head.int
+        val h = head.int
+        if (w <= 0 || h <= 0 || b.size != 8 + w * h * 4) return null
+        // premultiplied RGBA rows: ARGB_8888's own memory layout
+        return android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).apply {
+            copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(b, 8, w * h * 4))
+        }
+    }
+
+    /**
      * The Linux desktop of system [id]: `xfce`, `plasma` or `gnome`, from the system's
      * /etc/kestrel/desktop (kestrel-init reads the same file). The file may still hold a value of
      * the previous release (`touch`, `plasma-apps`, `gnome-apps`, kept so going back works):
@@ -606,5 +623,6 @@ object Compositor {
     @JvmStatic private external fun nativeAppWindowClose(id: Int)
     @JvmStatic private external fun nativeAppWindowFocus(id: Int)
     @JvmStatic private external fun nativeAppWindowGone(id: Int)
+    @JvmStatic private external fun nativeWindowIcon(id: Int): ByteArray?
     @JvmStatic private external fun nativeInput(kind: Int, a: Int, b: Int, x: Float, y: Float, time: Long)
 }

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Kestrel's type for Windows programs (.exe). shared-mime-info's own types for them are kinds of application/x-msdownload,
+     itself a kind of application/x-executable, and KDE (KIO) asks "What do you wish to do with this file? Execute / Cancel"
+     before opening a file of any executable type: a double tap on an .exe in Dolphin showed that question instead of Kestrel's
+     Windows apps handler (the default for these files). A type's parents cannot be taken away (every MIME folder adds its
+     own), so .exe files get this type instead, which is no executable: its glob and its magic rank above the
+     freedesktop ones (40 and 80), and Kestrel's handler is its default (etc/xdg/mimeapps.list). Scripts and Linux programs
+     keep Dolphin's question. Built into handlers/mime by tools/build-guest-tools.sh (update-mime-database), the first
+     data folder of a session. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-kestrel-windows-program">
+    <comment>Windows program</comment>
+    <generic-icon name="application-x-executable"/>
+    <magic priority="90">
+      <match type="string" value="MZ" offset="0"/>
+    </magic>
+    <glob pattern="*.exe" weight="90"/>
+  </mime-type>
+</mime-info>

@@ -459,6 +459,9 @@ while IFS= read -r id <&3; do
     done
     if [ -z "$f" ]; then echo "no such app: $id" >&2; continue; fi
     entry() { sed -n '/^\[Desktop Entry\]/,/^\[/{s/^'"$1"'=//p}' "$f" | head -1; }
+    # an entry whose TryExec names a program that is not there (a removed bundle's) is no app
+    try=$(entry TryExec)
+    case "$try" in /*) if [ ! -f "$try" ] || [ ! -x "$try" ]; then echo "no such app: $id" >&2; continue; fi ;; esac
     # field codes (%f %U ...) dropped: nothing is opened, the app just starts
     cmd=$(entry Exec | sed -e 's/ *%[fFuUdDnNickvm]//g' -e 's/%%/%/g')
     [ -n "$cmd" ] || { echo "no Exec in $f" >&2; continue; }

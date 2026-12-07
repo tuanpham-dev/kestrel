@@ -1,6 +1,7 @@
 package app.kestrel.linux.ui.settings
 
 import android.app.Dialog
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.os.Handler
@@ -13,6 +14,8 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import app.kestrel.linux.Compositor
+import app.kestrel.linux.desktop.DesktopActivity
 import app.kestrel.linux.input.Haptics
 import app.kestrel.linux.session.AppCatalog
 import app.kestrel.linux.session.AppCatalog.State
@@ -27,6 +30,8 @@ import kotlin.concurrent.thread
 
 /**
  * Settings → Install apps: the catalog's apps, one row each with one button (Install, Patch, Remove, Try again) or none (Not available).
+ * An installed bundle entry (one Kestrel download, such as Windows apps) has up to three: Update when a newer one is listed, Open
+ * while this system runs, and Remove; before Update or Remove the running Linux is asked whether Windows programs are open.
  * A row's state is read from the system's files, so it is right while Linux is stopped; the buttons work only while Linux runs
  * for this system and nothing else runs ([DesktopInstall]: one operation at a time for the whole app, whoever started it). Progress
  * and results come from [DesktopInstall], which outlives this page; an operation the terminal command started is adopted by
@@ -150,8 +155,9 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
             val guest = GuestApps(c.paths, root)
             val ic = HashMap<String, Bitmap>()
             for (a in cat.apps) {
-                // the icon the system itself has wins (its theme); else the one Kestrel ships
-                if (st[a.id] == State.INSTALLED || st[a.id] == State.NEEDS_PATCH) {
+                // the icon the system itself has wins (its theme); else the one Kestrel ships. A bundle's row always has
+                // Kestrel's own: its launcher's icon is the installed bundle's, which an older bundle draws differently
+                if (!a.isBundle && DesktopInstall.isInstalled(st[a.id])) {
                     try { a.launchers(dist).firstNotNullOfOrNull { l -> guest.find(l)?.icon }?.let { n -> guest.icon(n) }?.let { ic[a.id] = it } } catch (_: Exception) {}
                 }
                 if (a.id !in ic) try { cat.iconFile(a)?.let { f -> android.graphics.BitmapFactory.decodeFile(f.path)?.let { ic[a.id] = it } } } catch (_: Exception) {}
@@ -163,7 +169,7 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
                 loadedGen = gen
                 updateMarks(cat, st, dist)
                 // an app that is no longer there to tick (installed or removed meanwhile) loses its tick
-                if (selected.retainAll { id -> st[id] == State.NOT_INSTALLED }) sizeChanged()
+                if (selected.retainAll { id -> st[id] == State.NOT_INSTALLED && cat.find(id)?.isBundle != true }) sizeChanged()
                 if (reload) { reload = false; load() } else refreshing = false
                 render()
             }
@@ -238,8 +244,7 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
     /** What a retired app is: shown only where it is installed (Remove and Patch stay), never offered for Install. */
     private fun shown(app: AppCatalog.App): Boolean {
         if (!app.retired(distro)) return true
-        val st = states[app.id]
-        return st == State.INSTALLED || st == State.NEEDS_PATCH
+        return DesktopInstall.isInstalled(states[app.id])
     }
 
     /** The app's name as spoken: "Name, New" while its row carries the mark. */
@@ -268,7 +273,7 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
      */
     private fun updateMarks(cat: AppCatalog, st: Map<String, State>, dist: String) {
         val shownIds = cat.apps.filter { a ->
-            !a.retired(dist) || st[a.id] == State.INSTALLED || st[a.id] == State.NEEDS_PATCH
+            !a.retired(dist) || DesktopInstall.isInstalled(st[a.id])
         }.map { it.id }
         if (shownIds.isEmpty()) return // an unreadable catalog shows nothing and remembers nothing
         val p = catalogPrefs
@@ -295,7 +300,15 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
         var s = app.line
         if (app.source.isNotEmpty() && !s.contains(app.source)) s += " · from ${app.source}'s repository"
         if (distro == "arch" && state == State.NOT_INSTALLED) s += " · Also updates the system"
+        // a bundle's download, before it is installed or updated
+        if (app.bundleSize > 0 && (state == State.NOT_INSTALLED || state == State.UPDATE)) s += DesktopInstall.downloadPart(sizeLabel(app.bundleSize))
         return s
+    }
+
+    /** The entry's longer description (`about`) under its line, in the muted style; nothing when it has none. */
+    private fun addAbout(texts: LinearLayout, app: AppCatalog.App) {
+        if (app.about.isEmpty()) return
+        texts.addView(tv(app.about, 13f, c.t.muted).apply { setLineSpacing(0f, 1.1f) }, lp(-2, -2, 3))
     }
 
     private fun mb(b: Long) = "${b / 1_000_000}"
@@ -317,13 +330,16 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
     private fun statusWord(status: String) = when (status) { "downloading" -> "Downloading"; "installing" -> "Installing"; else -> "Waiting" }
 
     private fun stateWord(state: State) = when (state) {
-        State.INSTALLED -> "Installed"; State.NEEDS_PATCH -> "Needs patch"; State.NOT_AVAILABLE -> "Not available on ${AppCatalog.distroName(distro)}"; State.NOT_INSTALLED -> "Not installed"
+        State.INSTALLED -> "Installed"; State.UPDATE -> "Update available"; State.NEEDS_PATCH -> "Needs patch"; State.NOT_AVAILABLE -> "Not available on ${AppCatalog.distroName(distro)}"; State.NOT_INSTALLED -> "Not installed"
     }
+
+    /** Why a row cannot be ticked in Select mode: Select mode only installs, so the other actions happen one app at a time. */
+    private fun selectReason(app: AppCatalog.App, state: State) = DesktopInstall.selectReason(state, AppCatalog.distroName(distro), app.isBundle)
 
     /** A row while Select mode is on: a tickable card for an app that is not installed, a dimmed one for the others. */
     private fun selectRow(app: AppCatalog.App, state: State): View {
         val k = c.kit; val t = c.t
-        val tickable = state == State.NOT_INSTALLED
+        val tickable = state == State.NOT_INSTALLED && !app.isBundle
         val ticked = app.id in selected
         val failure = DesktopInstall.appFailures["${c.systemId}/${app.id}"]
         fun cardBg(on: Boolean) = k.pressable(k.shape(t.surface, 16, if (on) t.accent else t.line, if (on) 2 else 1), 16)
@@ -337,14 +353,19 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
         val texts = LinearLayout(c.host).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(nameLine(app))
         texts.addView(tv(lineOf(app, state), 13f, t.muted).apply { setLineSpacing(0f, 1.1f) }, lp(-2, -2, 3))
+        addAbout(texts, app)
         head.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
         val boxLp = LinearLayout.LayoutParams(c.dp(24), c.dp(24)).apply { leftMargin = c.dp(12) }
         if (tickable) head.addView(k.checkbox(ticked), boxLp)
+        // a row that cannot be ticked is dimmed and says why, where the tick box would be, at full strength (readable)
+        else {
+            for (i in 0 until head.childCount) head.getChildAt(i).alpha = 0.45f
+            head.addView(tv(selectReason(app, state), 13f, t.text2), LinearLayout.LayoutParams(-2, -2).apply { leftMargin = c.dp(12) })
+        }
         card.addView(head, lp(-1, -2))
         // a failure sentence of an earlier try stays visible on a row that can be ticked
         if (tickable) failure?.let { f -> card.addView(tv(f.reason, 13f, t.danger).apply { setLineSpacing(0f, 1.1f) }, lp(-1, -2, 10)) }
         if (!tickable) {
-            card.alpha = 0.45f
             card.isFocusable = false
             card.contentDescription = "${spoken(app)}, ${stateWord(state)}"
             return card
@@ -396,6 +417,7 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
         val texts = LinearLayout(c.host).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(nameLine(app))
         texts.addView(tv(lineOf(app, state), 13f, t.muted).apply { setLineSpacing(0f, 1.1f) }, lp(-2, -2, 3))
+        addAbout(texts, app)
         head.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
         card.addView(head, lp(-1, -2))
         when (status) {
@@ -440,6 +462,7 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
         val texts = LinearLayout(c.host).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(nameLine(app))
         texts.addView(tv(lineOf(app, state), 13f, t.muted).apply { setLineSpacing(0f, 1.1f) }, lp(-2, -2, 3))
+        addAbout(texts, app)
         head.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
         card.addView(head, lp(-1, -2))
 
@@ -487,6 +510,29 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
         }
 
         val busyHere = checking == app.id
+        // an installed bundle: Update (a newer one is listed), Open (this system runs it), Remove
+        val bundleSet = if (app.isBundle && !busyHere) DesktopInstall.bundleButtons(state, canOpen) else emptyList()
+        if (bundleSet.isNotEmpty()) {
+            val box = LinearLayout(c.host).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+            bundleSet.forEachIndexed { i, label ->
+                val btn = when (label) {
+                    "Update" -> k.primaryButton(label) { update(app) }
+                    "Open" -> k.outlineButton(label) { open(app) }
+                    else -> k.outlineButton(label) { removeBundle(app) }
+                }
+                // the first button keeps the row's tag (the focus goes back to it); the others carry their word
+                btn.tag = if (i == 0) tag(app.id) else tag("${app.id}:${label.lowercase()}")
+                btn.contentDescription = "$label ${app.name}"
+                if (label != "Open" && (reason != null || checking != null || refreshing)) off(btn, label, reason)
+                btn.minWidth = c.dp(if (phone) 88 else 112)
+                val blp = if (phone) LinearLayout.LayoutParams(0, -2, 1f) else LinearLayout.LayoutParams(-2, -2)
+                if (i > 0) blp.leftMargin = c.dp(8)
+                box.addView(btn, blp)
+            }
+            // a phone: under the name, the whole width; a tablet: at the end of the row
+            if (phone) card.addView(box, lp(-1, -2, 12)) else head.addView(box, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = c.dp(12) })
+            return card
+        }
         val label = when {
             busyHere -> "Checking…"
             state == State.NOT_AVAILABLE -> null
@@ -503,12 +549,13 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
                 else -> k.primaryButton(label) { onClick() }
             }
             btn.tag = tag(app.id)
-            if (state == State.NOT_INSTALLED && !busyHere) selectable(btn, app, android.widget.Button::class.java.name)
+            if (state == State.NOT_INSTALLED && !app.isBundle && !busyHere) selectable(btn, app, android.widget.Button::class.java.name)
             btn.contentDescription = "$label ${app.name}"
             if (reason != null || checking != null || refreshing) off(btn, label, reason)
             place(btn)
         }
-        if (state == State.NOT_INSTALLED) selectable(card, app)
+        // (a bundle is installed on its own: no long press starts Select mode from its row)
+        if (state == State.NOT_INSTALLED && !app.isBundle) selectable(card, app)
         if (state == State.NOT_AVAILABLE) {
             val why = "Not available on ${AppCatalog.distroName(distro)}"
             val box = k.disabled(card, why)
@@ -525,8 +572,54 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
         when (state) {
             State.NOT_INSTALLED -> if (distro == "arch") confirmInstallWithSize(app) else go(app, "install")
             State.NEEDS_PATCH -> go(app, "patch")
-            State.INSTALLED -> checkRemove(app)
+            State.INSTALLED, State.UPDATE -> if (app.isBundle) removeBundle(app) else checkRemove(app)
             State.NOT_AVAILABLE -> {}
+        }
+    }
+
+    /** This system runs and its installer knows bundles: an installed bundle's row offers Open (read on the follow tick). */
+    private var canOpen = false
+
+    /**
+     * Open on a bundle's row: its main launcher through the launch pipe (the window comes forward when it is already open), then
+     * the desktop comes in front of Settings so the window is seen (in per-app mode the window is its own and comes up by itself).
+     */
+    private fun open(app: AppCatalog.App) {
+        val id = app.launchers(distro).firstOrNull()
+        if (id == null || !c.isRunning || !GuestApps(c.paths).launch(id)) {
+            android.widget.Toast.makeText(c.host, "${app.name} could not be opened.", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!Compositor.perAppNow) c.host.startActivity(Intent(c.host, DesktopActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    /** Update: the same request as Install, after the question when Windows programs are open. */
+    private fun update(app: AppCatalog.App) {
+        if (blockReason() != null || checking != null || refreshing) return
+        askOpen(app, "Update ${app.name}?") { go(app, "install") }
+    }
+
+    /** Remove of a bundle: the question when Windows programs are open (its Continue removes), else the usual confirmation. */
+    private fun removeBundle(app: AppCatalog.App) {
+        if (blockReason() != null || checking != null || refreshing) return
+        askOpen(app, "Remove ${app.name}?", plain = { checkRemove(app) }) { go(app, "remove") }
+    }
+
+    /**
+     * Asks the running Linux how many Windows programs are open; above 0, or no answer (the count is not known), one question ([title],
+     * the count or that some may be open), whose Continue runs [then] (the installer stops the programs itself); none open runs [plain].
+     */
+    private fun askOpen(app: AppCatalog.App, title: String, plain: (() -> Unit)? = null, then: () -> Unit) {
+        val none = plain ?: then
+        checking = app.id; render()
+        DesktopInstall.windowsOpen(c.paths) { n ->
+            c.onUi {
+                checking = null
+                if (stopped) return@onUi
+                render()
+                if (n != null && n <= 0) { none(); return@onUi }
+                c.kit.confirm(title, DesktopInstall.windowsQuestion(n), "Continue", false) { then() }.also { dialog = it; it.show(); syncHold() }
+            }
         }
     }
 
@@ -914,9 +1007,10 @@ class InstallAppsPage(c: SettingsCtx) : Page(c) {
         rec = if (ms != null) DesktopInstall.readRecord(c.paths, c.systemId)?.takeIf { it.token == DesktopInstall.activeToken } else null
         recKey = rec?.apps?.joinToString(",") { "${it.id}:${it.status}" }.orEmpty()
         support = if (c.isRunning) DesktopInstall.multiSupport(c.paths, c.systemId) else DesktopInstall.Support.UNKNOWN
+        canOpen = c.isRunning && DesktopInstall.bundleSupport(c.paths, c.systemId)
         val msg = DesktopInstall.multiMessage[c.systemId]
         val key = (s?.let { "run/${it.system}/${it.desktop}/${it.op}/${it.phase}/${it.cancellable}/${DesktopInstall.cancelling}" } ?: "idle/${DesktopInstall.lastBusy}") +
-            "/${c.isRunning}/${DesktopInstall.appFailures.size}/$support/$recKey/${msg?.token}/$selecting"
+            "/${c.isRunning}/$canOpen/${DesktopInstall.appFailures.size}/$support/$recKey/${msg?.token}/$selecting"
         // an operation ended: the files tell the new states
         if (wasRunning && s == null) { wasRunning = false; refreshing = true; load() }
         if (s != null) wasRunning = true

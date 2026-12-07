@@ -1,0 +1,14 @@
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"
+ "http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd">
+<!-- Kestrel's Windows apps: the "Windows apps" submenu holds the entries kestrel-windows-menu writes for the programs
+     installed in the user's Windows folder (category X-Kestrel-Windows). Installed to /etc/xdg/menus/applications-merged/. -->
+<Menu>
+  <Name>Applications</Name>
+  <Menu>
+    <Name>Windows apps</Name>
+    <Directory>kestrel-windows.directory</Directory>
+    <Include>
+      <Category>X-Kestrel-Windows</Category>
+    </Include>
+  </Menu>
+</Menu>

@@ -91,6 +91,34 @@ object WindowPlaces {
     fun launchPlace(place: Place, openCount: Int, stepPx: Int, screen: Area): Place =
         fit(cascade(fit(place, screen), openCount, stepPx), screen)
 
+    /**
+     * Where a window with no remembered place opens: [w] x [h] screen pixels (the client's own size) centred on
+     * ([cx], [cy]) (over its parent's window), else with its top-left 100 px in, then moved inside [screen]. A size
+     * that cannot fit [screen] (a program already fullscreen asks for the whole display) opens maximized instead, so
+     * no part of it is off the screen. Null for no size.
+     */
+    fun startPlace(w: Int, h: Int, cx: Int?, cy: Int?, screen: Area): Place? {
+        if (w <= 0 || h <= 0) return null
+        if (w >= screen.width || h >= screen.height) return Place(true, screen.left, screen.top, screen.width, screen.height)
+        val x = if (cx != null) cx - w / 2 else 100
+        val y = if (cy != null) cy - h / 2 else 100
+        return fit(Place(false, x, y, w, h), screen)
+    }
+
+    /**
+     * The part of [screen] a floating window can have: One UI puts a pop-up window no higher than [lowestTop] (below the
+     * status bar and the window's own caption; asked for higher, it is moved down whole and its bottom goes past the
+     * screen's). 0: not known yet.
+     */
+    fun usable(screen: Area, lowestTop: Int): Area =
+        if (lowestTop <= screen.top || lowestTop >= screen.bottom) screen else screen.copy(top = lowestTop)
+
+    /**
+     * The lowest top to remember after a window asked for [askedTop] opened at [actualTop]: One UI's when it moved the
+     * window down, else what was known ([known]).
+     */
+    fun learnTop(known: Int, askedTop: Int, actualTop: Int): Int = if (actualTop > askedTop) maxOf(known, actualTop) else known
+
     fun get(ctx: Context, system: String, appId: String) = Book(Prefs(ctx)).get(system, appId)
     fun put(ctx: Context, system: String, appId: String, place: Place) = Book(Prefs(ctx)).put(system, appId, place)
 }

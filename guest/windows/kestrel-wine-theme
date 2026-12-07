@@ -1,0 +1,857 @@
+#!/usr/bin/python3
+# Kestrel's Windows visual style: a theme file (.msstyles) for Wine in the desktop theme's colours, light or dark, and the
+# registry text that selects it and gives Windows programs the same colours, fonts and title bars.
+#
+#   kestrel-wine-theme reg DPI            the registry file (REGEDIT4) for a Windows folder at DPI: the theme (ThemeManager),
+#                                         the system colours (menus, dialogs, lists, title bars), the title bars' sizes and
+#                                         font, the menu and message font (the desktop's), the font links that give every
+#                                         Windows font the desktop fonts' symbols, and Windows' light/dark setting for apps.
+#                                         Its first comment line marks everything the theme file is made from, so the
+#                                         launcher rewrites both when this text changes
+#   kestrel-wine-theme msstyles DPI FILE  writes the theme file (replaced in one step)
+#   kestrel-wine-theme show               the colours chosen, for a person
+#   kestrel-wine-theme --selftest
+#
+# The colours come from the desktop's GTK theme through kestrel-gtk-theme.py (beside this file in the bundle's share/, or
+# named by KESTREL_GTK_THEME). The launcher (kestrel-wine) runs both commands when no Windows program runs, as it sets the
+# DPI, and only when the text of `reg` changed.
+#
+# The theme draws push buttons, check boxes, option buttons, group boxes, edit fields, combo boxes, scroll bars and progress
+# bars; other controls keep Windows' classic look in the system colours above. Wine's own window frame draws the title bar
+# from the system colours and sizes (flat buttons while the theme's flat menus are on). Images are drawn here at 96 DPI and
+# at the folder's DPI (Wine picks one by the window's DPI), so they stay sharp at every size.
+#
+# The theme file is a resource-only Windows DLL as Wine's uxtheme reads it: PACKTHEM_VERSION 3, COLORNAMES, SIZENAMES,
+# FILERESNAMES, the INI texts (TEXTFILE) and the images (32-bit bitmaps with alpha). Python 3 standard library only.
+
+import hashlib
+import importlib.util
+import math
+import os
+import re
+import struct
+import sys
+import tempfile
+
+REVISION = 1  # raise when the theme file's content changes for the same colours
+THEME_PATH = "C:\\windows\\resources\\themes\\kestrel\\kestrel.msstyles"
+COLOR_NAME = "Kestrel"
+LIGHT_NAME = "Light"  # the light variant a program can be given (kestrel-wine: WINE_THEME_COLOR=Light)
+SIZE_NAME = "NormalSize"
+CAPTION_LP = 34        # the title bar's height
+CAPTION_BUTTON_LP = 40  # the width of its minimise, maximise and close buttons
+SMALL_CAPTION_LP = 28  # tool windows
+BORDER_LP = 1
+SCROLL_LP = 17          # scroll bars' width (Windows' own)
+
+
+def gtk_theme():
+    """kestrel-gtk-theme.py as a module."""
+    path = os.environ.get("KESTREL_GTK_THEME") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "share", "kestrel-gtk-theme.py")
+    sys.dont_write_bytecode = True  # nothing is written beside the helpers (the bundle's share/ is not a cache)
+    spec = importlib.util.spec_from_file_location("kestrel_gtk_theme", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+G = gtk_theme()
+
+
+# ---- colours ----
+def rgb(c):
+    return tuple(int(round(G.clamp(x / 255.0) * 255)) for x in c[:3])
+
+
+def words(c):
+    return "%d %d %d" % rgb(c)
+
+
+def mixc(a, b, f):
+    return G.over(G.mix(tuple(a[:3]) + (1.0,), tuple(b[:3]) + (1.0,), f), (255, 255, 255))
+
+
+class Palette:
+    """The Windows colours of a desktop look (opaque (r, g, b, 1) tuples)."""
+
+    def __init__(self, look):
+        self.look = look
+        self.dark = look.dark
+        white, black = (255, 255, 255, 1.0), (0, 0, 0, 1.0)
+        bg, fg = look.bg, look.fg
+        self.bg, self.fg = bg, fg
+        self.base = look.base
+        self.text = fg if G.contrast(fg, self.base) >= 4.5 else G.toward(fg, self.base, 4.5)
+        self.borders = look.button_border or look.borders
+        # borders of fields and boxes: at least 3:1 against the window, as Kestrel's own windows draw them
+        self.field_border = self.borders if G.contrast(self.borders, bg) >= 3.0 else G.toward(self.borders, bg, 3.0)
+        # the selection: the theme's colour under white text at 4.5:1 (darkened when it must be), in light and dark alike;
+        # a theme whose selected text is dark keeps it and its colour is lightened instead
+        self.sel, self.sel_fg = look.selected_bg, look.selected_fg
+        if G.luminance(self.sel_fg) > 0.5:
+            self.sel_fg = white
+            if G.contrast(self.sel, white) < 4.5:
+                self.sel = G.toward(self.sel, white, 4.5, darker=True)
+        elif G.contrast(self.sel, self.sel_fg) < 4.5:
+            self.sel = G.toward(self.sel, self.sel_fg, 4.5, darker=False)
+        self.gray = mixc(fg, bg, 0.5)
+        if G.contrast(self.gray, bg) < 3.0:
+            self.gray = G.toward(self.gray, bg, 3.0)
+        self.title_bg, self.title_fg = look.title_bg, look.title_fg
+        self.utitle_bg, self.utitle_fg = look.unfocused_title_bg, look.unfocused_title_fg
+        # Windows' 3D edges, from the window's colour. The shadow colour also draws disabled toolbar icons (their shape in
+        # the shadow colour over the highlight): at least 3:1 against the window, so they stay visible (in a dark theme it
+        # is lighter than the window)
+        if self.dark:
+            self.hilight, self.light3d = G.shade(bg, 1.55), G.shade(bg, 1.25)
+            self.shadow, self.dkshadow = mixc(fg, bg, 0.55), G.shade(bg, 0.45)
+        else:
+            self.hilight, self.light3d = mixc(bg, white, 0.75), mixc(bg, white, 0.35)
+            self.shadow, self.dkshadow = G.shade(bg, 0.72), G.shade(bg, 0.45)
+        if G.contrast(self.shadow, bg) < 3.0:
+            self.shadow = G.toward(self.shadow, bg, 3.0)
+        self.workspace = G.shade(bg, 0.85 if self.dark else 0.92)
+        # buttons as the theme draws them, else from the window's colour (as Kestrel's GTK windows do)
+        light = not self.dark
+        stops = look.button_stops or ([G.shade(bg, 1.08), G.shade(bg, 1.02)] if light else
+                                      [G.shade(bg, 1.22), G.shade(bg, 1.12)])
+        self.button = stops * 2 if len(stops) == 1 else stops
+        hstops = look.button_hover_stops or [G.shade(c, 1.06 if light else 1.12) for c in self.button]
+        self.button_hot = hstops * 2 if len(hstops) == 1 else hstops
+        self.button_pressed = G.shade(bg, 0.9 if light else 0.85)
+        self.radius = max(0, min(6, look.button_radius))
+        # scroll bars: a quiet thumb on the window's colour
+        self.trough = mixc(bg, self.base, 0.35)
+        self.thumb = mixc(fg, self.trough, 0.62)
+        self.thumb_hot = mixc(fg, self.trough, 0.45)
+        self.arrow = mixc(fg, self.trough, 0.35)
+        self.arrow_off = mixc(fg, self.trough, 0.75)
+
+    def system_colours(self):
+        """Windows' system colours (the names of HKCU\\Control Panel\\Colors) in this look."""
+        return [
+            ("Scrollbar", self.trough), ("Background", self.bg),
+            ("ActiveTitle", self.title_bg), ("InactiveTitle", self.utitle_bg),
+            ("Menu", self.bg), ("Window", self.base), ("WindowFrame", self.borders),
+            ("MenuText", self.fg), ("WindowText", self.text), ("TitleText", self.title_fg),
+            ("ActiveBorder", self.title_bg), ("InactiveBorder", self.utitle_bg),
+            ("AppWorkSpace", self.workspace), ("Hilight", self.sel), ("HilightText", self.sel_fg),
+            ("ButtonFace", self.bg), ("ButtonShadow", self.shadow), ("GrayText", self.gray),
+            ("ButtonText", self.fg), ("InactiveTitleText", self.utitle_fg),
+            ("ButtonHilight", self.hilight), ("ButtonDkShadow", self.dkshadow), ("ButtonLight", self.light3d),
+            ("InfoText", self.text), ("InfoWindow", self.base), ("ButtonAlternateFace", self.bg),
+            ("HotTrackingColor", self.sel), ("GradientActiveTitle", self.title_bg),
+            ("GradientInactiveTitle", self.utitle_bg), ("MenuHilight", self.sel), ("MenuBar", self.bg),
+        ]
+
+
+# the names a theme's [SysMetrics] uses for the same colours (Windows' theme schema)
+THEME_COLOUR_NAMES = {
+    "Scrollbar": "Scrollbar", "Background": "Background", "ActiveTitle": "ActiveCaption",
+    "InactiveTitle": "InactiveCaption", "Menu": "Menu", "Window": "Window", "WindowFrame": "WindowFrame",
+    "MenuText": "MenuText", "WindowText": "WindowText", "TitleText": "CaptionText", "ActiveBorder": "ActiveBorder",
+    "InactiveBorder": "InactiveBorder", "AppWorkSpace": "AppWorkSpace", "Hilight": "Highlight",
+    "HilightText": "HighlightText", "ButtonFace": "BtnFace", "ButtonShadow": "BtnShadow", "GrayText": "GrayText",
+    "ButtonText": "BtnText", "InactiveTitleText": "InactiveCaptionText", "ButtonHilight": "BtnHighlight",
+    "ButtonDkShadow": "DkShadow3d", "ButtonLight": "Light3d", "InfoText": "InfoText", "InfoWindow": "InfoBk",
+    "ButtonAlternateFace": "ButtonAlternateFace", "HotTrackingColor": "HotTracking",
+    "GradientActiveTitle": "GradientActiveCaption", "GradientInactiveTitle": "GradientInactiveCaption",
+    "MenuHilight": "MenuHilight", "MenuBar": "MenuBar",
+}
+
+
+# ---- images: shapes by their signed distance, anti-aliased by coverage ----
+class Canvas:
+    """RGBA pixels with straight alpha, top row first."""
+
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.px = [[0.0, 0.0, 0.0, 0.0] for _ in range(w * h)]
+
+    def paint(self, dist, colour, box=None):
+        """Lays COLOUR (or COLOUR(x, y)) over every pixel by the coverage of the shape whose signed distance is DIST(x, y)
+        (pixel centres; negative inside)."""
+        x0, y0, x1, y1 = box or (0, 0, self.w, self.h)
+        for y in range(max(0, y0), min(self.h, y1)):
+            for x in range(max(0, x0), min(self.w, x1)):
+                a = G.clamp(0.5 - dist(x + 0.5, y + 0.5))
+                if a <= 0:
+                    continue
+                c = colour(x + 0.5, y + 0.5) if callable(colour) else colour
+                a *= c[3] if len(c) > 3 else 1.0
+                p = self.px[y * self.w + x]
+                oa = a + p[3] * (1 - a)
+                for i in range(3):
+                    p[i] = (c[i] * a + p[i] * p[3] * (1 - a)) / oa if oa > 0 else 0.0
+                p[3] = oa
+
+    def blit(self, other, ox, oy):
+        for y in range(other.h):
+            for x in range(other.w):
+                self.px[(oy + y) * self.w + ox + x] = list(other.px[y * other.w + x])
+
+    def dib(self):
+        """The bitmap resource: BITMAPINFOHEADER and 32-bit BGRA rows, bottom row first."""
+        rows = []
+        for y in range(self.h - 1, -1, -1):
+            row = bytearray()
+            for x in range(self.w):
+                r, g, b, a = self.px[y * self.w + x]
+                a8 = int(round(G.clamp(a) * 255))
+                if a8 == 0:
+                    row += b"\0\0\0\0"
+                else:
+                    row += bytes((int(round(G.clamp(b / 255.0) * 255)), int(round(G.clamp(g / 255.0) * 255)),
+                                  int(round(G.clamp(r / 255.0) * 255)), a8))
+            rows.append(bytes(row))
+        head = struct.pack("<IiiHHIIiiII", 40, self.w, self.h, 1, 32, 0, 4 * self.w * self.h, 2835, 2835, 0, 0)
+        return head + b"".join(rows)
+
+
+def d_box(cx, cy, hw, hh, r):
+    """A rounded box centred at CX, CY with half sizes HW, HH and corner radius R."""
+    def f(x, y):
+        qx, qy = abs(x - cx) - (hw - r), abs(y - cy) - (hh - r)
+        return math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - r
+    return f
+
+
+def d_ring(outer, inner):
+    return lambda x, y: max(outer(x, y), -inner(x, y))
+
+
+def d_segments(points, half):
+    """A line of width 2 * HALF through POINTS."""
+    segs = list(zip(points, points[1:]))
+
+    def f(x, y):
+        best = 1e9
+        for (ax, ay), (bx, by) in segs:
+            dx, dy = bx - ax, by - ay
+            t = G.clamp(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy or 1))
+            best = min(best, math.hypot(x - ax - t * dx, y - ay - t * dy))
+        return best - half
+    return f
+
+
+def vgrad(stops, top, bottom):
+    """A vertical gradient through STOPS from TOP to BOTTOM."""
+    def f(x, y):
+        t = G.clamp((y - top) / max(bottom - top, 1e-6)) * (len(stops) - 1)
+        i = min(int(t), len(stops) - 2)
+        return G.mix(stops[i], stops[i + 1], t - i)
+    return f if len(stops) > 1 else (lambda x, y: stops[0])
+
+
+def framed(w, h, r, bw, fill, border):
+    """A W x H box with corner radius R, a BW-wide border and FILL inside (a colour or a function)."""
+    c = Canvas(w, h)
+    outer = d_box(w / 2, h / 2, w / 2, h / 2, r)
+    c.paint(outer, border)
+    c.paint(d_box(w / 2, h / 2, w / 2 - bw, h / 2 - bw, max(r - bw, 0)), fill)
+    return c
+
+
+def strip(states, vertical=True):
+    """The images of STATES (canvases of one size) as one image, one state after the other."""
+    w, h = states[0].w, states[0].h
+    out = Canvas(w, h * len(states)) if vertical else Canvas(w * len(states), h)
+    for i, s in enumerate(states):
+        if vertical:
+            out.blit(s, 0, i * h)
+        else:
+            out.blit(s, i * w, 0)
+    return out
+
+
+def chevron(c, cx, cy, size, direction, colour, width):
+    """An open arrow head (as GTK draws its arrows) pointing DIRECTION (up, down, left, right)."""
+    s = size / 2.0
+    pts = {"down": [(-s, -s / 2), (0, s / 2), (s, -s / 2)], "up": [(-s, s / 2), (0, -s / 2), (s, s / 2)],
+           "right": [(-s / 2, -s), (s / 2, 0), (-s / 2, s)], "left": [(s / 2, -s), (-s / 2, 0), (s / 2, s)]}[direction]
+    c.paint(d_segments([(cx + px, cy + py) for px, py in pts], width / 2.0), colour)
+
+
+# ---- the parts ----
+class Parts:
+    """The images and INI sections of the theme at one scale (S = DPI / 96)."""
+
+    def __init__(self, pal, dpi):
+        self.pal, self.dpi, self.s = pal, dpi, dpi / 96.0
+
+    def px(self, lp):
+        return max(1, int(round(lp * self.s)))
+
+    def margin(self):
+        """The corner part of a stretched box (the images of both scales have this one size)."""
+        return self.px(self.pal.radius + 2)
+
+    def button(self, m):
+        p, b = self.pal, max(1, int(round(self.s)))
+        size = 2 * m + 2
+        r = min(self.pal.radius * self.s, size / 2.0 - 1)
+        dis = lambda c: mixc(c, p.bg, 0.5)
+        states = [
+            framed(size, size, r, b, vgrad(p.button, b, size - b), p.borders),
+            framed(size, size, r, b, vgrad(p.button_hot, b, size - b), p.borders),
+            framed(size, size, r, b, p.button_pressed, p.borders),
+            framed(size, size, r, b, vgrad([dis(c) for c in p.button], b, size - b), dis(p.borders)),
+            framed(size, size, r, b, vgrad(p.button, b, size - b), p.sel),
+        ]
+        return strip(states)
+
+    def groupbox(self, m):
+        p, b = self.pal, max(1, int(round(self.s)))
+        size = 2 * m + 2
+        r = min(self.pal.radius * self.s, size / 2.0 - 1)
+        out = []
+        for col in (p.borders, mixc(p.borders, p.bg, 0.5)):
+            c = Canvas(size, size)
+            c.paint(d_ring(d_box(size / 2, size / 2, size / 2, size / 2, r),
+                           d_box(size / 2, size / 2, size / 2 - b, size / 2 - b, max(r - b, 0))), col)
+            out.append(c)
+        return strip(out)
+
+    def checkbox(self, radio):
+        p, n = self.pal, self.px(13)
+        b = max(1.0, round(self.s))
+        r = n / 2.0 if radio else min(2.0 * self.s, n / 4.0)
+        shape = d_box(n / 2, n / 2, n / 2, n / 2, r)
+        inner = d_box(n / 2, n / 2, n / 2 - b, n / 2 - b, max(r - b, 0))
+        on = p.sel
+        out = []
+        kinds = ["off", "on", "mixed"] if not radio else ["off", "on"]
+        for kind in kinds:
+            for st in ("normal", "hot", "pressed", "disabled"):
+                c = Canvas(n, n)
+                if kind == "off":
+                    fill = {"pressed": G.shade(p.base, 0.9 if not p.dark else 1.25), "disabled": p.bg}.get(st, p.base)
+                    edge = {"hot": p.sel, "pressed": p.sel, "disabled": mixc(p.field_border, p.bg, 0.5)}.get(
+                        st, p.field_border)
+                    c.paint(shape, edge)
+                    c.paint(inner, fill)
+                else:
+                    fill = {"hot": G.shade(on, 1.1), "pressed": G.shade(on, 0.88),
+                            "disabled": mixc(on, p.bg, 0.55)}.get(st, on)
+                    mark = p.sel_fg if st != "disabled" else mixc(p.sel_fg, fill, 0.3)
+                    c.paint(shape, fill)
+                    if radio:
+                        c.paint(d_box(n / 2, n / 2, n * 0.18, n * 0.18, n * 0.18), mark)
+                    elif kind == "on":
+                        c.paint(d_segments([(n * 0.24, n * 0.52), (n * 0.42, n * 0.70), (n * 0.76, n * 0.32)],
+                                           max(0.75, n * 0.075)), mark)
+                    else:
+                        c.paint(d_box(n / 2, n / 2, n * 0.27, max(0.75, n * 0.07), 0), mark)
+                out.append(c)
+        if not radio:
+            # Windows' implicit (4) and excluded (4) states: as unchecked
+            out += out[0:4] + out[0:4]
+        return strip(out)
+
+    def arrows(self):
+        """Scroll bar arrow buttons: up, down, left, right (normal, hot, pressed, disabled), then the four 'hover' ones."""
+        p, n = self.pal, self.px(SCROLL_LP)
+        out = []
+        for d in ("up", "down", "left", "right"):
+            for st in ("normal", "hot", "pressed", "disabled"):
+                c = Canvas(n, n)
+                c.paint(lambda x, y: -1.0, p.trough)
+                col = {"hot": p.fg, "pressed": p.sel, "disabled": p.arrow_off}.get(st, p.arrow)
+                chevron(c, n / 2.0, n / 2.0, n * 0.36, d, col, max(1.0, n * 0.09))
+                out.append(c)
+        out += [out[0], out[4], out[8], out[12]]
+        return strip(out)
+
+    def thumb(self, vertical):
+        p, n = self.pal, self.px(SCROLL_LP)
+        inset = max(2, int(round(n * 0.26)))
+        w = n - 2 * inset
+        cap = int(math.ceil(w / 2.0)) + inset
+        length = 2 * cap + 2
+        out = []
+        for col in (p.thumb, p.thumb_hot, p.sel, mixc(p.thumb, p.trough, 0.6), p.thumb_hot):
+            c = Canvas(n, length) if vertical else Canvas(length, n)
+            c.paint(lambda x, y: -1.0, p.trough)
+            if vertical:
+                c.paint(d_box(n / 2.0, length / 2.0, w / 2.0, length / 2.0 - inset, w / 2.0), col)
+            else:
+                c.paint(d_box(length / 2.0, n / 2.0, length / 2.0 - inset, w / 2.0, w / 2.0), col)
+            out.append(c)
+        return strip(out, vertical), cap, n
+
+    def dropdown(self):
+        p, n = self.pal, self.px(16)
+        out = []
+        for col in (p.arrow, p.fg, p.sel, p.arrow_off):
+            c = Canvas(n, n)
+            chevron(c, n / 2.0, n / 2.0, n * 0.4, "down", col, max(1.0, n * 0.09))
+            out.append(c)
+        return strip(out)
+
+
+def theme_files(pal, dpi, prefix=""):
+    """The images (name -> DIB) and the class INI text of the theme for a folder at DPI; PREFIX starts the images' names."""
+    dpis = [96] + ([dpi] if dpi > 96 else [])
+    sets = {d: Parts(pal, d) for d in dpis}
+    top = sets[dpis[-1]]
+    m = top.margin()  # one set of sizing margins for both scales: the larger corner
+    images = {}
+
+    def add(name, make, scales=None):
+        files = []
+        for d in scales or dpis:
+            fn = "%s%s_%d.bmp" % (prefix, name, d)
+            images[fn] = make(sets[d]).dib()
+            files.append((fn, d))
+        lines = ["ImageSelectType = DPI"]
+        for i, (fn, d) in enumerate(files, 1):
+            lines += ["ImageFile%d = %s" % (i, fn), "MinDpi%d = %d" % (i, d)]
+        lines.append("ImageFile = %s" % files[0][0])
+        return lines
+
+    # (the thumb's sizing margins are those of its image: one image, at the folder's DPI)
+    thumb_v, cap, sb = top.thumb(True)
+    thumb_h = top.thumb(False)[0]
+    p = pal
+    c = words
+    ini = []
+
+    def section(name, *lines):
+        ini.append("[%s]" % name)
+        ini.extend(lines)
+        ini.append("")
+
+    # push buttons, group boxes, check boxes, option buttons
+    content = top.px(3)
+    section("Button.Pushbutton", "BgType = ImageFile", *add("button", lambda s: s.button(m)),
+            "ImageCount = 5", "ImageLayout = Vertical", "SizingType = Stretch",
+            "SizingMargins = %d, %d, %d, %d" % (m, m, m, m), "ContentMargins = %d, %d, %d, %d" % ((content,) * 4),
+            "TextColor = %s" % c(p.fg), "Transparent = false")
+    section("Button.Pushbutton(Disabled)", "TextColor = %s" % c(p.gray))
+    section("Button.Groupbox", "BgType = ImageFile", *add("groupbox", lambda s: s.groupbox(m)),
+            "ImageCount = 2", "ImageLayout = Vertical", "SizingType = Stretch",
+            "SizingMargins = %d, %d, %d, %d" % (m, m, m, m), "BorderOnly = true",
+            "ContentMargins = %d, %d, %d, %d" % ((content,) * 4), "TextColor = %s" % c(p.fg))
+    section("Button.Groupbox(Disabled)", "TextColor = %s" % c(p.gray))
+    section("Button.Checkbox", "BgType = ImageFile", *add("checkbox", lambda s: s.checkbox(False)),
+            "ImageCount = 20", "ImageLayout = Vertical", "SizingType = TrueSize", "TextColor = %s" % c(p.fg))
+    for st in ("UncheckedDisabled", "CheckedDisabled", "MixedDisabled", "ImplicitDisabled", "ExcludedDisabled"):
+        section("Button.Checkbox(%s)" % st, "TextColor = %s" % c(p.gray))
+    section("Button.Radiobutton", "BgType = ImageFile", *add("radio", lambda s: s.checkbox(True)),
+            "ImageCount = 8", "ImageLayout = Vertical", "SizingType = TrueSize", "TextColor = %s" % c(p.fg))
+    for st in ("UncheckedDisabled", "CheckedDisabled"):
+        section("Button.Radiobutton(%s)" % st, "TextColor = %s" % c(p.gray))
+    # edit fields and combo boxes: a 1-pixel border, the selection colour while focused
+    field = ["BgType = BorderFill", "BorderType = Rect", "BorderSize = 1", "BorderColor = %s" % c(p.field_border),
+             "FillColor = %s" % c(p.base), "TextColor = %s" % c(p.text), "ContentMargins = 1, 1, 1, 1"]
+    section("Edit.EditText", *field)
+    section("Edit.EditText(Hot)", "BorderColor = %s" % c(mixc(p.field_border, p.sel, 0.5)))
+    section("Edit.EditText(Selected)", "BorderColor = %s" % c(p.sel))
+    section("Edit.EditText(Focused)", "BorderColor = %s" % c(p.sel))
+    section("Edit.EditText(Disabled)", "FillColor = %s" % c(p.bg), "TextColor = %s" % c(p.gray),
+            "BorderColor = %s" % c(mixc(p.field_border, p.bg, 0.5)))
+    section("Edit.EditText(ReadOnly)", "FillColor = %s" % c(p.bg))
+    section("ComboBox", *field)
+    section("ComboBox(Hot)", "BorderColor = %s" % c(mixc(p.field_border, p.sel, 0.5)))
+    section("ComboBox(Pressed)", "BorderColor = %s" % c(p.sel))
+    section("ComboBox(Disabled)", "FillColor = %s" % c(p.bg), "BorderColor = %s" % c(mixc(p.field_border, p.bg, 0.5)))
+    section("ComboBox.DropDownButton", "BgType = ImageFile", *add("dropdown", lambda s: s.dropdown()),
+            "ImageCount = 4", "ImageLayout = Vertical", "SizingType = TrueSize")
+    # scroll bars: chevrons and a rounded thumb on a flat trough
+    section("ScrollBar.ArrowBtn", "BgType = ImageFile", *add("arrows", lambda s: s.arrows()),
+            "ImageCount = 20", "ImageLayout = Vertical", "SizingType = Stretch", "SizingMargins = 0, 0, 0, 0")
+    half = sb // 2
+    section("ScrollBar.ThumbBtnVert", "BgType = ImageFile", *add("thumbv", lambda s: thumb_v, [top.dpi]),
+            "ImageCount = 5", "ImageLayout = Vertical", "SizingType = Stretch",
+            "SizingMargins = %d, %d, %d, %d" % (half, sb - half, cap, cap))
+    section("ScrollBar.ThumbBtnHorz", "BgType = ImageFile", *add("thumbh", lambda s: thumb_h, [top.dpi]),
+            "ImageCount = 5", "ImageLayout = Horizontal", "SizingType = Stretch",
+            "SizingMargins = %d, %d, %d, %d" % (cap, cap, half, sb - half))
+    track = ["BgType = BorderFill", "BorderSize = 0", "FillColor = %s" % c(p.trough)]
+    for part in ("LowerTrackVert", "UpperTrackVert", "LowerTrackHorz", "UpperTrackHorz", "SizeBox", "SizeBoxBkgnd"):
+        section("ScrollBar.%s" % part, *track)
+        if "Track" in part:
+            section("ScrollBar.%s(Pressed)" % part, "FillColor = %s" % c(G.shade(p.trough, 0.9 if not p.dark else 1.2)))
+    for part in ("GripperVert", "GripperHorz"):
+        section("ScrollBar.%s" % part, "BgType = None")
+    # progress bars
+    bar = ["BgType = BorderFill", "BorderSize = 1", "BorderColor = %s" % c(p.field_border),
+           "FillColor = %s" % c(p.trough), "ContentMargins = 1, 1, 1, 1"]
+    fill = ["BgType = BorderFill", "BorderSize = 0", "FillColor = %s" % c(p.sel)]
+    for part in ("Bar", "BarVert"):
+        section("Progress.%s" % part, *bar)
+    for part in ("Fill", "FillVert", "Chunk", "ChunkVert"):
+        section("Progress.%s" % part, *fill)
+    return images, "\r\n".join(ini)
+
+
+def sysmetrics(pal):
+    out = ["[SysMetrics]"]
+    out += ["%s = %s" % (THEME_COLOUR_NAMES[k], words(v)) for k, v in pal.system_colours()]
+    out += ["FlatMenus = true", ""]
+    return "\r\n".join(out)
+
+
+# ---- the resource-only DLL ----
+def utf16z(*strings):
+    return b"".join(s.encode("utf-16-le") + b"\0\0" for s in strings)
+
+
+def pe_dll(resources):
+    """A Windows DLL holding only RESOURCES: {type: {name: bytes}}, type and name a number or an upper-case string."""
+    def key(k):
+        return (0, k) if isinstance(k, str) else (1, k)
+
+    def dir_size(n):
+        return 16 + 8 * n
+    types = sorted(resources, key=key)
+    # sizes of the three directory levels, then the data entries, the strings and the data
+    size = dir_size(len(types))
+    for t in types:
+        size += dir_size(len(resources[t]))
+        size += dir_size(1) * len(resources[t])
+    entries_at = size
+    count = sum(len(resources[t]) for t in types)
+    strings_at = entries_at + 16 * count
+    strings = bytearray()
+    string_offsets = {}
+    for t in types:
+        for k in [t] + list(resources[t]):
+            if isinstance(k, str) and k not in string_offsets:
+                string_offsets[k] = strings_at + len(strings)
+                strings += struct.pack("<H", len(k)) + k.encode("utf-16-le")
+    data_at = (strings_at + len(strings) + 7) & ~7
+    rva = 0x1000
+    body = bytearray()
+    out = bytearray()
+    entries = bytearray()
+    blobs = bytearray()
+
+    def directory(items):
+        named = sum(1 for k, _ in items if isinstance(k, str))
+        d = struct.pack("<IIHHHH", 0, 0, 0, 0, named, len(items) - named)
+        for k, off in items:
+            name = (0x80000000 | string_offsets[k]) if isinstance(k, str) else k
+            d += struct.pack("<II", name, off)
+        return d
+
+    # layout: root, then each type's name directory followed by its language directories
+    level2_at = dir_size(len(types))
+    pos = level2_at
+    root_items, chunks, entry_index = [], [], 0
+    for t in types:
+        names = sorted(resources[t], key=key)
+        root_items.append((t, 0x80000000 | pos))
+        name_dir_at = pos
+        pos += dir_size(len(names))
+        name_items, lang_dirs = [], []
+        for nm in names:
+            name_items.append((nm, 0x80000000 | pos))
+            lang_dirs.append(directory([(0, entries_at + 16 * entry_index)]))
+            data = resources[t][nm]
+            entries += struct.pack("<IIII", rva + data_at + len(blobs), len(data), 0, 0)
+            blobs += data + b"\0" * (-len(data) % 8)
+            entry_index += 1
+            pos += dir_size(1)
+        chunks.append((name_dir_at, directory(name_items) + b"".join(lang_dirs)))
+    body += directory(root_items)
+    for at, chunk in chunks:
+        assert len(body) == at
+        body += chunk
+    assert len(body) == entries_at
+    body += entries + strings
+    body += b"\0" * (data_at - len(body)) + blobs
+    rsrc = bytes(body)
+
+    falign, salign = 0x200, 0x1000
+    raw = (len(rsrc) + falign - 1) & ~(falign - 1)
+    image = rva + ((len(rsrc) + salign - 1) & ~(salign - 1))
+    dos = bytearray(64)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 60, 64)
+    coff = struct.pack("<HHIIIHH", 0x14c, 1, 0, 0, 0, 0xE0, 0x2102)
+    opt = struct.pack("<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+                      0x10b, 1, 0, 0, raw, 0, 0, 0, rva, 0x10000000, salign, falign,
+                      4, 0, 0, 0, 4, 0, 0, image, falign, 0, 2, 0x0540, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    dirs = [(0, 0)] * 16
+    dirs[2] = (rva, len(rsrc))
+    opt += b"".join(struct.pack("<II", *d) for d in dirs)
+    sec = struct.pack("<8sIIIIIIHHI", b".rsrc", len(rsrc), rva, raw, falign, 0, 0, 0, 0, 0x40000040)
+    head = bytes(dos) + b"PE\0\0" + coff + opt + sec
+    out += head + b"\0" * (falign - len(head))
+    out += rsrc + b"\0" * (raw - len(rsrc))
+    return bytes(out)
+
+
+def light_look(look):
+    """The light counterpart of a look: the look itself when it is light, else the light theme of the same name without
+    its dark suffix (GTK's Adwaita when there is none)."""
+    if not look.dark:
+        return look
+    name = re.sub(r"[-_ ]?dark$", "", look.name, flags=re.I)
+    lk = G.Look(name, False, look.font)
+    return lk if not lk.dark else G.Look("Adwaita", False, look.font)
+
+
+def msstyles(pal, dpi, light=None):
+    """The theme file: the colour variant Kestrel (the desktop's look, PAL) and Light (LIGHT, default PAL)."""
+    light = light or pal
+    images, classes = theme_files(pal, dpi)
+    limages, lclasses = theme_files(light, dpi, "light_")
+    images.update(limages)
+    ini = sysmetrics(pal) + "\r\n" + classes + "\r\n"
+    lini = sysmetrics(light) + "\r\n" + lclasses + "\r\n"
+    res = {
+        "PACKTHEM_VERSION": {1: struct.pack("<H", 3)},
+        "COLORNAMES": {1: utf16z(COLOR_NAME, LIGHT_NAME, "")},
+        "SIZENAMES": {1: utf16z(SIZE_NAME, "")},
+        "FILERESNAMES": {1: utf16z("KESTREL_INI", "LIGHT_INI", "")},
+        "TEXTFILE": {"THEMES_INI": "[documentation]\r\nDisplayName = Kestrel\r\nToolTip = Kestrel\r\n"
+                                      "Copyright = Kestrel, GPL-3.0-or-later\r\n".encode("utf-16-le"),
+                     "KESTREL_INI": ini.encode("utf-16-le"), "LIGHT_INI": lini.encode("utf-16-le")},
+        2: {fn.replace(".", "_").upper(): dib for fn, dib in images.items()},
+    }
+    return pe_dll(res)
+
+
+# ---- the registry ----
+def reg_multi(values):
+    """A REG_MULTI_SZ value as REGEDIT4 writes it: the strings in the ANSI code page (names outside ASCII are left out)."""
+    data = "".join(v + "\0" for v in values if v.isascii()) + "\0"
+    return "hex(7):" + ",".join("%02x" % b for b in data.encode("ascii"))
+
+
+def reg_string(s):
+    return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def fallback_fonts():
+    """'FILE,Family' of the desktop's fonts that hold the symbols Windows programs put in menus and buttons (arrows,
+    shapes, dingbats, full-width forms), best first: what Wine's own Tahoma lacks."""
+    out = []
+    for chars in ("25bc", "2715", "2190", "2713", "ff0b"):
+        line = G.run(["fc-match", "-f", "%{file}|%{family[0]}", "sans-serif:charset=%s" % chars])
+        path, _, family = line.partition("|")
+        if not path or not family or "," in family:
+            continue
+        # (fc-match always names a font: it is kept only when the list of fonts with the symbol holds its file)
+        if path not in [l.strip().rstrip(":") for l in G.run(["fc-list", ":charset=%s" % chars, "file"]).splitlines()]:
+            continue
+        entry = "%s,%s" % (os.path.basename(path), family)
+        if entry not in out:
+            out.append(entry)
+    return out
+
+
+def reg_text(look, dpi, face=None, fonts=None, light=None):
+    pal = Palette(look)
+    lpal = Palette(light or light_look(look))
+    family, pts, _ = look.font_parts()
+    face = face if face is not None else G.font_face(family)
+    fonts = fonts if fonts is not None else fallback_fonts()
+    colours = pal.system_colours()
+    # everything the theme file is made from: when this mark changes, the launcher writes the file again
+    mark = hashlib.sha256(repr((REVISION, dpi, msstyles_inputs(pal), msstyles_inputs(lpal))).encode()).hexdigest()[:16]
+    out = ["REGEDIT4", "; kestrel-wine-theme %d dpi %d look %s" % (REVISION, dpi, mark), "",
+           "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\ThemeManager]",
+           '"ThemeActive"="1"', '"DllName"=%s' % reg_string(THEME_PATH), '"ColorName"="%s"' % COLOR_NAME,
+           '"SizeName"="%s"' % SIZE_NAME,
+           # (Wine applies the theme's colours and flat menus at the next start, and saves the look before it)
+           '"LoadedBefore"="0"', "",
+           "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize]",
+           '"AppsUseLightTheme"=dword:%08x' % (0 if pal.dark else 1),
+           '"SystemUsesLightTheme"=dword:%08x' % (0 if pal.dark else 1), "",
+           "[HKEY_CURRENT_USER\\Control Panel\\Colors]"]
+    out += ['"%s"="%s"' % (k, words(v)) for k, v in colours]
+    # the light variant's system colours, for a program started with WINE_THEME_COLOR=Light
+    out += ["", "[HKEY_CURRENT_USER\\Control Panel\\Colors\\%s]" % LIGHT_NAME]
+    out += ['"%s"="%s"' % (k, words(v)) for k, v in lpal.system_colours()]
+    out += ["", "[HKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics]"]
+    for k, lp in (("CaptionHeight", CAPTION_LP), ("CaptionWidth", CAPTION_BUTTON_LP),
+                  ("SmCaptionHeight", SMALL_CAPTION_LP), ("SmCaptionWidth", SMALL_CAPTION_LP),
+                  ("BorderWidth", BORDER_LP), ("PaddedBorderWidth", 0)):
+        out.append('"%s"="%d"' % (k, -15 * lp))
+    out.append('"CaptionFont"=hex:' + G.logfont_hex(face, pts, True))
+    out.append('"SmCaptionFont"=hex:' + G.logfont_hex(face, pts, False))
+    for k in ("MenuFont", "StatusFont", "MessageFont"):
+        out.append('"%s"=hex:%s' % (k, G.logfont_hex(face, pts, False)))
+    if fonts:
+        # every Windows font falls back to Tahoma's links (Wine's rule): the desktop's fonts there give menus and buttons
+        # the symbols Wine's own fonts lack
+        out += ["", "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]"]
+        for name in ("Tahoma", "Microsoft Sans Serif"):
+            out.append('"%s"=%s' % (name, reg_multi(fonts)))
+    return "\n".join(out) + "\n"
+
+
+def msstyles_inputs(pal):
+    """The colours the theme file is drawn with."""
+    keys = ("bg", "fg", "base", "text", "borders", "field_border", "sel", "sel_fg", "gray", "button", "button_hot",
+            "button_pressed", "radius", "trough", "thumb", "thumb_hot", "arrow", "arrow_off", "dark")
+    def norm(v):
+        if isinstance(v, (list, tuple)) and v and isinstance(v[0], (list, tuple)):
+            return [rgb(x) for x in v]
+        if isinstance(v, tuple):
+            return rgb(v)
+        return v
+    return [(k, norm(getattr(pal, k))) for k in keys]
+
+
+# ---- checks ----
+def read_resources(data):
+    """{type: {name: bytes}} of a DLL written by pe_dll (or any PE with one resource section): for the self-test."""
+    pe = struct.unpack_from("<I", data, 60)[0]
+    assert data[pe:pe + 4] == b"PE\0\0"
+    nsec, optsize = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    rva, size = struct.unpack_from("<II", data, opt + 96 + 8 * 2)
+    secs = []
+    for i in range(nsec):
+        s = opt + optsize + 40 * i
+        vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", data, s + 8)
+        secs.append((vaddr, vsize, rawptr))
+
+    def at(r):
+        for vaddr, vsize, rawptr in secs:
+            if vaddr <= r < vaddr + max(vsize, 1):
+                return rawptr + r - vaddr
+        raise ValueError(r)
+    root = at(rva)
+
+    def name(v):
+        if v & 0x80000000:
+            o = root + (v & 0x7fffffff)
+            n = struct.unpack_from("<H", data, o)[0]
+            return data[o + 2:o + 2 + 2 * n].decode("utf-16-le")
+        return v
+
+    def entries(o):
+        _, _, _, _, named, ids = struct.unpack_from("<IIHHHH", data, o)
+        return [struct.unpack_from("<II", data, o + 16 + 8 * i) for i in range(named + ids)], named
+    out = {}
+    types, named = entries(root)
+    tnames = [name(n) for n, _ in types[:named]]
+    assert tnames == sorted(tnames), "type names not sorted"
+    for tn, toff in types:
+        assert toff & 0x80000000
+        names, nnamed = entries(root + (toff & 0x7fffffff))
+        nn = [name(n) for n, _ in names[:nnamed]]
+        assert nn == sorted(nn), "names not sorted"
+        for nm, noff in names:
+            langs, _ = entries(root + (noff & 0x7fffffff))
+            drva, dsize = struct.unpack_from("<II", data, root + langs[0][1])
+            out.setdefault(name(tn), {})[name(nm)] = data[at(drva):at(drva) + dsize]
+    return out
+
+
+def selftest():
+    def eq(what, a, b):
+        if a != b:
+            print("selftest FAILED: %s: %r != %r" % (what, a, b), file=sys.stderr)
+            sys.exit(1)
+    dark = G.Look("T-dark", False, "Noto Sans 10", css_text="@define-color theme_bg_color #3b3e3f;"
+                  "@define-color theme_fg_color #eeeeec; @define-color theme_base_color #2b2e2f;"
+                  "@define-color theme_selected_bg_color #398ee7; @define-color borders #1d1f1f;"
+                  "headerbar { background: #343637; }")
+    light = G.Look("T", False, "Sans 10", css_text="@define-color theme_bg_color #cecece;"
+                   "@define-color theme_fg_color #212121; @define-color theme_base_color #fcfcfc;"
+                   "@define-color theme_selected_bg_color #398ee7; @define-color borders #a1a1a1;")
+    for look in (dark, light):
+        pal = Palette(look)
+        sc = dict(pal.system_colours())
+        eq("colours", len(sc), 31)
+        eq("menu text contrast %s" % look.name, G.contrast(sc["MenuText"], sc["Menu"]) >= 4.5, True)
+        eq("window text contrast %s" % look.name, G.contrast(sc["WindowText"], sc["Window"]) >= 4.5, True)
+        eq("selection text contrast %s" % look.name, G.contrast(sc["HilightText"], sc["Hilight"]) >= 4.5, True)
+        eq("field border %s" % look.name, G.contrast(pal.field_border, pal.bg) >= 3.0, True)
+        eq("disabled icons %s" % look.name, G.contrast(sc["ButtonShadow"], sc["ButtonFace"]) >= 3.0, True)
+        eq("dialogs follow the theme %s" % look.name, rgb(sc["ButtonFace"]), rgb(look.bg))
+        for dpi in (96, 240):
+            dll = msstyles(pal, dpi, Palette(light_look(look)))
+            res = read_resources(dll)
+            eq("version", res["PACKTHEM_VERSION"][1], b"\x03\x00")
+            eq("colour names", res["COLORNAMES"][1].decode("utf-16-le"), COLOR_NAME + "\0" + LIGHT_NAME + "\0\0")
+            eq("ini names", res["FILERESNAMES"][1].decode("utf-16-le"), "KESTREL_INI\0LIGHT_INI\0\0")
+            ini = res["TEXTFILE"]["KESTREL_INI"].decode("utf-16-le") + res["TEXTFILE"]["LIGHT_INI"].decode("utf-16-le")
+            eq("light variant is light", "light_button_96.bmp" in ini and
+               "BtnFace = %s" % words(Palette(light_look(look)).bg) in res["TEXTFILE"]["LIGHT_INI"].decode("utf-16-le"), True)
+            eq("sysmetrics", ini.startswith("[SysMetrics]\r\nScrollbar = "), True)
+            # every image the INI names is there, with the scale's size
+            names = set()
+            for line in ini.split("\r\n"):
+                k, _, v = line.partition(" = ")
+                if k.startswith("ImageFile"):
+                    names.add(v.replace(".", "_").upper())
+            eq("images present %d" % dpi, sorted(names - set(res[2])), [])
+            w, h, bpp = struct.unpack_from("<iiH", res[2]["CHECKBOX_%d_BMP" % dpi], 4)[0:2] + \
+                (struct.unpack_from("<H", res[2]["CHECKBOX_%d_BMP" % dpi], 14)[0],)
+            eq("checkbox size %d" % dpi, (w, h, bpp), (round(13 * dpi / 96), 20 * round(13 * dpi / 96), 32))
+            eq("dpi images %d" % dpi, ("ImageFile2 = button_240.bmp" in ini), dpi == 240)
+            eq("header", dll[:2] + dll[64:68], b"MZPE\0\0")
+        r = reg_text(look, 168, face="Noto Sans", fonts=["DejaVuSans.ttf,DejaVu Sans"])
+        eq("reg head", r.splitlines()[0], "REGEDIT4")
+        eq("reg mark", r.splitlines()[1].startswith("; kestrel-wine-theme %d dpi 168 look " % REVISION), True)
+        eq("reg theme", '"DllName"="C:\\\\windows\\\\resources\\\\themes\\\\kestrel\\\\kestrel.msstyles"' in r, True)
+        eq("reg dark", '"AppsUseLightTheme"=dword:%08x' % (0 if look.dark else 1) in r, True)
+        eq("reg caption", '"CaptionHeight"="-510"' in r and '"CaptionWidth"="-600"' in r, True)
+        eq("reg button face", '"ButtonFace"="%s"' % words(look.bg) in r, True)
+        eq("reg links", '"Tahoma"=hex(7):44,65,6a,61,56,75,53,61,6e,73,2e,74,74,66,2c,44' in r, True)
+        lr = r.split("[HKEY_CURRENT_USER\\Control Panel\\Colors\\Light]\n", 1)
+        eq("reg light colours", len(lr) == 2 and lr[1].startswith('"Scrollbar"=') and not light_look(look).dark, True)
+        eq("reg mark follows dpi", reg_text(look, 96, "x", []).splitlines()[1] != r.splitlines()[1], True)
+    eq("light and dark differ", reg_text(dark, 96, "x", []).splitlines()[1] != reg_text(light, 96, "x", []).splitlines()[1],
+       True)
+    eq("multi string", reg_multi(["a", "\u00e9"]), "hex(7):61,00,00")
+    print("selftest ok")
+
+
+def write_file(path, data):
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".kestrel-theme.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def dpi_arg(s):
+    d = int(s)
+    if not 96 <= d <= 480:
+        raise ValueError(s)
+    return d
+
+
+def main(argv):
+    if argv == ["--selftest"]:
+        selftest()
+        return 0
+    try:
+        if len(argv) == 2 and argv[0] == "reg":
+            sys.stdout.write(reg_text(G.current(), dpi_arg(argv[1])))
+            return 0
+        if len(argv) == 3 and argv[0] == "msstyles":
+            look = G.current()
+            write_file(argv[2], msstyles(Palette(look), dpi_arg(argv[1]), Palette(light_look(look))))
+            return 0
+    except ValueError:
+        pass
+    if argv == ["show"]:
+        pal = Palette(G.current())
+        for k, v in pal.system_colours():
+            print("%s\t%s" % (k, G.hexrgb(v)))
+        return 0
+    print("usage: kestrel-wine-theme reg DPI | msstyles DPI FILE | show | --selftest", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

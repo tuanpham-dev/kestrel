@@ -1,0 +1,373 @@
+#!/usr/bin/python3
+# Opens a Windows program file (.exe, .msi) or a Windows package from the file manager, on every system, whether or not
+# Windows apps is installed. Kestrel's guest tools carry it (it must be there before Windows apps is), and their
+# kestrel-windows-offer.desktop is the default for these types (etc/xdg/mimeapps.list; a person's own choice still wins).
+#
+#   kestrel-windows-offer FILE
+#     1. a Windows package (.msix, .msixbundle, .appx, .appxbundle, .appinstaller): a message that Windows apps cannot install
+#        it, with Close; nothing else
+#     2. Windows apps is installed (its launcher is an executable file): the launcher opens FILE (exec; no window of this
+#        program's own)
+#     3. otherwise kestrel-app (beside this program, as the Install apps window finds it) is asked for the entry: "missing" gives
+#        the offer to install it, with its download size; anything else (an older list without the entry, "unavailable")
+#        gives a message that this system cannot run Windows programs yet. Install opens Install apps at the entry's row and
+#        closes the offer; this program then waits without a window (every 2 s, for up to 30 minutes, while the session
+#        lasts) for the launcher, and opens FILE with it.
+#   kestrel-windows-offer --selftest   the decision's checks, without GTK
+#
+# GTK 4 and PyGObject, as the Install apps window (nothing else is needed). No colours or fonts of its own: the desktop's
+# theme, light or dark, decides the look, also when it changes while the window is open (the tools' kestrel-gtk-theme.py, the
+# style sheet of Kestrel's windows). The window's app id, app.kestrel.WindowsOffer, has a hidden desktop entry of the same
+# name, so task lists show its icon. Buttons are 36 px high and every text wraps, so the window fits a phone.
+
+import os
+import subprocess
+import sys
+import time
+
+ENTRY = "windows-apps"
+LAUNCHER = "/opt/kestrel-windows/bin/kestrel-wine"
+PACKAGES = (".msix", ".msixbundle", ".appx", ".appxbundle", ".appinstaller")
+TITLE = "Windows apps setup"
+OFFER_HEADING = "Windows programs need Windows apps"
+OFFER_LINE = "Windows apps lets this system run Windows programs"
+CANNOT = "This system cannot run Windows programs yet."
+PACKAGE = ("This Windows package format isn't supported by Windows apps. "
+           "Look for an .exe or .msi download of the program.")
+WAIT_EVERY = 2  # seconds between two looks for the launcher after Install
+WAIT_FOR = 30 * 60  # how long the file waits for the install
+TOUCH = 36  # every button's total height, theme padding and border included
+ICON = 40  # the offer's icon (the Install apps entry's)
+MIN_BUTTON_WIDTH = 88  # a button in a row is at least this wide, so a short label ("Close") is still easy to tap
+QUERY_WAIT = 20  # seconds for one answer of kestrel-app
+
+
+# ---- the decision: no GTK in it ----
+def is_package(path):
+    """A Windows package format Wine cannot install, by the name's ending (any case)."""
+    return os.path.basename(path).lower().endswith(PACKAGES)
+
+
+def launcher_ready(path=LAUNCHER):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def size_text(download):
+    """The download as Install apps' rows word it (both faces): whole megabytes (10^6 bytes) rounded down, from a gigabyte on
+    one decimal of GB; "" for no size."""
+    if download >= 1000000000:
+        return "%.1f\u00a0GB" % (download / 1e9)
+    return "%d\u00a0MB" % (download // 1000000) if download >= 1000000 else ""
+
+
+def offer_text(download):
+    """The offer's line, with the download's size; without the bracket when the size is not known."""
+    n = size_text(download)
+    # (no line break inside "(90 MB download)": the size never ends a line with its words on the next)
+    return "%s (%s\u00a0download)." % (OFFER_LINE, n) if n else OFFER_LINE + "."
+
+
+def choose(path, ready, state, download):
+    """What opening path does: ("package", text) | ("run", None) | ("offer", text) | ("cannot", text). state is what
+    `kestrel-app check` said about the entry (None: no answer, the entry is not in the list)."""
+    if is_package(path):
+        return "package", PACKAGE
+    if ready:
+        return "run", None
+    if state == "missing":
+        return "offer", offer_text(download)
+    return "cannot", CANNOT
+
+
+def app_command():
+    """kestrel-app of the same tools folder (bin/ beside this program), else the one of the tools bundle."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    own = os.path.join(here, "kestrel-app")
+    return own if os.path.isfile(own) else "/opt/kestrel/tools/bin/kestrel-app"
+
+
+def window_command():
+    """The Install apps window of the same tools folder (libexec/), else the one of the tools bundle."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    own = os.path.realpath(os.path.join(here, "..", "libexec", "kestrel-install-apps"))
+    return own if os.path.isfile(own) else "/opt/kestrel/tools/libexec/kestrel-install-apps"
+
+
+def query(cmd, *args):
+    """The first line kestrel-app prints for args (any exit status: check exits 1 for every state but installed), or None
+    when it could not be run or printed nothing."""
+    try:
+        r = subprocess.run([cmd] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=QUERY_WAIT, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = r.stdout.decode("utf-8", "replace").splitlines()
+    return lines[0].strip() if lines and lines[0].strip() else None
+
+
+def to_int(s):
+    try:
+        return max(0, int(s))
+    except (TypeError, ValueError):
+        return 0
+
+
+def entry_download(cmd):
+    """The entry's download in bytes: its bundle file (`__bundle-file`: PATH SIZE) and the libraries' estimate (`__approx`)."""
+    bf = query(cmd, "__bundle-file", ENTRY)
+    size = to_int(bf.split()[-1]) if bf else 0
+    return size + to_int(query(cmd, "__approx", ENTRY))
+
+
+def decide(path, launcher=LAUNCHER, cmd=None):
+    """choose() with the answers of this system."""
+    if is_package(path):
+        return choose(path, False, None, 0)
+    if launcher_ready(launcher):
+        return choose(path, True, None, 0)
+    cmd = cmd or app_command()
+    state = query(cmd, "check", ENTRY)
+    download = entry_download(cmd) if state == "missing" else 0
+    return choose(path, False, state, download)
+
+
+def session_alive():
+    """False once the display this program was started on has gone (the session ended)."""
+    wl = os.environ.get("WAYLAND_DISPLAY")
+    if wl:
+        sock = wl if wl.startswith("/") else os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), wl)
+        return os.path.exists(sock)
+    d = os.environ.get("DISPLAY", "")
+    if d.startswith(":"):
+        num = d[1:].split(".")[0]
+        if num.isdigit():
+            return os.path.exists("/tmp/.X11-unix/X" + num)
+    return True
+
+
+def wait_and_open(path, launcher=LAUNCHER, every=WAIT_EVERY, limit=WAIT_FOR, alive=session_alive, sleep=time.sleep):
+    """After Install: look for the launcher every `every` seconds for up to `limit` seconds while the session lasts, then open
+    path with it (exec). Returns quietly when the time is up or the session has ended."""
+    waited = 0
+    while waited <= limit and alive():
+        if launcher_ready(launcher):
+            os.execv(launcher, [launcher, "open", path])
+        sleep(every)
+        waited += every
+
+
+def selftest():
+    def eq(a, b, what):
+        if a != b:
+            print("selftest FAILED: %s: %r != %r" % (what, a, b), file=sys.stderr)
+            sys.exit(1)
+    for name in ("a.msix", "A.MSIX", "b.msixbundle", "c.appx", "d.AppxBundle", "e.appinstaller", "/x/y z.AppInstaller"):
+        eq(choose(name, True, "installed", 0), ("package", PACKAGE), name)
+    for name in ("setup.exe", "setup.msi", "x.msix.exe", "msix", "a.appx.zip"):
+        eq(choose(name, True, None, 0), ("run", None), name)
+    eq(choose("s.exe", False, "missing", 92600000), ("offer", OFFER_LINE + " (92\u00a0MB\u00a0download)."), "missing")
+    eq(choose("s.exe", False, "missing", 0), ("offer", OFFER_LINE + "."), "missing, no size")
+    eq(choose("s.exe", False, "missing", 1234000001)[1], OFFER_LINE + " (1.2\u00a0GB\u00a0download).", "gigabytes")
+    for st in ("unavailable", None, "installed", "update", ""):
+        eq(choose("s.msi", False, st, 5), ("cannot", CANNOT), "state %r" % st)
+    eq(size_text(1), "", "one byte")
+    eq(size_text(1000000), "1\u00a0MB", "one megabyte")
+    eq(size_text(90100000), "90\u00a0MB", "as the row says it")
+    eq(size_text(999999999), "999\u00a0MB", "just under a gigabyte")
+    print("selftest ok")
+
+
+def usage():
+    print("usage: kestrel-windows-offer FILE | --selftest", file=sys.stderr)
+    return 2
+
+
+def load_look():
+    """The desktop theme's look (kestrel-gtk-theme.py of the tools' lib folder, or guest/tools/lib in a checkout); None without
+    it or when it cannot be read."""
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, "..", "lib", "kestrel-gtk-theme.py"), os.path.join(here, "..", "tools", "lib", "kestrel-gtk-theme.py")):
+        if os.path.isfile(path):
+            try:
+                sys.dont_write_bytecode = True  # (no __pycache__ beside the module, which lives in a read-only or shared folder)
+                spec = importlib.util.spec_from_file_location("kestrel_gtk_theme", path)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+            except Exception:
+                return None
+    return None
+
+
+def entry_icon():
+    """The Windows apps entry's icon in the tools' catalog (share/apps/icons, or guest/tools/share/apps/icons in a checkout);
+    None without it."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, "..", "share", "apps", "icons", ENTRY + ".png"),
+                 os.path.join(here, "..", "tools", "share", "apps", "icons", ENTRY + ".png")):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def main(argv):
+    if argv[:1] == ["--selftest"]:
+        selftest()
+        return 0
+    if len(argv) != 1 or not argv[0]:
+        return usage()
+    path = argv[0]
+    if path.startswith("file://"):
+        from urllib.parse import unquote, urlsplit
+        path = unquote(urlsplit(path).path)
+    path = os.path.abspath(path)
+    kind, text = decide(path)
+    if kind == "run":
+        os.execv(LAUNCHER, [LAUNCHER, "open", path])
+
+    # GTK 4's default GL renderer drops glyphs on Android's GPUs (a letter missing here and there); cairo draws them all
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+        # the window's app id (task lists find its icon by it in app.kestrel.WindowsOffer.desktop): set as the program name
+        # too, which GTK uses when the application is not registered (this one is not unique)
+        GLib.set_prgname("app.kestrel.WindowsOffer")
+        ok = Gtk.init_check() is not False and Gdk.Display.get_default() is not None
+    except (ImportError, ValueError):
+        ok = False
+    if not ok:
+        print("kestrel-windows-offer: there is no display to open the window on", file=sys.stderr)
+        return 1
+
+    css_text = ".kestrel-touch { min-height: 0; padding-top: 0; padding-bottom: 0; }\n"
+
+    def label(text):
+        """A plain-text label that wraps (also inside a long word)."""
+        return Gtk.Label(label=text, use_markup=False, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                         width_chars=24, max_width_chars=48)
+
+    def heading(text):
+        lab = label(text)
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+        attrs.insert(Pango.attr_scale_new(1.15))
+        lab.set_attributes(attrs)
+        return lab
+
+    def button(text, cls=None):
+        """A button of TOUCH px whose label keeps its natural width."""
+        b = Gtk.Button()
+        b.set_child(Gtk.Label(label=text, use_markup=False, justify=Gtk.Justification.CENTER))
+        b.add_css_class("kestrel-touch")
+        b.set_size_request(MIN_BUTTON_WIDTH, TOUCH)
+        if cls:
+            b.add_css_class(cls)
+        return b
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="app.kestrel.WindowsOffer", flags=Gio.ApplicationFlags.NON_UNIQUE)
+            self.win = None
+            self.install = False
+
+        def do_activate(self):
+            if self.win is not None:
+                return
+            # the desktop theme's colours and the sizes of Kestrel's GTK 4 windows, reloaded when the theme changes; this
+            # window's own sizes after them
+            display = Gdk.Display.get_default()
+            look = load_look()
+            self.live = None
+            if look is not None:
+                try:
+                    self.live = look.Live(Gtk, Gio, GLib, display, extra=css_text)
+                except Exception as e:  # GTK's own colours, with the window's own sizes
+                    print("kestrel-windows-offer: the theme's look could not be loaded: %s" % e, file=sys.stderr)
+            if self.live is None:
+                css = Gtk.CssProvider()
+                css.load_from_data(css_text.encode())
+                Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.win = Gtk.ApplicationWindow(application=self, resizable=False, title=TITLE)
+            # a small window: its title bar has the close button only (nothing to minimise or maximise)
+            bar = Gtk.HeaderBar()
+            bar.set_decoration_layout(":close")
+            self.win.set_titlebar(bar)
+            self.win.set_default_size(420, -1)
+            ctl = Gtk.ShortcutController()
+            ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
+                                              Gtk.CallbackAction.new(lambda *a: self.finish() or True)))
+            self.win.add_controller(ctl)
+            self.win.connect("close-request", lambda *a: self.finish() or True)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(box, "set_margin_" + side)(18)
+            # the offer: the entry's icon beside its heading and line
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
+            icon = entry_icon() if kind == "offer" else None
+            if icon is not None:
+                try:
+                    pic = Gtk.Image.new_from_paintable(Gdk.Texture.new_from_filename(icon))
+                    pic.set_pixel_size(ICON)
+                    pic.set_valign(Gtk.Align.START)
+                    top.append(pic)
+                except GLib.Error:
+                    pass
+            top.append(words)
+            box.append(top)
+            if kind == "offer":
+                words.append(heading(OFFER_HEADING))
+            line = label(text)
+            if kind == "offer":
+                line.add_css_class("dim-label")
+            words.append(line)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+            row.set_margin_top(6)
+            if kind == "offer":
+                cancel = button("Cancel")
+                cancel.connect("clicked", lambda *a: self.finish())
+                go = button("Install", "suggested-action")
+                go.connect("clicked", lambda *a: self.on_install())
+                row.append(cancel)
+                row.append(go)
+                first = go
+            else:
+                first = button("Close")
+                first.connect("clicked", lambda *a: self.finish())
+                row.append(first)
+            box.append(row)
+            self.win.set_child(box)
+            self.win.present()
+            first.grab_focus()
+
+        def on_install(self):
+            try:
+                subprocess.Popen([window_command(), "--show", ENTRY], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                print("kestrel-windows-offer: cannot start Install apps: %s" % e, file=sys.stderr)
+                self.finish()
+                return
+            self.install = True
+            self.finish()
+
+        def finish(self):
+            if self.win is not None:
+                self.win.destroy()
+                self.win = None
+            self.quit()
+
+    app = App()
+    app.run([sys.argv[0]])
+    if app.install:
+        Gdk.Display.get_default().close()  # the wait has no window: nothing of this program stays on the desktop
+        wait_and_open(path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

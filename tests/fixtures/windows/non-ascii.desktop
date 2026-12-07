@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Prögram 日本
+Exec=env "WINEPREFIX=/home/user/.local/share/kestrel/windows" wine "C:\\\\ProgramData\\\\Microsoft\\\\Windows\\\\Start Menu\\\\Programs\\\\Kestrel Test\\\\Prögram 日本.lnk"
+Type=Application
+StartupNotify=true
+StartupWMClass=prögram.exe

@@ -1,4 +1,5 @@
-# Accessible names for one control of each kind, and the 44-pixel minimum in the list, in Select mode and in a dialog.
+# Accessible names for one control of each kind, and the least sizes in the list, in Select mode and in a dialog: 36 px
+# controls, 28 px category chips, 30 px window buttons in the title bar.
 list list-debian.txt
 watch 0 distro\tdebian\tDebian
 watch 0 caps\tmulti
@@ -12,17 +13,19 @@ on plan-remove firefox
 @expect-a11y gimp Install GIMP
 @expect-a11y firefox Remove Firefox
 @expect-a11y chromium Patch Chromium
-@expect-min-height 44
+@expect-min-height 36
+@expect-design-sizes
 @click firefox Remove
 @expect-dialog Remove Firefox?
-@expect-min-height 44
+@expect-min-height 36
+@expect-design-sizes
 @click-dialog Cancel
 @click-select
 @tick gimp
 @expect-a11y-widget check-gimp GIMP
 @expect-a11y-widget bar-button Install 1 app · Checking the size
-@expect-min-height 44
+@expect-min-height 36
 @expect-bar Install 1 app · 640 MB
 @click-bar
-@expect-min-height 44
+@expect-min-height 36
 @click-dialog Cancel

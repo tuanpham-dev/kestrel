@@ -1701,3 +1701,69 @@ fn desktop_shortcut_goes_to_its_helper() {
     unsafe { libc::close(fd) };
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Wayland app that takes no touch (no wl_touch: Wine's Wayland driver) gets a one-finger drag
+/// as the mouse: a press where the finger landed, motion, a release. Before, the drag went out as
+/// touch and reached nobody, so a Windows program's title bar could not be dragged.
+#[test]
+fn an_app_without_touch_gets_a_finger_drag_as_the_mouse() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    c.touch.release();
+    let _t = c.map_toplevel(200, 200, 0);
+    let p = srv.last_scene().layers[0].dst.loc;
+    let (x, y) = (p.x as f64 + 20.0, p.y as f64 + 30.0);
+    touch(&srv, TouchKind::Down, 0, x, y, 1);
+    touch(&srv, TouchKind::Motion, 0, x + 30.0, y, 2);
+    touch(&srv, TouchKind::Motion, 0, x + 60.0, y, 3);
+    touch(&srv, TouchKind::Up, 0, x + 60.0, y, 4);
+    c.roundtrip();
+    assert!(c.app.touch.is_empty(), "no touch: {:?}", c.app.touch);
+    assert_eq!(c.app.buttons, vec![(BTN_LEFT, true), (BTN_LEFT, false)]);
+    assert_eq!(c.app.pointer_enter.first().map(|e| (e.1, e.2)), Some((20.0, 30.0)), "pressed where the finger landed");
+    assert_eq!(c.app.pointer_motion.last(), Some(&(80.0, 30.0)));
+    // a tap is still a click
+    c.app.buttons.clear();
+    tap(&srv, 0, x, y, 400, 2);
+    c.roundtrip();
+    assert_eq!(c.app.buttons, vec![(BTN_LEFT, true), (BTN_LEFT, false)]);
+}
+
+/// Wine's title bar: a press there, then `xdg_toplevel.move` with that press's serial; the finger
+/// that pressed moves the window.
+#[test]
+fn a_finger_drags_the_title_bar_of_an_app_without_touch() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    c.touch.release();
+    let t = c.map_toplevel(200, 200, 0);
+    let p = srv.last_scene().layers[0].dst.loc;
+    let (x, y) = (p.x as f64 + 20.0, p.y as f64 + 10.0);
+    touch(&srv, TouchKind::Down, 0, x, y, 1);
+    touch(&srv, TouchKind::Motion, 0, x + 30.0, y, 2);
+    c.roundtrip();
+    assert_eq!(c.app.buttons, vec![(BTN_LEFT, true)]);
+    t.toplevel._move(&c.seat, c.app.button_serial);
+    c.roundtrip();
+    touch(&srv, TouchKind::Motion, 0, x + 130.0, y + 50.0, 3);
+    touch(&srv, TouchKind::Up, 0, x + 130.0, y + 50.0, 4);
+    c.roundtrip();
+    let q = srv.last_scene().layers[0].dst.loc;
+    assert!(q.x - p.x >= 90 && q.y - p.y >= 40, "moved by the finger: {p:?} -> {q:?}");
+}
+
+/// An app with touch (GTK, Qt) still gets a drag as touch.
+#[test]
+fn an_app_with_touch_still_gets_a_drag_as_touch() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let _t = c.map_toplevel(200, 200, 0);
+    let p = srv.last_scene().layers[0].dst.loc;
+    let (x, y) = (p.x as f64 + 20.0, p.y as f64 + 30.0);
+    touch(&srv, TouchKind::Down, 0, x, y, 1);
+    touch(&srv, TouchKind::Motion, 0, x + 30.0, y, 2);
+    touch(&srv, TouchKind::Up, 0, x + 30.0, y, 3);
+    c.roundtrip();
+    assert_eq!(c.app.touch.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), vec!["down", "motion", "up"]);
+    assert!(c.app.buttons.is_empty());
+}

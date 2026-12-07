@@ -132,4 +132,51 @@ class QuickActionsTest {
         assertEquals(3, seen.take(3).toSet().size)
         assertEquals(c, seen[3])
     }
+
+    @Test fun windowsAppsIsInstalledWhenTheBundleMarkIsInTheSystem() {
+        val root = java.nio.file.Files.createTempDirectory("kestrel-quick").toFile()
+        try {
+            assertFalse("no bundle", QuickActions.windowsAppsIn(root))
+            java.io.File(root, "opt/kestrel-windows").mkdirs()
+            assertFalse("a folder without VERSION", QuickActions.windowsAppsIn(root))
+            java.io.File(root, "opt/kestrel-windows/VERSION").writeText("11.16-k9\n")
+            assertTrue(QuickActions.windowsAppsIn(root))
+            // /opt as an absolute link resolves inside the system, never on the host
+            val other = java.nio.file.Files.createTempDirectory("kestrel-quick2").toFile()
+            try {
+                java.io.File(other, "srv/opt/kestrel-windows").mkdirs()
+                java.io.File(other, "srv/opt/kestrel-windows/VERSION").writeText("x\n")
+                java.nio.file.Files.createSymbolicLink(java.io.File(other, "opt").toPath(), java.nio.file.Paths.get("/srv/opt"))
+                assertTrue("a link to /srv/opt inside the system", QuickActions.windowsAppsIn(other))
+            } finally { other.deleteRecursively() }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun theWindowsAppsAnswerIsKeptUntilTheNextRefreshAndTheButtonOpensTheManager() {
+        val root = java.nio.file.Files.createTempDirectory("kestrel-quick").toFile()
+        try {
+            var done = 0
+            val sent = ArrayList<String>()
+            q.runningRootfs = { root }
+            q.background = { it() }
+            q.launchApp = { id -> sent += id; true }
+            assertFalse("nothing looked up yet", q.windowsAppsInstalled())
+            q.refreshWindowsApps { done++ }
+            assertFalse(q.windowsAppsInstalled()); assertEquals(1, done)
+            java.io.File(root, "opt/kestrel-windows").mkdirs()
+            java.io.File(root, "opt/kestrel-windows/VERSION").writeText("11.16-k9\n")
+            assertFalse("the kept answer, not the file system", q.windowsAppsInstalled())
+            q.refreshWindowsApps { done++ }
+            assertTrue(q.windowsAppsInstalled()); assertEquals(2, done)
+            q.windowsApps()
+            assertEquals(listOf("app.kestrel.WindowsApps"), sent)
+            assertTrue(toasts.isEmpty())
+            q.launchApp = { false }
+            q.windowsApps()
+            assertEquals(1, toasts.size)
+            q.runningRootfs = { throw IllegalStateException("no system") }
+            q.refreshWindowsApps()
+            assertFalse("no system: no button", q.windowsAppsInstalled())
+        } finally { root.deleteRecursively() }
+    }
 }

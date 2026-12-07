@@ -92,6 +92,8 @@ pub struct Kestrel {
     /// What the keyboard goes back to when `excl_layer` lets go: the surface focus was asked for
     /// since it took the keyboard, or the one that had it before.
     excl_prev: Option<WlSurface>,
+    /// [`Kestrel::overlay_under_for_keyboard`] when the keyboard was last given out by it.
+    overlay_under: bool,
     pub(crate) backend: Box<dyn Backend>,
     pub(crate) dirty: bool,
     /// Shown surfaces whose frame callbacks wait for the next vsync (paced backends).
@@ -134,8 +136,12 @@ pub struct Kestrel {
     pub(crate) pen: crate::tablet::PenState,
     /// A text field has the Android keyboard: a focus change takes it away.
     pub(crate) ime_on: bool,
+    /// A field enabled in the commit being applied, shown when it is done (ime.rs).
+    pub(crate) ime_pending: Option<crate::ime::Field>,
+    /// The field shown untapped because it came with neither text nor cursor (ime.rs).
+    pub(crate) ime_bare: Option<crate::ime::Field>,
     /// The app of the last press or release (touch, click, pen tip) and when (ime.rs `note_press`).
-    pub(crate) last_press: Option<(smithay::reexports::wayland_server::backend::ClientId, std::time::Instant)>,
+    pub(crate) last_press: Option<(smithay::reexports::wayland_server::backend::ClientId, std::time::Instant, smithay::utils::Point<f64, smithay::utils::Logical>)>,
     /// Keycodes lent to X11 clients for typing characters the layout lacks (see `type_text`), and which typing call
     /// may take them back.
     pub(crate) typing_x: Option<crate::ime::TypingX>,
@@ -164,6 +170,12 @@ pub struct Kestrel {
     pub(crate) input_root: u32,
     /// Hit list roots, parallel to `hit`.
     hit_roots: Vec<u32>,
+    /// Per-app windows drawn scaled down to fit their Android window (desktop_mode.rs): the
+    /// factor and the picture's offset in the window (logical), for the input that comes back.
+    pub(crate) app_fit: std::collections::HashMap<u32, (f64, Point<f64, Logical>)>,
+    /// Menus drawn smaller than their size (taller than their Android window), by this factor:
+    /// input on them is scaled back (`surface_under`).
+    pub(crate) hit_scale: Vec<(smithay::reexports::wayland_server::backend::ObjectId, f64)>,
     /// Titles last sent to the host per window.
     sent_titles: std::collections::HashMap<u32, String>,
     pub pointer_loc: Point<f64, Logical>,
@@ -198,6 +210,8 @@ pub struct Kestrel {
     pub(crate) touch_choices: std::collections::HashMap<String, crate::gesture::Handling>,
     /// The event loop's handle, for the gesture timer; None where the clock is synthetic (tests).
     pub(crate) loop_handle: Option<smithay::reexports::calloop::LoopHandle<'static, Kestrel>>,
+    /// A pointer constraint went away: [`Kestrel::update_constraint`] runs after this dispatch.
+    pub(crate) constraint_recheck: bool,
     /// CLOCK_MONOTONIC in ms, the clock of the events' times.
     pub(crate) clock: Box<dyn Fn() -> u32 + Send>,
     pub(crate) gesture_timer: Option<smithay::reexports::calloop::RegistrationToken>,
@@ -304,6 +318,7 @@ impl Kestrel {
             windows: Vec::new(),
             popups: Vec::new(),
             excl_layer: None,
+            overlay_under: false,
             excl_prev: None,
             backend,
             dirty: false,
@@ -327,6 +342,8 @@ impl Kestrel {
             last_activate: Default::default(),
             pen: Default::default(),
             ime_on: false,
+            ime_pending: None,
+            ime_bare: None,
             last_press: None,
             typing_x: None,
             typing_gen: 0,
@@ -341,6 +358,8 @@ impl Kestrel {
             focused_root: 0,
             input_root: 0,
             hit_roots: Vec::new(),
+            app_fit: Default::default(),
+            hit_scale: Vec::new(),
             sent_titles: Default::default(),
             pointer_loc: (0.0, 0.0).into(),
             cursor: smithay::input::pointer::CursorImageStatus::default_named(),
@@ -360,6 +379,7 @@ impl Kestrel {
             gestures: crate::gesture::Recognizer::new(),
             touch_choices: Default::default(),
             loop_handle: None,
+            constraint_recheck: false,
             clock: Box::new(monotonic_ms),
             gesture_timer: None,
             gesture_root: None,
@@ -429,6 +449,9 @@ impl Kestrel {
             let changed = kb.current_focus().as_ref() != surface;
             // the field that had the Android keyboard loses it with the focus (Smithay's
             // text-input leave does not report a deactivation)
+            if changed {
+                self.ime_forget();
+            }
             if changed && self.ime_on {
                 self.ime_on = false;
                 self.with_backend(|b| b.ime_event(crate::ime::ImeEvent::Hide));
@@ -655,17 +678,74 @@ impl Kestrel {
     }
 
     /// Builds and presents the scene if anything changed since the last call.
+    /// The window the switcher shows on top while it picks one (a mapped window), if any.
+    fn raised_id(&self) -> Option<u32> {
+        self.switcher_show().filter(|id| self.windows.iter().any(|w| w.id == *id && w.mapped))
+    }
+
+    /// The windows the one desktop shows, back to front: the active workspace's; while the
+    /// switcher raises a window, that window's workspace with it last (even minimised).
+    fn desktop_stack(&self, raised_id: Option<u32>) -> Vec<&Window> {
+        let raised = raised_id.and_then(|id| self.windows.iter().find(|w| w.id == id));
+        let ws = raised.map(|w| w.workspace).unwrap_or(self.workspaces.active);
+        let mut visible: Vec<&Window> = self.windows.iter().filter(|w| w.mapped && !w.minimized && w.workspace == ws && Some(w.id) != raised.map(|r| r.id)).collect();
+        visible.extend(raised);
+        visible
+    }
+
+    /// Whether the overlay layer goes under the window on top: on the one desktop (not per-app
+    /// windows, where the Android window is the frame) when that window is fullscreen, but not in
+    /// the Touch shell, whose bars, edge strips and switcher live on that layer and must stay
+    /// reachable over a fullscreen app. Drawing and pointer input follow it, including the window
+    /// the switcher shows on top while it picks one.
+    pub fn overlay_under_fullscreen(&self) -> bool {
+        self.overlay_covered(self.raised_id())
+    }
+
+    /// [`Kestrel::overlay_under_fullscreen`] for the keyboard: decided by the real window on top,
+    /// not by the switcher's preview, so a switch moving its highlight never hands the keyboard
+    /// to (and gets ended by) an exclusive overlay surface the preview happens to uncover.
+    pub(crate) fn overlay_under_for_keyboard(&self) -> bool {
+        self.overlay_covered(None)
+    }
+
+    fn overlay_covered(&self, raised_id: Option<u32>) -> bool {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as TState;
+        !self.per_app && !self.touch && self.desktop_stack(raised_id).last().is_some_and(|w| w.has_state(TState::Fullscreen))
+    }
+
+    /// Whether `surface` is (part of) an overlay-layer surface: the layer surface itself, its
+    /// subsurfaces or its popups.
+    pub(crate) fn is_overlay_layer(&self, surface: &WlSurface) -> bool {
+        let mut root = surface.clone();
+        while let Some(p) = get_parent(&root) {
+            root = p;
+        }
+        if let Some(p) = self.popups.iter().find(|p| p.surface.wl_surface() == &root) {
+            match popup_root(&p.surface) {
+                Some(r) => root = r,
+                None => return false,
+            }
+        }
+        let map = layer_map_for_output(&self.output);
+        map.layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL).is_some_and(|l| l.layer() == WlrLayer::Overlay)
+    }
+
     pub fn render_if_dirty(&mut self) {
         // a paced backend takes one scene at a time: the rest waits until it says it is ready
         if !self.dirty || !self.backend.ready() {
             return;
         }
         self.dirty = false;
+        // the window on top went fullscreen or stopped being so: the overlay layer's keyboard follows
+        if self.overlay_under_for_keyboard() != self.overlay_under {
+            self.layer_focus_sync();
+        }
         self.devkit_prime();
         let mut scene = Scene { layers: Vec::new(), decos: Vec::new(), output_size: self.output_size(), scale: self.scale(), keep_decos: self.switcher_active() };
         let mut shown = Vec::new();
         // a window the switcher shows on top (resolved once: the scene and the bars agree)
-        let raised_id = self.switcher_show().filter(|id| self.windows.iter().any(|w| w.id == *id && w.mapped));
+        let raised_id = self.raised_id();
         // where the switcher's outline goes: under the panels, unless a fullscreen window covers them
         let mut frame_at = None;
         // the Touch shell's front app wider than the screen is shifted left by the pan
@@ -687,6 +767,7 @@ impl Kestrel {
                 }
             }
         };
+        let mut menu_scale = Vec::new();
         if self.per_app {
             // the desktop window keeps the wallpaper and panels (its menu launches apps)
             for (_, s, loc) in &layers {
@@ -700,6 +781,7 @@ impl Kestrel {
                     for l in &mut scene.layers[start..] {
                         l.root = w.id;
                     }
+                    menu_scale.extend(self.keep_menus_in_app_window(w.id, &root, &mut scene.layers[start..]));
                 }
             }
             // X11 menus and tooltips go with the focused X11 window, else the newest one (every X11
@@ -723,12 +805,12 @@ impl Kestrel {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as TState;
         // a window the switcher shows on top: drawn last, even minimised, with its workspace's
         // windows under it; only the picture changes (no window, focus or workspace state)
-        let raised = raised_id.and_then(|id| self.windows.iter().find(|w| w.id == id));
-        let ws = raised.map(|w| w.workspace).unwrap_or(self.workspaces.active);
-        let mut visible: Vec<&Window> = self.windows.iter().filter(|w| w.mapped && !w.minimized && w.workspace == ws && Some(w.id) != raised.map(|r| r.id)).collect();
-        visible.extend(raised);
-        // a fullscreen window on top covers the panels too
+        let visible = self.desktop_stack(raised_id);
+        // a fullscreen window on top covers the panels too, and (but in the Touch shell) the
+        // overlay layer: an overlay surface that misses the change (XFCE's panel plugins) or
+        // that comes later (a notification) does not show over a game
         let top_fullscreen = visible.last().map(|w| w.has_state(TState::Fullscreen)).unwrap_or(false);
+        let overlay_under = self.overlay_under_fullscreen();
         let (below, over) = visible.split_at(if top_fullscreen { visible.len() - 1 } else { visible.len() });
         for w in below {
             if let Some(root) = w.wl_surface() {
@@ -739,7 +821,7 @@ impl Kestrel {
         if !top_fullscreen {
             frame_at = Some(scene.layers.len());
         }
-        for (_, s, loc) in layers.iter().filter(|l| matches!(l.0, WlrLayer::Top)) {
+        for (_, s, loc) in layers.iter().filter(|l| matches!(l.0, WlrLayer::Top) || (overlay_under && matches!(l.0, WlrLayer::Overlay))) {
             add(s, *loc, &mut scene, &mut shown);
         }
         for w in over {
@@ -752,8 +834,10 @@ impl Kestrel {
         for (s, g) in self.x11_overlays() {
             add(&s, g.loc, &mut scene, &mut shown);
         }
-        for (_, s, loc) in layers.iter().filter(|l| matches!(l.0, WlrLayer::Overlay)) {
-            add(s, *loc, &mut scene, &mut shown);
+        if !overlay_under {
+            for (_, s, loc) in layers.iter().filter(|l| matches!(l.0, WlrLayer::Overlay)) {
+                add(s, *loc, &mut scene, &mut shown);
+            }
         }
         }
         // a nested desktop's compositor window (KWin) covers the whole output, whatever buffer
@@ -794,6 +878,7 @@ impl Kestrel {
         // the hit list ends here: the cursor never receives input
         self.switcher.shown_raise = raised_id.is_some();
         self.hit = shown.iter().cloned().zip(scene.layers.iter().map(|l| l.dst)).collect();
+        self.hit_scale = menu_scale;
         self.hit_roots = scene.layers.iter().map(|l| l.root).collect();
         // per-app windows: Android draws the pointer, a client's cursor surface as a bitmap
         if self.per_app {
@@ -846,6 +931,9 @@ impl Kestrel {
                 img: pointer_arrow(),
             });
         }
+        // per-app windows larger than their Android window, fitted into it (after the hit list:
+        // input is mapped back in handle_input_from)
+        self.fit_app_windows(&mut scene);
         for s in &shown {
             self.output.enter(s);
         }
@@ -1137,6 +1225,9 @@ impl Kestrel {
                 self.close_app_window(id);
             } else {
                 self.apply_resize_anchor(surface);
+                if self.windows[i].mapped {
+                    self.hold_app_window_size(i);
+                }
             }
             return;
         }
@@ -1171,13 +1262,22 @@ impl Kestrel {
     /// interactivity, and takes it back to the earlier surface when that surface unmaps or lets go.
     pub(crate) fn layer_focus_sync(&mut self) {
         use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
+        // an overlay surface under a fullscreen window does not hold the keyboard (it gets it back
+        // when the window stops being on top)
+        let under = self.overlay_under_for_keyboard();
+        self.overlay_under = under;
         let want = {
             let map = layer_map_for_output(&self.output);
             map.layers()
                 .filter(|l| {
                     let ls = l.layer_surface();
                     let (layer, ki) = ls.with_cached_state(|c| (c.layer, c.keyboard_interactivity));
-                    matches!(layer, WlrLayer::Top | WlrLayer::Overlay) && ki == KeyboardInteractivity::Exclusive && ls.alive() && surface_has_buffer(l.wl_surface())
+                    let shown_over = match layer {
+                        WlrLayer::Top => true,
+                        WlrLayer::Overlay => !under,
+                        _ => false,
+                    };
+                    shown_over && ki == KeyboardInteractivity::Exclusive && ls.alive() && surface_has_buffer(l.wl_surface())
                 })
                 .last()
                 .map(|l| l.wl_surface().clone())
@@ -1350,7 +1450,7 @@ fn popup_root(popup: &PopupSurface) -> Option<WlSurface> {
 }
 
 /// Takes the buffers attached by the commit that was just applied, for a whole surface tree.
-fn take_buffers(root: &WlSurface) {
+fn take_buffers(root: &WlSurface, backend: &dyn Backend) {
     with_surface_tree_downward(
         root,
         (),
@@ -1372,20 +1472,32 @@ fn take_buffers(root: &WlSurface) {
                         .unwrap_or((BufferKind::Other, Size::from((0, 0))))
                     };
                     let mut cur = slot.0.lock().unwrap();
-                    if let Some((old, ..)) = cur.as_ref() {
-                        // replaced before it was ever presented: nothing reads it any more
-                        if old != &buffer && cur.as_ref().map(|c| c.3).unwrap_or(false) && old.is_alive() {
-                            old.release();
-                        }
-                    }
-                    *cur = Some((buffer, kind, size, true));
+                    // replaced before it was ever presented: nothing reads it any more
+                    let old = cur.replace((buffer.clone(), kind, size, true));
+                    release_unpresented(old, Some(&buffer), backend);
                 }
-                Some(BufferAssignment::Removed) => *slot.0.lock().unwrap() = None,
+                // unmapped (attach of no buffer) before the last buffer was presented
+                Some(BufferAssignment::Removed) => release_unpresented(slot.0.lock().unwrap().take(), None, backend),
                 None => {}
             }
         },
         |_, _, _| true,
     );
+}
+
+/// Gives a buffer that left a surface back to its client when no backend has seen it: a
+/// presented buffer is released by the backend (an shm copy at once, a directly shown dmabuf
+/// when the display is done with it), one that never reached a scene only here. A client
+/// that waits for its buffers (Wine draws a window into at most three) stops for good if
+/// one is never released. `keep` is the buffer that replaces it: the same buffer attached
+/// again stays the client's loan. A buffer the backend still holds from an earlier scene
+/// (presented, then attached again) is the backend's to release.
+fn release_unpresented(old: Option<(WlBuffer, BufferKind, Size<i32, Logical>, bool)>, keep: Option<&WlBuffer>, backend: &dyn Backend) {
+    if let Some((old, _, _, true)) = old {
+        if Some(&old) != keep && old.is_alive() && !backend.holds(&old) {
+            old.release();
+        }
+    }
 }
 
 /// Back to front (Smithay's "upward" walk visits the bottom-most surface first).
@@ -1456,6 +1568,15 @@ impl CompositorHandler for Kestrel {
         }
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.protocols.icon_pending.retain(|(s, _)| s != surface);
+        // Smithay releases what it still holds; the buffer taken into the slot is ours to release
+        with_states(surface, |s| {
+            if let Some(slot) = s.data_map.get::<SurfaceBuffer>() {
+                release_unpresented(slot.0.lock().unwrap().take(), None, &*self.backend);
+            }
+        });
+    }
     fn commit(&mut self, surface: &WlSurface) {
         // A synchronized subsurface's state is applied with its parent's next commit.
         if is_sync_subsurface(surface) {
@@ -1465,7 +1586,8 @@ impl CompositorHandler for Kestrel {
         while let Some(p) = get_parent(&root) {
             root = p;
         }
-        take_buffers(surface);
+        take_buffers(surface, &*self.backend);
+        self.apply_toplevel_icon(surface);
         self.handle_shell_commit(&root);
         self.dirty = true;
     }
