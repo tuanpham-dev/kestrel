@@ -6,7 +6,7 @@
 # to this folder: the component's own licence files with its copyright lines). A Gradle dependency's id is group:name;
 # every artifact of app/gradle.lockfile (the APK's runtime classpath) needs one. The versions of the rows the build pins
 # (Burrow's submodule commit, Mesa, Smithay, libxkbcommon, zstd, Rust, the NDK, Wycheproof) must match those pins.
-burrow	Burrow {version}, modified for Kestrel	2ca598a	GPL-3.0	https://github.com/tuanpham-dev/kestrel-burrow	yes	texts/burrow-LICENSE.txt
+burrow	Burrow {version}, modified for Kestrel	65e3c30	GPL-3.0	https://github.com/tuanpham-dev/kestrel-burrow	yes	texts/burrow-LICENSE.txt
 mesa	Mesa {version}, with Kestrel's patches	26.2.7	MIT	https://gitlab.freedesktop.org/mesa/mesa	yes	texts/mesa-docs-license.rst.txt,texts/mesa-licenses-MIT.txt,texts/mesa-licenses-Apache-2.0.txt,texts/mesa-licenses-BSL-1.0.txt,texts/mesa-licenses-SGI-B-2.0.txt,texts/mesa-licenses-GPL-1.0-or-later.txt,texts/mesa-licenses-GPL-2.0-only.txt,texts/mesa-licenses-exceptions-Linux-Syscall-Note.txt
 smithay	Smithay {version}, with Kestrel's patches	9ff2c5a	MIT	https://github.com/Smithay/smithay	yes	texts/smithay-LICENSE.txt
 libxkbcommon	libxkbcommon	1.13.2	MIT	https://github.com/xkbcommon/libxkbcommon	yes	texts/libxkbcommon-LICENSE.txt
