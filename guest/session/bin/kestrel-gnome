@@ -135,7 +135,8 @@ case "$help" in *--devkit*) devkit=1 ;; *) devkit= ;; esac
 case "$help" in *--nested*) nested=1 ;; *) nested= ;; esac
 if [ -n "$devkit" ] && { [ -n "$viewer" ] || [ -z "$nested" ]; }; then
     # the viewer asks for a 480x480 minimum window, so a smaller desktop window (a phone, a rotation)
-    # would leave the shell's screen too big: the preload drops it (and unloads itself elsewhere)
+    # would leave the shell's screen too big: the preload drops it (and unloads itself elsewhere); it also
+    # gives the shell's screen 60 Hz instead of 0 Hz, at which GTK apps drew a frame only every 4.3 s
     helper_for "$NESTED_HELPER_VIEWER"
     min=/opt/kestrel/tools/lib/libkestrel-devkit-min.so
     [ -r "$min" ] && export LD_PRELOAD="$min${LD_PRELOAD:+:$LD_PRELOAD}"
