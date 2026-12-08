@@ -1,0 +1,1 @@
+First public release: a Linux desktop on Android without root (Debian, Ubuntu, Fedora or Arch with XFCE, KDE Plasma or GNOME), Kestrel's own Wayland compositor, GPU acceleration on Adreno, app windows in Samsung DeX, touch and trackpad input, Android's keyboard in Linux, a PC keyboard and gamepad layouts, Install apps and a shared clipboard.

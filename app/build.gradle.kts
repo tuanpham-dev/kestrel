@@ -23,6 +23,12 @@ val releaseSigning: Map<String, String>? = run {
 
 android {
     namespace = "app.kestrel.linux"
+    // no dependency-info block in the APK signature (an encrypted blob only Google can read; IzzyOnDroid and F-Droid ask
+    // for it to be left out)
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
     compileSdk = 37
     ndkVersion = "30.0.16248370"
 

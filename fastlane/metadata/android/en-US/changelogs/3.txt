@@ -1,0 +1,1 @@
+Windows apps: install and run Windows programs through Wine with FEX, Box64 and DXVK. A resize handle for the PC keyboard. GNOME 50 and newer answers typing and touch at once. Fixes for rotation and DeX, XFCE's panel, X11 dialogs and icons, Android's keyboard in KDE and GNOME, and the Touch shell in DeX.

@@ -1,0 +1,1 @@
+Window switcher (Alt+Tab) with app icons, titles and previews, following the XFCE theme. Switch windows by touch from the quick panel. XFCE's Keyboard and Mouse settings open, and application shortcuts work.
