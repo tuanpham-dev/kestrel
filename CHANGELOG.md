@@ -27,6 +27,8 @@ All notable changes to Kestrel are listed here, newest first. Releases and their
 - With the Touch shell, Samsung DeX gives each Linux app its own window, as the setup wizard and Settings → Windows say. The shell's window stays its Home, and a card in Apps brings that app's window to the front; out of DeX the apps fill the shell again.
 - Kestrel's window switcher shows the latest icon of an X11 program without a menu entry when the program changes it, also while the switcher is open.
 - The Touch shell no longer opens Android's keyboard on a tap on Home or Apps after its window changed size (Samsung DeX turned on or off).
+- In KDE Plasma and GNOME, the picture lifts for the text field just tapped when Android's keyboard opens, instead of for the field typed in before, which lifted the new field out of view until the first letter.
+- GNOME on Fedora and Ubuntu (GNOME 50 and newer) answers typing and touch at once: its apps drew a new frame only every 4.3 seconds, so after the first key the next ones showed up together seconds later.
 
 ### Known limits
 - Samsung's recents keep the icon an app window first showed; a later icon change shows in Kestrel's window switcher only.
