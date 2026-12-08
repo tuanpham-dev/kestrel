@@ -65,4 +65,12 @@ class ImePolicyTest {
         assertTrue(ImePolicy.openForNestedField(""))
         assertTrue(ImePolicy.openForNestedField(null))
     }
+
+    @Test fun aNestedFieldsCaretIsThePressThatFocusedItOnlyWhenThatPressIsRecent() {
+        assertTrue(ImePolicy.caretFromPress(0))
+        assertTrue(ImePolicy.caretFromPress(ImePolicy.TAP_FOCUS_MS))
+        assertFalse(ImePolicy.caretFromPress(ImePolicy.TAP_FOCUS_MS + 1))
+        assertFalse(ImePolicy.caretFromPress(null))
+        assertFalse(ImePolicy.caretFromPress(-5))
+    }
 }

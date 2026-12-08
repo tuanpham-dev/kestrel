@@ -466,9 +466,10 @@ object ImeBridge {
             val gen = ++x11Gen
             if (focused) {
                 x11Wanted = true
-                // a nested KDE's caret of the field before is kept until KWin places the panel for this one
-                // (the same place sends nothing new); an X11 spot is not known yet
+                // a nested KDE's caret of the field before is kept until KWin places the panel for this one (the same
+                // place sends nothing new), unless a press placed it; an X11 spot is not known yet
                 x11Spot = nestedSpot
+                placeAtPress(typingRoot.takeIf { it >= 0 } ?: focusedRoot, newField = true)
                 // a new X11 window gets Android's focus a moment after its text focus (its own
                 // Android window in DeX): opened then by windowFocused(), or here if the focused
                 // window already is the one
@@ -544,7 +545,25 @@ object ImeBridge {
 
     /** A tap in window [r]: a keyboard closed by hand comes back for the focused X11 text area. */
     fun tapped(r: Int) {
-        if (ImePolicy.reopenOnTap(auto) && x11Wanted && !active && typingRoot != r) main.postDelayed({ if (x11Wanted) openForX11(r) }, 150)
+        if (ImePolicy.reopenOnTap(auto) && x11Wanted && !active && typingRoot != r) main.postDelayed({
+            if (x11Wanted) { placeAtPress(r, newField = false); openForX11(r) }
+        }, 150)
+    }
+
+    /**
+     * A nested desktop's (KDE, GNOME) field in window [r] got the focus ([newField]) or a tap brings the keyboard back to
+     * it: the press that did it stands in for the caret until the desktop says where the caret is. The window still
+     * holds the caret it was last given, and the keyboard's opening would lift the picture for that one: a field at the
+     * top went out of view until the first letter brought its own caret. Without a press, a new field takes what
+     * [x11Spot] holds while the keyboard is down; with it up (Tab to the next field) the old caret stays, as dropping it
+     * would let the picture fall and rise again.
+     */
+    private fun placeAtPress(r: Int, newField: Boolean) {
+        val v = viewFor(r) as? KestrelView ?: return
+        if (!app.kestrel.linux.Compositor.nestedDesktop(v.context)) return
+        val press = v.pressSpot()
+        if (press != null) x11Spot = press
+        if (press != null || (newField && r !in shownIn)) v.keepVisible(x11Spot)
     }
     @Volatile private var x11Gen = 0
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
@@ -977,8 +996,24 @@ class KestrelView(ctx: Context, private val root: Int) : SurfaceView(ctx) {
         return "${c.scaleX},${c.translationY != 0f},${c.height}"
     }
 
+    private var pressX = 0f
+    private var pressY = 0f
+    private var pressTime = -1L
+
+    /**
+     * The last press in this window as a caret (a text line around it, this window's pixels) when it is recent enough to
+     * be the one that focused a field ([ImePolicy.caretFromPress]), else null.
+     */
+    fun pressSpot(): android.graphics.RectF? {
+        val age = if (pressTime < 0) null else android.os.SystemClock.uptimeMillis() - pressTime
+        if (!ImePolicy.caretFromPress(age)) return null
+        val half = 12 * resources.displayMetrics.density
+        return android.graphics.RectF(pressX, pressY - half, pressX + 2, pressY + half)
+    }
+
     private fun dispatchTouch(e: android.view.MotionEvent): Boolean {
         val a = e.actionMasked
+        if (a == android.view.MotionEvent.ACTION_DOWN) { pressX = e.x; pressY = e.y; pressTime = e.eventTime }
         // a tap (one finger, lifted, not dropped) may bring the keyboard back for an X11 text area; a touch that grew
         // into a two- or three-finger gesture is none (Q1: a three-finger swipe down hid the keyboard, then its
         // first finger's landing opened it again)
@@ -1295,6 +1330,17 @@ object ImePolicy {
      * an installer); the keyboard is then opened by hand.
      */
     fun openForNestedField(frontApp: String?): Boolean = frontApp?.lowercase()?.endsWith(".exe") != true
+
+    /** A press this recent (ms) is what gave a nested field its focus. */
+    const val TAP_FOCUS_MS = 1500L
+
+    /**
+     * Whether a nested desktop's newly focused field is placed at the press that focused it ([pressAgeMs] ago, null: none)
+     * until the desktop says where its caret is (KDE moves kestrel-im's panel there, GNOME Shell 50 tells it after the
+     * first edit). The caret of the field before may be anywhere: lifting for it lifted the new field out of view until
+     * the first letter brought its own caret.
+     */
+    fun caretFromPress(pressAgeMs: Long?): Boolean = pressAgeMs != null && pressAgeMs in 0..TAP_FOCUS_MS
 
     /** The PC keyboard opens by itself for a field the pop-up asked for, never while a hardware keyboard is in use. */
     fun openOnFieldPc(auto: Boolean, hardwareKeyboard: Boolean, tapped: Boolean = true): Boolean = auto && tapped && !hardwareKeyboard
