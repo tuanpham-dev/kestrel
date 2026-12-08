@@ -97,6 +97,35 @@ pub fn own_icon_from_shm(px: &[u8], w: i32, h: i32, stride: i32, opaque: bool) -
     Some(OwnIcon { w: w as u32, h: h as u32, rgba, hash })
 }
 
+/// An icon from an X11 window's `_NET_WM_ICON` (`data`: width, height and width*height ARGB words,
+/// again for each further size, not premultiplied): the size [`pick_own_icon`] keeps. None when no
+/// size is usable.
+pub fn own_icon_from_net_wm_icon(data: &[u32]) -> Option<OwnIcon> {
+    // (offset of the pixels, width, height); a size cut short ends the list
+    let mut sizes: Vec<(usize, i32, i32)> = Vec::new();
+    let mut at = 0usize;
+    while let (Some(&w), Some(&h)) = (data.get(at), data.get(at + 1)) {
+        let n = (w as usize).checked_mul(h as usize)?;
+        if w == 0 || h == 0 || at + 2 + n > data.len() {
+            break;
+        }
+        if w == h && w <= OWN_ICON_MAX as u32 {
+            sizes.push((at + 2, w as i32, h as i32));
+        }
+        at += 2 + n;
+    }
+    let k = pick_own_icon(&sizes.iter().map(|s| s.1).collect::<Vec<_>>())?;
+    let (off, w, h) = sizes[k];
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for &v in &data[off..off + (w * h) as usize] {
+        let a = v >> 24;
+        // premultiplied, as the pictures of Wayland icons are; bytes in wl_shm's B, G, R, A order
+        let m = |c: u32| ((c * a + 127) / 255) as u8;
+        px.extend_from_slice(&[m(v & 0xff), m((v >> 8) & 0xff), m((v >> 16) & 0xff), a as u8]);
+    }
+    own_icon_from_shm(&px, w, h, w * 4, false)
+}
+
 impl Window {
     pub fn new(kind: Kind) -> Window {
         Window { kind, loc: (0, 0).into(), mapped: false, minimized: false, restore: None, restore_full: None, workspace: 0, id: next_id(), modal_hint: false, deco_req: None, deco_client_asked: false, deco_server: false, pre_tile_maximized: None, own_icon: None, host_size_asked: None }
@@ -351,6 +380,25 @@ mod listable_tests {
 #[cfg(test)]
 mod own_icon_tests {
     use super::*;
+
+    #[test]
+    fn net_wm_icon_takes_the_best_size_and_premultiplies() {
+        // 2x2 half-transparent red, then a 4x4 opaque green: the larger is kept
+        let mut d = vec![2, 2];
+        d.extend([0x80ff0000u32; 4]);
+        d.extend([4, 4]);
+        d.extend([0xff00ff00u32; 16]);
+        let i = own_icon_from_net_wm_icon(&d).unwrap();
+        assert_eq!((i.w, i.h), (4, 4));
+        assert_eq!(&i.rgba[..4], &[0, 255, 0, 255]);
+        let only = own_icon_from_net_wm_icon(&d[..6]).unwrap();
+        assert_eq!((only.w, &only.rgba[..4]), (2, &[128u8, 0, 0, 128][..]));
+        // the second size cut short: the first is used; non-square, empty: none
+        assert_eq!(own_icon_from_net_wm_icon(&d[..12]).unwrap().w, 2);
+        assert!(own_icon_from_net_wm_icon(&d[..5]).is_none());
+        assert!(own_icon_from_net_wm_icon(&[2, 3, 0, 0, 0, 0, 0, 0]).is_none());
+        assert!(own_icon_from_net_wm_icon(&[]).is_none());
+    }
 
     #[test]
     fn the_largest_up_to_256_else_the_smallest_up_to_512() {

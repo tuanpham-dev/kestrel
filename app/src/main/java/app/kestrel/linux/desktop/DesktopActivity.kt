@@ -116,10 +116,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         // only its own bounds take touches; above Linux and the pointer, below the handle and the menu
         overlay = PerfOverlay(this, root)
         root.addView(overlay, android.widget.FrameLayout.LayoutParams(-2, -2, android.view.Gravity.TOP or android.view.Gravity.START))
-        addMenuHandle()
+        // what the window goes through when its size changes, and a check that it was laid out again
+        diag = WindowDiag.attach(this, root, view) { menuHandle?.touchArea }
         Theme.listen(this) { retheme(it) }
         view.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> trackpad.width = v.width; trackpad.height = v.height; scheduleOutputSize() }
         keyRow = app.kestrel.linux.input.KeyRow.attach(this, root, 0)
+        // the quick-menu handle: in the outer frame, which the keyboard's lift and zoom leave alone
+        addMenuHandle()
         app.kestrel.linux.input.PcKeyboard.of(view)?.onChange = { back.update(); uiChanged() }
         // the layout name card types hardware keys itself; none that would reach Linux do while it is up
         input.keyHook = { e -> app.kestrel.linux.input.PcKeyboard.of(view).let { if (it == null) false else it.nameKey(e) } }
@@ -357,6 +360,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         // a window too small for any desktop (DeX restoring it small, mid-resize) keeps the last size; a phone-width
         // window (390 x 600 logical) is written so a nested KWin or GNOME follows it
         if (view.width / k < 320 || h / k < 320) return
+        diag?.output(Math.round(view.width / k), Math.round(h / k))
         try {
             java.io.File(app.kestrel.linux.session.Paths(this).run, "output").writeText("${Math.round(view.width / k)} ${Math.round(h / k)}\n")
         } catch (_: Exception) {}
@@ -398,6 +402,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         if (redirectedToExtension) { super.onDestroy(); return }
         if (current?.get() === this) current = null
+        diag?.detach(); diag = null
         app.kestrel.linux.input.KeyCaptureService.unfocus(input)
         app.kestrel.linux.input.StickyMods.releaseFor(0)
         // a desktop window on another display may already have taken it
@@ -416,6 +421,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     /** Opening the desktop starts the session (again, if it was stopped from the notification). */
     override fun onResume() {
         super.onResume()
+        diag?.resume()
         SessionService.start(this)
         app.kestrel.linux.input.TouchpadSettings.start(this)
         Compositor.setPerApp(Compositor.perAppWanted(this))
@@ -471,6 +477,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     /** DeX switching on or off, and moving to another display, arrive as configuration changes. */
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        diag?.configuration(newConfig)
         Compositor.setPerApp(Compositor.perAppWanted(this))
         Compositor.applyTheme(this)
         applyDisplay()
@@ -479,6 +486,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
+        diag?.pause()
         tickWatch?.stopWatching(); tickWatch = null
         app.kestrel.linux.input.TouchpadSettings.stop(this)
         overlay.stop()
@@ -495,80 +503,28 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     /**
      * A small handle on the right edge that opens the quick menu with a tap (the edge swipe is
-     * hard to find); dragged up or down, it stays where it was put.
+     * hard to find; a mouse never taps it, its clicks at the edge are Linux's); dragged up or down, it stays where it was put. It lives in the window's outer frame
+     * ([MenuHandle], as app windows' handles do), not in the picture's frame: a picture lifted or zoomed for a
+     * keyboard does not carry it. Needs the outer frame, so it is made after [KeyRow.attach].
      */
     private fun addMenuHandle() {
-        val d = resources.displayMetrics.density
-        val prefs = getSharedPreferences("desktop", MODE_PRIVATE)
-        // a 6 x 44 dp visual in the handle token, inside a 24 x 64 dp touch area at the right edge
-        val bar = android.view.View(this).apply { background = handleShape(Theme.tokens(this@DesktopActivity)) }
-        handleBar = bar
-        val handle = android.widget.FrameLayout(this).apply {
-            contentDescription = "Kestrel menu"
-            addView(bar, android.widget.FrameLayout.LayoutParams((6 * d).toInt(), (44 * d).toInt(), android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL))
-        }
-        handleView = handle
-        val lp = android.widget.FrameLayout.LayoutParams((24 * d).toInt(), (64 * d).toInt(), android.view.Gravity.END or android.view.Gravity.TOP)
-        root.addView(handle, lp)
-        // where it was left: a fraction of the height (the window size changes)
-        var dragging = false
-        fun place(frac: Float) {
-            val h = root.height - lp.height
-            val top = (frac.coerceIn(0f, 1f) * h).toInt()
-            // only when it changes (setting the same layout again would loop layout passes)
-            if (h > 0 && top != lp.topMargin) { lp.topMargin = top; handle.layoutParams = lp }
-        }
-        // again only when the window's height changed, and never in the middle of a drag
-        root.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (!dragging && bottom - top != oldBottom - oldTop) root.post { place(prefs.getFloat("handle_y", 0.5f)) }
-        }
-        root.post { place(prefs.getFloat("handle_y", 0.5f)) }
-        var startTop = 0
-        val finger = app.kestrel.linux.input.Haptics.Handle.Tracker(8 * d)
-        handle.setOnTouchListener { _, e ->
-            // a finger's handle; a mouse or a pen reaches Linux under it
-            if (e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) return@setOnTouchListener false
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { finger.down(e.rawY); startTop = lp.topMargin; dragging = true }
-                MotionEvent.ACTION_MOVE -> {
-                    val tick = finger.move(e.rawY)
-                    if (finger.dragging) {
-                        tick?.let { app.kestrel.linux.input.Haptics.tick(handle, it) }
-                        val h = (root.height - lp.height).coerceAtLeast(1)
-                        lp.topMargin = (startTop + finger.offset(e.rawY)).toInt().coerceIn(0, h); handle.layoutParams = lp
-                    }
-                }
-                MotionEvent.ACTION_CANCEL -> dragging = false
-                MotionEvent.ACTION_UP -> {
-                    dragging = false
-                    val tick = finger.up()
-                    if (finger.dragging) {
-                        prefs.edit().putFloat("handle_y", lp.topMargin.toFloat() / (root.height - lp.height).coerceAtLeast(1)).apply()
-                    } else {
-                        tick?.let { app.kestrel.linux.input.Haptics.tick(handle, it) }
-                        if (menu != null) hideMenu() else showMenu()
-                    }
-                }
-            }
-            true
-        }
+        val outer = root.parent as? app.kestrel.linux.input.KeyboardFrame ?: return
+        val h = MenuHandle(this, outer, view as app.kestrel.linux.input.KestrelView, "handle_y", desktopLook = true, mouseTaps = false) { if (menu != null) hideMenu() else showMenu() }
+        menuHandle = h
+        // a finger on the handle is never the PC keyboard's
+        val before = outer.childTakes
+        outer.childTakes = { x, y -> h.hits(x, y) || before(x, y) }
     }
 
-    private var handleBar: android.view.View? = null
-    private var handleView: android.view.View? = null
+    private var menuHandle: MenuHandle? = null
+
+    /** This window's size diagnostics. */
+    private var diag: WindowDiag? = null
     private var menuScrim: android.view.View? = null
-
-    /** The handle's visual: rounded on the screen side, in the `handle` token. */
-    private fun handleShape(t: Theme.Tokens) = android.graphics.drawable.GradientDrawable().apply {
-        val r = 3 * resources.displayMetrics.density
-        cornerRadii = floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
-        setColor(t.handle)
-        setStroke((1 * resources.displayMetrics.density).toInt(), t.line2)
-    }
 
     /** The theme changed: the handle and an open quick menu are drawn again. */
     private fun retheme(t: Theme.Tokens) {
-        handleBar?.background = handleShape(t)
+        menuHandle?.retheme(t)
         gestures.retheme()
         overlay.retheme(t)
         if (failure != null) { failureSig = ""; showFailure(SessionService.state) }
@@ -852,7 +808,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         } else {
             host.addView(panel, android.widget.FrameLayout.LayoutParams(dp(284), -2, android.view.Gravity.END or android.view.Gravity.TOP).apply { rightMargin = dp(16); topMargin = dp(52); bottomMargin = dp(16) })
             // the handle moves to the panel's left edge while the menu is open
-            handleView?.translationX = -dp(300).toFloat()
+            menuHandle?.slide(-dp(300).toFloat())
         }
         menu = panel
         menuBase = if (phone) 0 else dp(16)
@@ -892,7 +848,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         }
         menu = null
         menuScrim?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; menuScrim = null
-        handleView?.translationX = 0f
+        menuHandle?.slide(0f)
         uiChanged()
     }
 
@@ -917,7 +873,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) { app.kestrel.linux.input.SystemKeys.apply(this); app.kestrel.linux.input.KeyCaptureService.focus(input) }
+        diag?.focus(hasFocus)
+        if (hasFocus) { val dex = app.kestrel.linux.Compositor.isDex(this); app.kestrel.linux.input.SystemKeys.apply(this, dex); app.kestrel.linux.input.KeyCaptureService.focus(input, dex) }
         else app.kestrel.linux.input.KeyCaptureService.unfocus(input)
         if (!hasFocus) {
             if (::bubble.isInitialized) bubble.hide()
@@ -943,6 +900,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        diag?.surfaceCreated()
         Compositor.setSurface(holder.surface)
         applyDisplay()
     }
@@ -988,8 +946,14 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
      * so Linux text matches Android's size. Rounded to 25% steps by the compositor.
      */
     private fun desktopScale(): Float = Compositor.desktopScale(this)
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Compositor.setSurface(holder.surface)
-    override fun surfaceDestroyed(holder: SurfaceHolder) = Compositor.desktopSurfaceGone(holder.surface)
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        diag?.surfaceChanged(width, height)
+        Compositor.setSurface(holder.surface)
+    }
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        diag?.surfaceDestroyed()
+        Compositor.desktopSurfaceGone(holder.surface)
+    }
 
     private val input = InputForwarder(0)
     private var padGesture = false

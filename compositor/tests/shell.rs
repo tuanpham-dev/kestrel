@@ -275,6 +275,102 @@ fn touch_shell_opens_main_windows_maximized() {
     assert_eq!(rect(&srv, &t.surface), (0, 0, 1280, 800));
 }
 
+/// The Touch shell in app windows (DeX): each app gets its own Android window, not maximized by the
+/// shell's rule (one the shell had maximized opens where its app's window was last, at its own size
+/// for a new one); back in one window, main windows fill the area again and a dialog keeps its size.
+#[test]
+fn touch_shell_apps_get_their_own_windows_and_fill_the_shell_again_after() {
+    use kestrel_compositor::backend::WindowEvent;
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    srv.run(|k| k.set_touch(true));
+    // open in the shell: maximized there
+    let old = c.map_toplevel(300, 200, 0);
+    c.roundtrip();
+    c.follow_configure(&old, (300, 200));
+    assert!(c.states_of(&old).contains(&(State::Maximized as u32)));
+    // DeX on
+    srv.run(|k| k.set_per_app(true));
+    c.roundtrip();
+    let opened = |srv: &TestServer| -> Vec<(u32, (i32, i32))> {
+        srv.window_events().iter().filter_map(|e| if let WindowEvent::Open { id, size, .. } = e { Some((*id, *size)) } else { None }).collect()
+    };
+    let maximized = |srv: &TestServer| srv.window_events().iter().any(|e| matches!(e, WindowEvent::Maximize { on: true, .. }));
+    assert_eq!(opened(&srv).len(), 1, "the open app gets its own Android window");
+    assert!(!maximized(&srv), "not maximized there by the shell's rule");
+    // a new app: its own window at its own size
+    let t = c.map_toplevel(300, 200, 0);
+    c.roundtrip();
+    let o = opened(&srv);
+    assert_eq!(o.len(), 2);
+    assert_eq!(o[1].1, (300, 200), "at its own size");
+    assert!(!maximized(&srv));
+    assert!(!c.states_of(&t).contains(&(State::Maximized as u32)));
+    for (id, _) in o {
+        srv.run(move |k| k.app_window_size(id, (500, 400)));
+    }
+    c.roundtrip();
+    assert!(!c.states_of(&old).contains(&(State::Maximized as u32)), "told it is no longer maximized");
+    c.follow_configure(&old, (300, 200));
+    c.follow_configure(&t, (300, 200));
+    let d = c.map_toplevel_with(200, 100, 0, |x| { x.set_min_size(200, 100); x.set_max_size(200, 100); });
+    c.roundtrip();
+    // the desktop window (the shell's Home) takes the focus from the apps, then DeX goes off
+    srv.run(|k| k.app_window_focus(0));
+    c.roundtrip();
+    assert!(!c.states_of(&d).contains(&ACT));
+    srv.run(|k| k.set_per_app(false));
+    c.roundtrip();
+    for w in [&old, &t] {
+        c.follow_configure(w, (300, 200));
+        assert!(c.states_of(w).contains(&(State::Maximized as u32)));
+        assert_eq!(rect(&srv, &w.surface), (0, 0, 1280, 800), "a main window fills the area");
+    }
+    c.follow_configure(&d, (200, 100));
+    assert!(!c.states_of(&d).contains(&(State::Maximized as u32)));
+    assert_eq!((rect(&srv, &d.surface).2, rect(&srv, &d.surface).3), (200, 100), "a fixed-size window keeps its size");
+    // the top window has the focus again: the shell shows it as the app in front
+    assert!(c.states_of(&d).contains(&ACT), "the top window is activated");
+}
+
+/// A dialog that cannot be resized is centred in the area, not left at its top-left: when its size
+/// hints are there before the first commit, and when they come after it (GTK 3).
+#[test]
+fn touch_shell_centres_a_fixed_dialog() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    srv.run(|k| k.set_touch(true));
+    // hints first
+    let d = c.map_toplevel_with(400, 200, 0, |t| { t.set_min_size(400, 200); t.set_max_size(400, 200); });
+    c.roundtrip();
+    assert!(!c.states_of(&d).contains(&(State::Maximized as u32)));
+    assert_eq!(rect(&srv, &d.surface), (440, 300, 400, 200));
+    // hints after the first commit: first maximized by the rule, then let go and centred
+    let surface = c.compositor.create_surface(&c.qh, ());
+    let xdg = c.wm.get_xdg_surface(&surface, &c.qh, ());
+    let toplevel = xdg.get_toplevel(&c.qh, ());
+    surface.commit();
+    c.roundtrip();
+    let serial = c.last_configure(&xdg).unwrap();
+    xdg.ack_configure(serial);
+    toplevel.set_min_size(300, 100);
+    toplevel.set_max_size(300, 100);
+    let b = c.buffer(300, 100, 0);
+    surface.attach(Some(&b), 0, 0);
+    surface.damage_buffer(0, 0, 300, 100);
+    surface.commit();
+    c.roundtrip();
+    let late = common::Toplevel { surface, xdg, toplevel };
+    c.follow_configure(&late, (300, 100));
+    assert!(!c.states_of(&late).contains(&(State::Maximized as u32)));
+    assert_eq!(rect(&srv, &late.surface), (490, 350, 300, 100));
+    // a main window still fills the area
+    let m = c.map_toplevel(300, 200, 0);
+    c.roundtrip();
+    c.follow_configure(&m, (0, 0));
+    assert_eq!(rect(&srv, &m.surface), (0, 0, 1280, 800));
+}
+
 #[test]
 fn touch_shell_windows_follow_the_bars_and_keep_them_in_reach() {
     let srv = TestServer::start();
@@ -484,4 +580,265 @@ fn covered_overlay_gets_the_keyboard_only_once_uncovered() {
     c.follow_configure(&t, (0, 0));
     c.roundtrip();
     assert_eq!(c.app.keyboard_enter.last(), Some(&w));
+}
+
+/// A bottom panel stretched between the edges follows a size change of the display with no
+/// pointer over it: it gets a configure with the new width, its frame callback is answered once
+/// it commits, and its client hears wl_output.done again after it answered that configure (a
+/// panel that lays itself out on the configure with the output's old geometry then does so again).
+#[test]
+fn panel_follows_a_size_change_without_input() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = c.registry.bind(&c.qh, 1..=4, ()).unwrap();
+    let ps = c.compositor.create_surface(&c.qh, ());
+    let layer = shell.get_layer_surface(&ps, None, zwlr_layer_shell_v1::Layer::Top, "panel".into(), &c.qh, ());
+    layer.set_anchor(zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Left | zwlr_layer_surface_v1::Anchor::Right);
+    layer.set_size(0, 30);
+    ps.commit();
+    c.roundtrip();
+    layer.ack_configure(c.app.layer_configures.last().unwrap().0);
+    let b = c.buffer(1280, 30, 0);
+    ps.attach(Some(&b), 0, 0);
+    ps.commit();
+    c.roundtrip();
+    let out = c.output.id().protocol_id();
+    let dones = |c: &common::Client| c.app.output_dones.iter().filter(|&&d| d == out).count();
+    for (w, h) in [(800, 1280), (1280, 800)] {
+        srv.set_size(w, h);
+        c.roundtrip();
+        let (serial, cw, _) = *c.app.layer_configures.last().unwrap();
+        assert_eq!(cw, w as u32, "configure with the new width");
+        let before = dones(&c);
+        let frames = c.app.done_callbacks;
+        layer.ack_configure(serial);
+        let b = c.buffer(w, 30, 0);
+        ps.attach(Some(&b), 0, 0);
+        ps.frame(&c.qh, ());
+        ps.commit();
+        c.roundtrip();
+        c.roundtrip();
+        assert_eq!(c.app.done_callbacks, frames + 1, "frame callback after the commit");
+        assert_eq!(dones(&c), before + 2, "wl_output.done again once the configure was answered");
+        assert_eq!(rect(&srv, &ps), (0, h - 30, w, 30));
+        // a later commit (no new configure) hears nothing more
+        ps.attach(Some(&b), 0, 0);
+        ps.commit();
+        c.roundtrip();
+        assert_eq!(dones(&c), before + 2);
+    }
+    assert!(c.app.pointer_enter.is_empty() && c.app.pointer_motion.is_empty());
+}
+
+/// The display shrinks (a phone-sized window): windows that no longer fit are moved inside the
+/// usable area, and asked for its size when larger; back at the old size they return to their
+/// places, but a window moved while small stays where it was put. A window opened while small
+/// is placed inside.
+#[test]
+fn windows_stay_on_screen_when_the_display_shrinks() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let a = c.map_toplevel(600, 400, 0);
+    let b = c.map_toplevel(300, 200, 0);
+    let (ra, rb) = (rect(&srv, &a.surface), rect(&srv, &b.surface));
+    let inside = |r: (i32, i32, i32, i32), w: i32, h: i32| r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= w && r.1 + r.3 <= h;
+    srv.set_size(400, 700);
+    c.roundtrip();
+    c.follow_configure(&a, (600, 400));
+    c.follow_configure(&b, (300, 200));
+    srv.run(|k| k.render_if_dirty());
+    let (sa, sb) = (rect(&srv, &a.surface), rect(&srv, &b.surface));
+    assert!(inside(sa, 400, 700), "{sa:?}");
+    assert!(inside(sb, 400, 700), "{sb:?}");
+    assert_eq!((sa.2, sa.3), (400, 400), "the wider window was asked for the area's width");
+    // a window opened now, wider than the area, is asked for its width and placed inside
+    let n = c.map_toplevel(500, 150, 0);
+    c.roundtrip();
+    c.follow_configure(&n, (500, 150));
+    srv.run(|k| k.render_if_dirty());
+    let rn = rect(&srv, &n.surface);
+    assert!(inside(rn, 400, 700), "{rn:?}");
+    // the user moves b while the display is small
+    let (x, y) = (sb.0 as f64 + 10.0, sb.1 as f64 + 10.0);
+    send(&srv, InputEvent::PointerMotion { x, y, time: 1 });
+    send(&srv, InputEvent::PointerButton { button: BTN_LEFT, pressed: true, time: 2 });
+    c.roundtrip();
+    b.toplevel._move(&c.seat, c.app.pointer_enter_serial);
+    c.roundtrip();
+    send(&srv, InputEvent::PointerMotion { x: x - 10.0, y: y + 50.0, time: 3 });
+    send(&srv, InputEvent::PointerButton { button: BTN_LEFT, pressed: false, time: 4 });
+    srv.run(|k| k.render_if_dirty());
+    let moved = rect(&srv, &b.surface);
+    assert_eq!((moved.0, moved.1), (sb.0 - 10, sb.1 + 50));
+    srv.set_size(1280, 800);
+    c.roundtrip();
+    c.follow_configure(&a, (600, 400));
+    c.follow_configure(&b, (300, 200));
+    srv.run(|k| k.render_if_dirty());
+    assert_eq!(rect(&srv, &a.surface), ra, "back at its place and size");
+    assert_eq!(rect(&srv, &b.surface), moved, "moved while small: stays where it was put");
+    // two changes in quick succession (a size, then a density change), and back the same way,
+    // with the clients answering only at the end: a goes back to its place
+    srv.set_size(700, 700);
+    srv.set_size(400, 700);
+    c.roundtrip();
+    srv.set_size(700, 700);
+    srv.set_size(1280, 800);
+    c.roundtrip();
+    c.follow_configure(&a, (600, 400));
+    srv.run(|k| k.render_if_dirty());
+    assert_eq!(rect(&srv, &a.surface), ra, "back after quick changes");
+    let _ = rb;
+}
+
+/// Two size changes in quick succession: the panel hears the repeated done only once it acked
+/// the configure of the last one; a layer whose size did not change (no configure) is not waited
+/// for and hears nothing extra.
+#[test]
+fn panel_redone_waits_for_the_last_configure() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = c.registry.bind(&c.qh, 1..=4, ()).unwrap();
+    let mk = |c: &mut common::Client, anchor, w, h| {
+        let s = c.compositor.create_surface(&c.qh, ());
+        let l = shell.get_layer_surface(&s, None, zwlr_layer_shell_v1::Layer::Top, "panel".into(), &c.qh, ());
+        l.set_anchor(anchor);
+        l.set_size(w, h);
+        s.commit();
+        c.roundtrip();
+        l.ack_configure(c.app.layer_configures.last().unwrap().0);
+        let b = c.buffer(if w == 0 { 1280 } else { w as i32 }, h as i32, 0);
+        s.attach(Some(&b), 0, 0);
+        s.commit();
+        c.roundtrip();
+        (s, l)
+    };
+    use zwlr_layer_surface_v1::Anchor;
+    let (ps, pl) = mk(&mut c, Anchor::Bottom | Anchor::Left | Anchor::Right, 0, 30);
+    let (bs, _bl) = mk(&mut c, Anchor::Top | Anchor::Left, 40, 40);
+    let out = c.output.id().protocol_id();
+    let dones = |c: &common::Client| c.app.output_dones.iter().filter(|&&d| d == out).count();
+    let n0 = c.app.layer_configures.len();
+    srv.set_size(800, 1280);
+    srv.set_size(1000, 700);
+    c.roundtrip();
+    let cfg: Vec<(u32, u32, u32)> = c.app.layer_configures[n0..].to_vec();
+    assert_eq!(cfg.len(), 2, "one configure per change for the panel only: {cfg:?}");
+    let before = dones(&c);
+    // the button-sized layer commits: it got no configure, nothing extra
+    bs.commit();
+    c.roundtrip();
+    assert_eq!(dones(&c), before);
+    // the panel answers the first configure only: not yet
+    pl.ack_configure(cfg[0].0);
+    ps.commit();
+    c.roundtrip();
+    assert_eq!(dones(&c), before);
+    // then the last one: twice
+    pl.ack_configure(cfg[1].0);
+    ps.commit();
+    c.roundtrip();
+    assert_eq!(dones(&c), before + 2);
+}
+
+/// Android's keyboard (or the key row) makes the display shorter only: no window moves or is
+/// asked for another size, and nothing moves when it goes.
+#[test]
+fn a_shorter_display_moves_no_window() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let a = c.map_toplevel(600, 500, 0);
+    let ra = rect(&srv, &a.surface);
+    let sizes = c.app.toplevel_sizes.len();
+    srv.set_size(1280, 400);
+    c.roundtrip();
+    srv.run(|k| k.render_if_dirty());
+    assert_eq!(rect(&srv, &a.surface), ra);
+    assert_eq!(c.app.toplevel_sizes.len(), sizes, "no configure with a new size");
+    srv.set_size(1280, 800);
+    c.roundtrip();
+    srv.run(|k| k.render_if_dirty());
+    assert_eq!(rect(&srv, &a.surface), ra);
+}
+
+/// A window the user resized while the display was narrow stays as the user left it when the
+/// display is wide again; a maximized window's place to go back to is brought inside.
+#[test]
+fn resized_or_maximized_while_narrow_is_not_put_back() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let a = c.map_toplevel(600, 400, 0);
+    let m = c.map_toplevel(500, 300, 0);
+    m.toplevel.set_maximized();
+    c.roundtrip();
+    c.follow_configure(&m, (500, 300));
+    srv.set_size(400, 700);
+    c.roundtrip();
+    c.follow_configure(&a, (600, 400));
+    c.follow_configure(&m, (500, 300));
+    srv.run(|k| k.render_if_dirty());
+    let (x, y, w, h) = rect(&srv, &a.surface);
+    assert_eq!((w, h), (400, 400));
+    // the user drags a's right edge 50 to the left (its place stays: only its size tells)
+    send(&srv, InputEvent::PointerMotion { x: (x + w) as f64 - 1.0, y: (y + h / 2) as f64, time: 1 });
+    send(&srv, InputEvent::PointerButton { button: BTN_LEFT, pressed: true, time: 2 });
+    c.roundtrip();
+    a.toplevel.resize(&c.seat, c.app.pointer_enter_serial, ResizeEdge::Right);
+    c.roundtrip();
+    send(&srv, InputEvent::PointerMotion { x: (x + w) as f64 - 51.0, y: (y + h / 2) as f64, time: 3 });
+    c.roundtrip();
+    c.follow_configure(&a, (400, 400));
+    send(&srv, InputEvent::PointerButton { button: BTN_LEFT, pressed: false, time: 4 });
+    c.roundtrip();
+    srv.run(|k| k.render_if_dirty());
+    let user = rect(&srv, &a.surface);
+    assert_eq!(user.2, 350);
+    srv.set_size(1280, 800);
+    c.roundtrip();
+    c.follow_configure(&a, (350, 400));
+    c.follow_configure(&m, (500, 300));
+    srv.run(|k| k.render_if_dirty());
+    assert_eq!(rect(&srv, &a.surface), user, "resized while narrow: stays");
+    // m was maximized all along: narrow again, then unmaximized, it comes back inside the area
+    srv.set_size(400, 700);
+    c.roundtrip();
+    c.follow_configure(&m, (500, 300));
+    m.toplevel.unset_maximized();
+    c.roundtrip();
+    c.follow_configure(&m, (500, 300));
+    srv.run(|k| k.render_if_dirty());
+    let rm = rect(&srv, &m.surface);
+    assert!(rm.0 >= 0 && rm.1 >= 0 && rm.0 + rm.2 <= 400 && rm.1 + rm.3 <= 700, "{rm:?}");
+}
+
+/// First map on a small display: a fixed-size window is not asked for another size; a window
+/// is not asked below its minimum; a window that draws another size than its first is centred
+/// again for it.
+#[test]
+fn first_map_on_a_small_display() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    srv.set_size(400, 700);
+    let n = c.app.toplevel_sizes.len();
+    let f = c.map_toplevel_with(500, 300, 0, |t| { t.set_min_size(500, 300); t.set_max_size(500, 300); });
+    c.roundtrip();
+    assert!(c.app.toplevel_sizes[n..].iter().all(|s| s.0 != f.toplevel.id().protocol_id() || s.1 == 0), "fixed: not asked");
+    let m = c.map_toplevel_with(600, 300, 0, |t| t.set_min_size(450, 100));
+    c.roundtrip();
+    assert_eq!(c.app.toplevel_sizes.last().map(|s| (s.1, s.2)), Some((450, 300)), "not below its minimum");
+    let _ = m;
+    // asked 400 x 700 for its 600 x 900, it draws 300 x 500: centred for that
+    let g = c.map_toplevel(600, 900, 0);
+    c.roundtrip();
+    assert_eq!(c.app.toplevel_sizes.last().map(|s| (s.1, s.2)), Some((400, 700)));
+    let serial = c.last_configure(&g.xdg).unwrap();
+    g.xdg.ack_configure(serial);
+    let b = c.buffer(300, 500, 0);
+    g.surface.attach(Some(&b), 0, 0);
+    g.surface.commit();
+    c.roundtrip();
+    srv.run(|k| k.render_if_dirty());
+    let r = rect(&srv, &g.surface);
+    assert_eq!((r.2, r.3), (300, 500));
+    assert_eq!((r.0, r.1), ((400 - 300) / 2, (700 - 500) / 2));
 }

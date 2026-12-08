@@ -440,3 +440,23 @@ fn fixed_size_maximised_and_touch_have_no_edges() {
     let p = (x as f64 + w as f64 + 4.0, y as f64 + 100.0);
     assert_eq!(query(&srv, move |k| k.edge_at(p.into()).is_none()), true);
 }
+
+#[test]
+fn x11_windows_get_the_bar_unless_they_draw_their_own_or_are_menus() {
+    use kestrel_compositor::deco::{bar_wanted, BarAsk};
+    let x11 = |client_drawn, override_redirect, framed_type| BarAsk::X11 { client_drawn, override_redirect, framed_type };
+    // a dialog with no frame of its own (XFCE's Keyboard and Mouse settings on X11)
+    assert!(bar_wanted(x11(false, false, true), false));
+    // it draws its own frame or asks for none (GTK header bar, a splash screen)
+    assert!(!bar_wanted(x11(true, false, true), false));
+    // menus and tooltips (override-redirect)
+    assert!(!bar_wanted(x11(false, true, true), false));
+    // a dock, toolbar, splash or the desktop
+    assert!(!bar_wanted(x11(false, false, false), false));
+    // a fullscreen X11 game
+    assert!(!bar_wanted(x11(false, false, true), true));
+    // Wayland windows as before
+    assert!(bar_wanted(BarAsk::Wayland { server: true }, false));
+    assert!(!bar_wanted(BarAsk::Wayland { server: false }, false));
+    assert!(!bar_wanted(BarAsk::Wayland { server: true }, true));
+}

@@ -6,8 +6,8 @@
 #     sbin/kestrel-init                session supervisor
 #     lib/libkestrel-root.so           root mode's preload; kestrel-gtk-theme.py, the theme's look for Kestrel's GTK 4 windows
 #     libexec/                         kestrel-launchd, kestrel-desktopd, kestrel-shell, kestrel-plasma, kestrel-gnome,
-#                                      kestrel-icon-cache, kestrel-postponed (the shorter install, kestrel-desktopd's speed_setup), kestrel-shortcuts,
-#                                      kestrel-switcher (the window switcher's helper),
+#                                      kestrel-gnome-modes (follows a rotation in the Shell run nested), kestrel-icon-cache, kestrel-postponed (the shorter install, kestrel-desktopd's speed_setup), kestrel-shortcuts,
+#                                      kestrel-switcher (the window switcher's helper), kestrel-desktop-bg (the XFCE desktop's start: xfdesktop on Wayland or on X11),
 #                                      kestrel-im, kestrel-xim, kestrel-notifyd, kestrel-nested-recv, kestrel-bwrap and kestrel-bwrap.py (Flatpak's bwrap),
 #                                      kestrel-install-apps (the Install apps window, guest/apps), kestrel-window-switcher (its options)
 #     bin/                             every program of guest/tools/bin (kestrel-app, kestrel-browser, kestrel-account), kestrel-open,
@@ -59,7 +59,7 @@ install -D -m 755 runtime/out/kestrel-init "$B/sbin/kestrel-init"
 install -D -m 755 runtime/out/libkestrel-root.so "$B/lib/libkestrel-root.so"
 # GNOME's devkit viewer without its 480x480 minimum size (kestrel-gnome preloads it)
 aarch64-linux-gnu-gcc -O2 -Wall -Werror -shared -fPIC -o "$B/lib/libkestrel-devkit-min.so" guest/gnome/kestrel-devkit-min.c -ldl
-for f in kestrel-launchd kestrel-desktopd kestrel-plasma kestrel-gnome kestrel-icon-cache kestrel-postponed kestrel-bwrap kestrel-shortcuts kestrel-switcher; do install -D -m 755 "guest/session/bin/$f" "$B/libexec/$f"; done
+for f in kestrel-launchd kestrel-desktopd kestrel-plasma kestrel-gnome kestrel-gnome-modes kestrel-icon-cache kestrel-postponed kestrel-bwrap kestrel-shortcuts kestrel-switcher kestrel-desktop-bg; do install -D -m 755 "guest/session/bin/$f" "$B/libexec/$f"; done
 install -D -m 644 guest/session/bin/kestrel-bwrap.py "$B/libexec/kestrel-bwrap.py"   # run by kestrel-bwrap (python3 -I)
 install -D -m 755 guest/shell/kestrel-shell "$B/libexec/kestrel-shell"
 install -D -m 755 runtime/out/kestrel-im "$B/libexec/kestrel-im"
@@ -76,8 +76,9 @@ for f in xfce4-keyboard-settings xfce4-mouse-settings; do install -D -m 755 gues
 if [ -d guest/tools/bin ]; then for f in guest/tools/bin/*; do install -D -m 755 "$f" "$B/bin/${f##*/}"; done; fi
 install -d "$B/services"
 install -m 644 guest/session/services/* "$B/services/"
-# what a system's own /etc/kestrel/services entry of the same name replaces (Fedora: swaybg draws
-# the wallpaper, its xfdesktop has no Wayland support); any other name there is added
+# what a system's own /etc/kestrel/services entry of the same name replaces: the desktop background (a person's own
+# 51-xfdesktop; the old Fedora image's swaybg-only copy is removed at the start by kestrel-desktop-bg --repair); any
+# other name there is added
 printf '%s\n' 51-xfdesktop > "$B/services/OVERRIDABLE"
 for e in guest/session/environment guest/session/environment.*; do install -D -m 644 "$e" "$B/etc/${e##*/}"; done
 echo kestrel > "$B/etc/desktop-user"

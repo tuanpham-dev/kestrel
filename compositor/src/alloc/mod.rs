@@ -11,7 +11,15 @@
 //! entry ([`Allocator::lookup`], by the dma-buf's `(st_dev, st_ino)`) and keeps them while a
 //! `wl_buffer` or an on-screen layer uses it. The backing memory is freed when the last reference
 //! goes. A buffer whose connection closed while nobody else held it goes to a small pool and is
-//! handed out again for a request of the same size and format within [`Limits::pool_ttl`].
+//! handed out again for a request of the same size and format within [`Limits::pool_ttl`], but
+//! not before [`Limits::pool_grace`]: the client's GPU may still have work queued on the buffer
+//! when it closes the connection (Turnip on KGSL attaches no fences, so nothing here can wait for
+//! it), and the next buffer of that size would share its memory. Rootless Xwayland keeps every
+//! pixmap in such a buffer: X11 programs drew one icon in place of another and windows and menus
+//! in pieces. Dropping a pooled buffer is always safe (the client's own dma-buf reference keeps the
+//! memory), so the pool's caps still release the oldest first. Buffers under
+//! [`Limits::pool_min_bytes`] (icons, small pixmaps) are not pooled: they are cheap to make, and
+//! a stream of them would push the large window buffers the pool is for out of it.
 //!
 //! One thread polls the listening socket and every connection.
 
@@ -75,6 +83,10 @@ pub struct Limits {
     pub pool_entries: usize,
     pub pool_bytes: u64,
     pub pool_ttl: Duration,
+    /// A returned buffer is not handed out again before this (see the module text).
+    pub pool_grace: Duration,
+    /// Smaller buffers are freed when returned, not pooled.
+    pub pool_min_bytes: u64,
 }
 
 impl Default for Limits {
@@ -87,6 +99,8 @@ impl Default for Limits {
             pool_entries: 8,
             pool_bytes: 256 << 20,
             pool_ttl: Duration::from_secs(3),
+            pool_grace: Duration::from_secs(1),
+            pool_min_bytes: 256 << 10,
         }
     }
 }
@@ -335,10 +349,10 @@ fn handle_request<K: Backing>(shared: &Shared<K>, s: &UnixStream, pid: i32, req:
             return refuse(libc::ENOMEM);
         }
     }
-    // reuse a pooled buffer of the same shape
+    // reuse a pooled buffer of the same shape whose grace is over
     let pooled = {
         let mut t = shared.table.lock().unwrap();
-        let i = t.pool.iter().position(|(_, e)| e.width == w && e.rows == rows && e.format == fmt);
+        let i = t.pool.iter().position(|(at, e)| at.elapsed() >= lim.pool_grace && e.width == w && e.rows == rows && e.format == fmt);
         i.and_then(|i| t.pool.remove(i)).map(|(_, e)| e)
     };
     let entry = match pooled {
@@ -384,10 +398,12 @@ fn close_conn<K: Backing>(shared: &Shared<K>, c: Conn) {
         }
     }
     let Some(entry) = t.by_key.remove(&key) else { return };
-    // pool it only if nobody else (a wl_buffer, a layer on screen) still uses it
-    if Arc::strong_count(&entry) == 1 && shared.limits.pool_entries > 0 && entry.size <= shared.limits.pool_bytes {
+    // pool it only if nobody else (a wl_buffer, a layer on screen) still uses it; over the caps
+    // the oldest go first (freeing is safe at any time, reuse only after the grace)
+    let lim = shared.limits;
+    if Arc::strong_count(&entry) == 1 && lim.pool_entries > 0 && entry.size >= lim.pool_min_bytes && entry.size <= lim.pool_bytes {
         t.pool.push_back((Instant::now(), entry));
-        while t.pool.len() > shared.limits.pool_entries || t.pool.iter().map(|(_, e)| e.size).sum::<u64>() > shared.limits.pool_bytes {
+        while t.pool.len() > lim.pool_entries || t.pool.iter().map(|(_, e)| e.size).sum::<u64>() > lim.pool_bytes {
             t.pool.pop_front();
         }
     }

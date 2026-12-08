@@ -46,6 +46,45 @@ fn keyboard_shows_for_a_text_field_and_types_into_it() {
     assert_eq!(srv.ime_events().last(), Some(&ImeEvent::Hide));
 }
 
+/// A field that reports its text twice for one update (cursor rectangle and text on separate commits) and none for another:
+/// each report reaches the host, in order, as it was made, so the host can match them to its updates by their text.
+#[test]
+fn every_report_of_the_fields_text_reaches_the_host_in_order() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let _t = c.map_toplevel(300, 200, 0x00ff0000);
+    let m: ZwpTextInputManagerV3 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let ti = m.get_text_input(&c.seat, &c.qh, ());
+    c.roundtrip();
+    ti.enable();
+    ti.set_surrounding_text("".into(), 0, 0);
+    ti.commit();
+    c.roundtrip();
+    let surrounding = |srv: &TestServer| -> Vec<(String, u32)> {
+        srv.ime_events().into_iter().filter_map(|e| match e {
+            ImeEvent::Surrounding { text, cursor, .. } => Some((text, cursor)),
+            _ => None,
+        }).collect()
+    };
+    let before = surrounding(&srv).len();
+    // update one: the keyboard composes "h"; the field answers with its text twice
+    srv.run(|k| k.ime_update(0, 0, Some("h".into()), None));
+    c.roundtrip();
+    ti.set_surrounding_text("h".into(), 1, 1);
+    ti.commit();
+    ti.set_surrounding_text("h".into(), 1, 1);
+    ti.set_cursor_rectangle(12, 20, 2, 16);
+    ti.commit();
+    // update two: no answer at all; then the field's own change
+    srv.run(|k| k.ime_update(0, 0, Some("e".into()), None));
+    c.roundtrip();
+    ti.set_surrounding_text("hello".into(), 5, 5);
+    ti.commit();
+    c.roundtrip();
+    let got = surrounding(&srv)[before..].to_vec();
+    assert_eq!(got, vec![("h".to_string(), 1), ("h".to_string(), 1), ("hello".to_string(), 5)]);
+}
+
 /// Text for an app without text-input is typed as keys through a temporary keymap, and the
 /// user's keymap comes back.
 #[test]
@@ -94,6 +133,36 @@ fn plain_text_uses_the_layouts_keys() {
     srv.run(|k| k.type_text("Ab"));
     c.roundtrip();
     assert_eq!(c.app.keys[keys..], [(42, true), (30, true), (30, false), (42, false), (48, true), (48, false)]);
+    assert_eq!(c.app.keymaps, maps, "no keymap change");
+}
+
+/// Forty letters typed in one burst, one call per letter and then all in one call, reach the app as
+/// forty presses and releases in the order they were typed: nothing lost, doubled or swapped, and no
+/// keymap change in between. (Delivery time is a device check; this guards the order.)
+#[test]
+fn forty_letters_in_one_burst_keep_their_order() {
+    // evdev codes of a to z on the US layout
+    let code = |ch: char| -> u32 {
+        const ROWS: [(&str, u32); 3] = [("qwertyuiop", 16), ("asdfghjkl", 30), ("zxcvbnm", 44)];
+        ROWS.iter().find_map(|(row, first)| row.find(ch).map(|i| first + i as u32)).unwrap()
+    };
+    let text: String = ('a'..='z').chain('a'..='n').collect();
+    assert_eq!(text.len(), 40);
+    let want: Vec<(u32, bool)> = text.chars().flat_map(|ch| [(code(ch), true), (code(ch), false)]).collect();
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let _t = c.map_toplevel(300, 200, 0x00ff0000);
+    c.roundtrip();
+    let (maps, keys) = (c.app.keymaps, c.app.keys.len());
+    for ch in text.chars() {
+        srv.run(move |k| k.type_text(&ch.to_string()));
+    }
+    c.roundtrip();
+    assert_eq!(c.app.keys[keys..], want[..], "one call per letter");
+    let keys = c.app.keys.len();
+    srv.run({ let t = text.clone(); move |k| k.type_text(&t) });
+    c.roundtrip();
+    assert_eq!(c.app.keys[keys..], want[..], "all in one call");
     assert_eq!(c.app.keymaps, maps, "no keymap change");
 }
 

@@ -41,20 +41,15 @@ class KeyCaptureService : AccessibilityService() {
         if (!capturable(event)) return false
         // a key queued before focus moved away is not taken
         if (android.os.SystemClock.uptimeMillis() - event.eventTime > STALE_MS) return false
-        if (!reserved(event)) return false
+        if (!KeyCapturePolicy.takes(focusedDex, event.keyCode, event.isAltPressed, event.isMetaPressed, mapped(event))) return false
         val taken = target.key(event) == true
         if (taken) claims.claim(id, true)
         return taken
     }
 
-    /** The shortcuts Android acts on before an app sees them. */
-    private fun reserved(e: KeyEvent): Boolean {
-        val code = e.keyCode
-        // Search and Language switch: Android keeps them unless a mapping is for them (the capture is handled before this)
-        if ((code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_LANGUAGE_SWITCH) && KeyMappings.has(app.kestrel.linux.desktop.KeyMap.evdev(e))) return true
-        if (code == KeyEvent.KEYCODE_META_LEFT || code == KeyEvent.KEYCODE_META_RIGHT || e.isMetaPressed) return true
-        return e.isAltPressed && (code == KeyEvent.KEYCODE_TAB || code == KeyEvent.KEYCODE_ESCAPE)
-    }
+    /** Search and Language switch: Android keeps them unless a mapping is for them (the capture is handled before this). */
+    private fun mapped(e: KeyEvent) =
+        (e.keyCode == KeyEvent.KEYCODE_SEARCH || e.keyCode == KeyEvent.KEYCODE_LANGUAGE_SWITCH) && KeyMappings.has(app.kestrel.linux.desktop.KeyMap.evdev(e))
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
@@ -88,8 +83,12 @@ class KeyCaptureService : AccessibilityService() {
             return e.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD) && e.device?.isVirtual == false
         }
 
-        fun focus(input: InputForwarder) { focused = input }
-        fun unfocus(input: InputForwarder) { if (focused === input) focused = null }
+        /** Whether the focused window's activity runs with Samsung DeX on (the service's own context may differ). */
+        @Volatile var focusedDex: Boolean? = null
+            private set
+
+        fun focus(input: InputForwarder, dex: Boolean) { focusedDex = dex; focused = input }
+        fun unfocus(input: InputForwarder) { if (focused === input) { focused = null; focusedDex = null } }
 
         /** Whether the user turned the service on in Android's accessibility settings. */
         fun enabled(ctx: android.content.Context): Boolean {
@@ -98,6 +97,27 @@ class KeyCaptureService : AccessibilityService() {
             return list.split(':').any { android.content.ComponentName.unflattenFromString(it) == me }
         }
     }
+}
+
+/** Which of the keys Android keeps for itself Kestrel takes. Plain Kotlin: unit-tested. */
+object KeyCapturePolicy {
+    /**
+     * Meta and its combinations, Alt+Tab and Alt+Esc, while a Kestrel window is in front. With Samsung DeX on,
+     * Alt+Tab stays DeX's own switcher (the Android windows are what it switches), so it is left alone.
+     */
+    fun reserved(keyCode: Int, alt: Boolean, meta: Boolean, dex: Boolean, mapped: Boolean = false): Boolean {
+        if (mapped) return true
+        if (keyCode == KeyEvent.KEYCODE_META_LEFT || keyCode == KeyEvent.KEYCODE_META_RIGHT || meta) return true
+        if (alt && keyCode == KeyEvent.KEYCODE_TAB) return !dex
+        return alt && keyCode == KeyEvent.KEYCODE_ESCAPE
+    }
+
+    /**
+     * Whether the service takes a fresh physical key: only with a Kestrel window in front, and only a reserved one.
+     * [focusDex] is that window's DeX state, null while no Kestrel window has the focus.
+     */
+    fun takes(focusDex: Boolean?, keyCode: Int, alt: Boolean, meta: Boolean, mapped: Boolean = false) =
+        focusDex != null && reserved(keyCode, alt, meta, focusDex, mapped)
 }
 
 /** Which (device, key) presses the service took, and whether each was also sent to Linux. Plain Kotlin: unit-tested. */

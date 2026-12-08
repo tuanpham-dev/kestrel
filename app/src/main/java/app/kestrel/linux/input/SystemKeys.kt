@@ -16,7 +16,13 @@ object SystemKeys {
 
     fun wanted(a: Activity) = a.getSharedPreferences("desktop", Activity.MODE_PRIVATE).getBoolean("system_keys", true)
 
-    fun apply(a: Activity) = request(a, wanted(a))
+    /**
+     * With Samsung DeX on ([dex], the focused window's own state, the same the capture service uses), the window does
+     * not ask: Alt+Tab is DeX's own switcher there (an asked-for key would reach the window and go on to Linux, and
+     * nothing would switch), so the keys stay the window manager's. The request cannot be made per key, so Meta
+     * shortcuts then reach Linux only through the capture service.
+     */
+    fun apply(a: Activity, dex: Boolean) = request(a, wanted(a) && !dex)
 
     fun request(a: Activity, on: Boolean) {
         try {

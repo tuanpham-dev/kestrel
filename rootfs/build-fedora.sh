@@ -123,10 +123,8 @@ cp -a "$DEBDIR/." "$R/"
   sed -i "/^LD_LIBRARY_PATH=\/opt\/kestrel/d; /^VK_DRIVER_FILES=/d; /^MESA_LOADER_DRIVER_OVERRIDE=/d; /^GALLIUM_DRIVER=/d; /^__GLX_VENDOR_LIBRARY_NAME=/d; /^__EGL_VENDOR_LIBRARY_FILENAMES=/d; /^KESTREL_ALLOC_SOCKET=/d" "$R/etc/kestrel/environment"
   printf "GALLIUM_DRIVER=llvmpipe\nLIBGL_ALWAYS_SOFTWARE=1\n" >> "$R/etc/kestrel/environment"
 }
-# Fedora builds xfdesktop without Wayland (it exits at once): the wallpaper comes from swaybg on
-# a layer-shell surface instead (no desktop icons); the XFCE set in desktop-sets.tsv installs swaybg
-printf "%s\n" "# Desktop background: Fedora'"'"'s xfdesktop has no Wayland support, so swaybg draws the wallpaper" "desktop=xfce" \
-  "exec=exec swaybg -m fill -i /usr/share/backgrounds/xfce/xfce-shapes.svg" > "$R/etc/kestrel/services/51-xfdesktop"
+# Fedora builds xfdesktop without Wayland: the bundle's 51-xfdesktop (kestrel-desktop-bg) runs it on
+# Kestrel's X server; swaybg, which the XFCE set in desktop-sets.tsv installs, is its fallback
 # rtkit cannot run here; its D-Bus activation made xdg-desktop-portal (and every GTK app asking
 # it) wait 25 s per call. A service file earlier in the bus'"'"'s search path fails it at once.
 mkdir -p "$R/usr/local/share/dbus-1/system-services"

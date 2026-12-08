@@ -11,6 +11,9 @@
 # The GTK file is /run/kestrel/config/gtk-{3,4}.0/settings.ini (first in XDG_CONFIG_DIRS).
 #
 #   !theme dark|light       GTK theme follows Android's dark mode
+#   !icons                  the desktop's icon theme changed: the settings file is written again,
+#                           for X11 GTK apps started from now on (they read the theme only there;
+#                           the session's watcher below sends it on an XFCE change)
 #
 # Touch-friendly controls, sent by the app at every session start:
 #   !touch on|off           wide scrollbars, larger header-bar buttons, no overlay scrolling and
@@ -102,6 +105,23 @@ decorations() {
     gtk_settings
     echo "decorations: $1" >&2
 }
+# XFCE's icon theme names one that is not installed (Debian's system default is Tango, which
+# Debian's XFCE does not install: the menu's categories have no icons): the installed default
+# (elementary-xfce, its dark variant in dark mode, else Adwaita) is set as XFCE's setting and as
+# GSettings'. A theme that is installed, whoever chose it, stays. ICON_DIRS: where themes are.
+icon_theme_repair() {
+    dirs=${ICON_DIRS:-"$HOME/.local/share/icons $HOME/.icons /usr/local/share/icons /usr/share/icons"}
+    cur=$(xfconf-query -c xsettings -p /Net/IconThemeName 2>/dev/null) || return 0
+    has() { for d in $dirs; do [ -d "$d/$1" ] && return 0; done; return 1; }
+    [ -n "$cur" ] && has "$cur" && return 0
+    new=
+    if [ "$dark" = 1 ] && has elementary-xfce-dark; then new=elementary-xfce-dark; fi
+    [ -n "$new" ] || for t in elementary-xfce Adwaita; do has "$t" && { new=$t; break; }; done
+    [ -n "$new" ] || return 0
+    xfconf-query -c xsettings -p /Net/IconThemeName -n -t string -s "$new" 2>/dev/null
+    gsettings set org.gnome.desktop.interface icon-theme "$new" 2>/dev/null
+    echo "icon theme: $cur not installed, $new set" >&2
+}
 # Android's dark mode
 theme() {
     case "$1" in dark) dark=1 ;; light) dark=0 ;; *) return ;; esac
@@ -128,6 +148,7 @@ theme() {
     if { [ -n "$mine" ] && [ "$was" = "$mine" ]; } || { [ -z "$mine" ] && [ "$was" != prefer-light ]; }; then
         gsettings set org.gnome.desktop.interface color-scheme "$cs" 2>/dev/null && echo "$cs" > "$XDG_RUNTIME_DIR/kestrel-color-scheme"
     fi
+    [ "$XDG_CURRENT_DESKTOP" = XFCE ] && icon_theme_repair
     gtk_settings
     # the portal's color-scheme (kestrel-notifyd --portal watches it)
     echo "$1" > /run/kestrel/theme
@@ -177,10 +198,16 @@ nested_env() {
         sleep 1
     done
     [ -n "$found" ] || { echo "no $KESTREL_NESTED_SHELL: not started" >&2; return 1; }
-    for v in WAYLAND_DISPLAY DISPLAY; do
+    for v in WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS; do
         if [ -n "$src" ]; then val=$(sed -n "s/^$v=//p" "$src" | head -1)
         else val=$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$v=//p" | head -1); fi
-        case "$val" in ''|*[!A-Za-z0-9:._-]*) ;; *) export "$v=$val" ;; esac
+        # a path may hold '/', a bus address also '=' and ','
+        case $v in
+            XAUTHORITY) case "$val" in /*[!A-Za-z0-9:._/-]*) val= ;; /*) ;; *) val= ;; esac ;;
+            DBUS_SESSION_BUS_ADDRESS) case "$val" in *[!A-Za-z0-9:._/=,-]*) val= ;; esac ;;
+            *) case "$val" in *[!A-Za-z0-9:._-]*) val= ;; esac ;;
+        esac
+        [ -n "$val" ] && export "$v=$val"
     done
     return 0
 }
@@ -188,10 +215,15 @@ nested_env() {
 # their own next to Kestrel's bar (XFCE's one-window desktop: the compositor draws it, deco.rs). With
 # "Use system title bar and borders" on they ask for server-side decorations and draw none. Set where the
 # profile has no choice yet (a later choice in chrome://settings/appearance stays), also before the
-# browser first starts.
-if [ "$XDG_CURRENT_DESKTOP" = XFCE ]; then
-    [ -x /opt/kestrel/tools/bin/kestrel-chrome-prefs ] && /opt/kestrel/tools/bin/kestrel-chrome-prefs || true
-fi
+# browser first starts. Also before every start of such a browser from here: one installed (or whose profile
+# was made) after the session began has not had its choice set yet.
+chrome_prefs_bin=/opt/kestrel/tools/bin/kestrel-chrome-prefs
+chrome_prefs() { # [COMMAND]: with a command, only one that starts a Chrome or Chromium
+    [ "$XDG_CURRENT_DESKTOP" = XFCE ] || return 0
+    case "${1-chrom}" in *chrom*) ;; *) return 0 ;; esac
+    [ -x "$chrome_prefs_bin" ] && "$chrome_prefs_bin" || true
+}
+chrome_prefs
 # XFCE's panel waits for the GTK file (its menu icons): write it before the first control line comes
 # (the app sends its mode once, so a launchd restart takes the last one it sent back up)
 if [ "$XDG_CURRENT_DESKTOP" = XFCE ]; then
@@ -426,7 +458,12 @@ cursor_watch() {
                 [ "$n" != "$m" ] && { m=$n; echo changed; }
             done ;;
         *) gsettings monitor org.gnome.desktop.interface 2>/dev/null ;;
-    esac | while IFS= read -r _; do cursor_report; done
+    esac | while IFS= read -r l; do
+        cursor_report
+        # XFCE's icon theme changed (Appearance): X11 GTK apps read it from the GTK settings file
+        # only, so it is written again (by the launcher's own shell, which holds the settings)
+        case "$l" in *"/Net/IconThemeName"*) [ -p "$XDG_RUNTIME_DIR/launch" ] && printf '!icons\n' > "$XDG_RUNTIME_DIR/launch" ;; esac
+    done
 }
 CURSOR_EOF
 )
@@ -447,6 +484,7 @@ while IFS= read -r id <&3; do
         '!media pause'|'!media play') media "${id#!media }"; continue ;;
         '!touch on'|'!touch off') touch_friendly "${id#!touch }"; continue ;;
         '!theme dark'|'!theme light') theme "${id#!theme }"; continue ;;
+        '!icons') gtk_settings; echo "icons: settings written" >&2; continue ;;
         '!hook '*) hook "${id#!hook }"; continue ;;
         ''|.*|*/*|*[!A-Za-z0-9._+-]*) echo "refused: $id" >&2; continue ;;
     esac
@@ -475,6 +513,7 @@ while IFS= read -r id <&3; do
     # a full desktop (KDE Plasma, GNOME) runs its own compositor nested in Kestrel's: apps go
     # to it, with the Wayland socket and X display its shell got
     nested_env || continue
+    chrome_prefs "$cmd"
     # double fork: the app is reparented to kestrel-init, which reaps it
     ( [ -n "$lang" ] && export LANG="$lang"; setsid sh -c "exec $cmd" </dev/null >/dev/null 2>&1 & )
 done

@@ -18,7 +18,8 @@ import app.kestrel.linux.ui.Theme
  * The quick-menu handle of an app window: the desktop window's handle
  * (`DesktopActivity.addMenuHandle`, same size and colours) at the right edge of [host], the window's frame. A finger
  * tap calls [onTap]; a finger drag moves it up or down and the place (a fraction of the height, the pref
- * `window_handle_y`) is shared by every app window. A primary-button mouse click on the visible bar is a tap too;
+ * `window_handle_y`) is shared by every app window. A primary-button mouse click on the visible bar is a tap too
+ * (not with [mouseTaps] off, the desktop window's: its right edge is a maximized app's scrollbar);
  * every other mouse event, and every pen event, goes on to the Linux picture under it.
  *
  * It lives in [host] (not in the picture's frame), so a picture lifted or zoomed for a keyboard does not carry it,
@@ -29,6 +30,12 @@ class MenuHandle(
     private val activity: Activity,
     private val host: FrameLayout,
     private val view: KestrelView,
+    /** The "desktop" pref that holds the place: a fraction of [host]'s height. */
+    private val prefKey: String = PREF,
+    /** The desktop window's own look (thin line outline in the theme's line colour) instead of the app windows' two-tone bar. */
+    private val desktopLook: Boolean = false,
+    /** Whether a primary-button mouse click on the bar is a tap; off, every mouse event goes on to the Linux picture (the desktop window's). */
+    private val mouseTaps: Boolean = true,
     private val onTap: () -> Unit,
 ) {
     private val d = activity.resources.displayMetrics.density
@@ -47,7 +54,7 @@ class MenuHandle(
     private var mouseDown = false
 
     private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { if (!dragging) place() }
-    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key -> if (key == PREF && !dragging) host.post { place() } }
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key -> if (key == prefKey && !dragging) host.post { place() } }
 
     init {
         host.addView(handle, lp)
@@ -55,7 +62,7 @@ class MenuHandle(
         // a mouse's button press and release come as generic events: on the bar they are the handle's too, so Linux
         // never sees half a click (hover still goes on to Linux)
         handle.setOnGenericMotionListener { _, e ->
-            e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE &&
+            mouseTaps && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE &&
                 (e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || e.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE) &&
                 (mouseDown || (e.actionButton == MotionEvent.BUTTON_PRIMARY && onBar(e)))
         }
@@ -85,6 +92,12 @@ class MenuHandle(
         if (lp.rightMargin != m) { lp.rightMargin = m; handle.layoutParams = lp }
     }
 
+    /** The touch area, for the window's diagnostics. */
+    val touchArea: View get() = handle
+
+    /** Slides the handle sideways ([dx] px; 0 puts it back), as the desktop's menu does while it is open. */
+    fun slide(dx: Float) { handle.translationX = dx }
+
     /** The theme changed: the bar is drawn again. */
     fun retheme(t: Theme.Tokens) { bar.background = shape(t) }
 
@@ -108,7 +121,7 @@ class MenuHandle(
     private fun place() {
         val full = host.height - lp.height
         if (full <= 0) return
-        val top = (prefs.getFloat(PREF, 0.5f).coerceIn(0f, 1f) * full).toInt().coerceAtMost(lowest())
+        val top = (prefs.getFloat(prefKey, 0.5f).coerceIn(0f, 1f) * full).toInt().coerceAtMost(lowest())
         // only when it changes (setting the same layout again would loop layout passes)
         if (top != lp.topMargin) { lp.topMargin = top; handle.layoutParams = lp }
     }
@@ -118,7 +131,7 @@ class MenuHandle(
 
     private fun touch(e: MotionEvent): Boolean {
         val tool = e.getToolType(0)
-        if (tool == MotionEvent.TOOL_TYPE_MOUSE) return mouse(e)
+        if (tool == MotionEvent.TOOL_TYPE_MOUSE) return mouseTaps && mouse(e)
         // a finger's handle; a pen reaches Linux under it
         if (tool != MotionEvent.TOOL_TYPE_FINGER) return false
         when (e.actionMasked) {
@@ -135,7 +148,7 @@ class MenuHandle(
                 dragging = false
                 val tick = finger.up()
                 if (finger.dragging) {
-                    prefs.edit().putFloat(PREF, lp.topMargin.toFloat() / (host.height - lp.height).coerceAtLeast(1)).apply()
+                    prefs.edit().putFloat(prefKey, lp.topMargin.toFloat() / (host.height - lp.height).coerceAtLeast(1)).apply()
                 } else {
                     tick?.let { Haptics.tick(handle, it) }
                     onTap()
@@ -169,6 +182,7 @@ class MenuHandle(
         val r = 3 * d
         cornerRadii = floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
         setColor(t.handle)
+        if (desktopLook) { setStroke(d.toInt(), t.line2); return@apply }
         setStroke(Math.round(1.5f * d).coerceAtLeast(1), if (t.dark) OUTLINE_ON_DARK else OUTLINE_ON_LIGHT)
     }
 

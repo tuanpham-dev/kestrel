@@ -24,6 +24,13 @@ class TypedCompositionTest {
         assertEquals(emptyList<String>(), log)
     }
 
+    @Test fun aWordComposedLetterByLetterThenCommittedWithTheSpaceTypesItOnce() {
+        for (w in listOf("h", "he", "hel", "hell", "hello")) c.retype(w)
+        // the keyboard ends the word and commits " " (or commits "hello " in one)
+        c.retype("hello "); c.composing = ""
+        assertEquals(listOf("T:h", "T:e", "T:l", "T:l", "T:o", "T: "), log)
+    }
+
     @Test fun nothingIsPrependedAfterEnter() {
         c.retype("hello")
         c.composing = "" // Enter: the composition is final

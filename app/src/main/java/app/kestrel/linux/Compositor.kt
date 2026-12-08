@@ -399,21 +399,21 @@ object Compositor {
     /** The per-app touch choices: lines `<app id>\t<kestrel|plain>`; replaces the compositor's map. */
     fun setTouchChoices(text: String) = nativeSetTouchChoices(text)
 
-    /** Desktops that keep every app inside the desktop window (Windows does not apply). */
-    fun oneWindowDesktop(ctx: android.content.Context) = nestedDesktop(ctx) || touchDesktop(ctx)
+    /**
+     * Desktops that keep every app inside the desktop window (Windows does not apply): KDE Plasma and GNOME, whose
+     * own compositor runs nested. The Touch shell is not one: in app windows (DeX) each of its apps gets its own.
+     */
+    fun oneWindowDesktop(ctx: android.content.Context) = nestedDesktop(ctx)
 
     /**
      * Whether Linux apps should get their own Android windows: the setting, or Samsung DeX.
      * Never with a nested desktop: its own compositor arranges the windows inside one.
      */
     fun perAppWanted(ctx: android.content.Context): Boolean {
-        if (oneWindowDesktop(ctx)) return false
-        val mode = app.kestrel.linux.session.Systems.of(ctx).get(app.kestrel.linux.session.Paths(ctx).system)?.windows
-        return when (mode) {
-            "apps" -> true
-            "one" -> false
-            else -> isDex(ctx)
-        }
+        val paths = app.kestrel.linux.session.Paths(ctx)
+        val desktop = sessionDesktop ?: desktopChoice(ctx, paths.system)
+        val mode = app.kestrel.linux.session.Systems.of(ctx).get(paths.system)?.windows
+        return app.kestrel.linux.session.Systems.appWindows(desktop, mode, isDex(ctx))
     }
 
     /** Samsung DeX (desktop mode) is on; the field exists only on Samsung builds. */

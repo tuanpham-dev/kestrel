@@ -56,6 +56,13 @@ object WindowPlaces {
 
         fun get(system: String, appId: String): Place? = if (appId.isEmpty()) null else load(system)[appId]
 
+        fun remove(system: String, appId: String): Boolean {
+            val m = load(system)
+            if (m.remove(appId) == null) return false
+            store.write(system, Systems.Json.write(m.mapValues { (_, p) -> mapOf("max" to p.max, "x" to p.x, "y" to p.y, "w" to p.w, "h" to p.h) }))
+            return true
+        }
+
         /** Remembers [place] for [appId]; nothing for an empty app id. True when something changed. */
         fun put(system: String, appId: String, place: Place): Boolean {
             if (appId.isEmpty() || place.w <= 0 || place.h <= 0) return false
@@ -66,6 +73,33 @@ object WindowPlaces {
             return true
         }
     }
+
+    /**
+     * What a window that just opened is to its program: [main] (its place is remembered and restored), or a child of
+     * window [over] (centred over it; 0: none, a dialog alone) whose place is neither used nor remembered.
+     */
+    data class Role(val main: Boolean, val over: Int, val fixed: Boolean = false)
+
+    /**
+     * The role of a window opening with [parent] (a window id, negative when modal; 0: none) that is a [dialog] by its
+     * client's hints (modal, a dialog type) or only [fixed] in size, when the program has a main window [owner] open
+     * (null: none). A window with a parent is its child. One without a parent that is a dialog is the child of the
+     * program's main window, as GTK 3's Preferences windows that set no parent need, and when the program has no main
+     * window yet it is no main window either. A fixed size alone makes a window a dialog only when its program has a
+     * main window open: else it is a main window (a game's or a tool's own fixed window), its place kept apart from the
+     * program's resizable window's ([placeKey]), so Mousepad's "restore the session?" before its editor does not give
+     * the editor its size.
+     */
+    fun roleOf(parent: Int, dialog: Boolean, fixed: Boolean, owner: Int?): Role = when {
+        parent != 0 -> Role(false, kotlin.math.abs(parent))
+        dialog -> Role(false, owner ?: 0)
+        fixed && owner != null -> Role(false, owner)
+        fixed -> Role(true, 0, fixed = true)
+        else -> Role(true, 0)
+    }
+
+    /** The key a main window's place is kept under: a [fixed]-size window's apart from its program's resizable one. */
+    fun placeKey(appId: String, fixed: Boolean): String = if (fixed && appId.isNotEmpty()) "$appId#fixed" else appId
 
     /**
      * [place] fitted to [screen]: shrunk to the screen's size if larger, then moved so it lies fully inside it.
@@ -121,4 +155,5 @@ object WindowPlaces {
 
     fun get(ctx: Context, system: String, appId: String) = Book(Prefs(ctx)).get(system, appId)
     fun put(ctx: Context, system: String, appId: String, place: Place) = Book(Prefs(ctx)).put(system, appId, place)
+    fun remove(ctx: Context, system: String, appId: String) = Book(Prefs(ctx)).remove(system, appId)
 }

@@ -115,12 +115,13 @@ fn rejects_bad_requests() {
 #[test]
 fn closed_buffer_is_pooled_and_reused() {
     let p = sock("c");
-    let a = Allocator::start(&p, Memfd, Limits::default()).unwrap();
+    let a = Allocator::start(&p, Memfd, Limits { pool_grace: Duration::from_millis(100), ..Limits::default() }).unwrap();
     let r = alloc(&p, 640, 480);
     let key = key_of(r.fd.as_ref().unwrap().as_fd());
     drop(r);
     wait_until(|| a.stats().live == 0);
     assert_eq!(a.stats().pooled, 1);
+    std::thread::sleep(Duration::from_millis(150));
     let r2 = alloc(&p, 640, 480);
     assert_eq!(key_of(r2.fd.as_ref().unwrap().as_fd()), key, "same buffer handed out again");
     assert_eq!(a.stats().reused_total, 1);
@@ -161,7 +162,8 @@ fn per_client_limit() {
 #[test]
 fn thousand_cycles_do_not_leak() {
     let p = sock("f");
-    let a = Allocator::start(&p, Memfd, Limits::default()).unwrap();
+    // no grace, so the pool is exercised as fast as the requests come
+    let a = Allocator::start(&p, Memfd, Limits { pool_grace: Duration::ZERO, pool_min_bytes: 0, ..Limits::default() }).unwrap();
     let fds_before = open_fds();
     for i in 0..1000u32 {
         // varying sizes defeat the pool most of the time; every 4th repeats a size
@@ -193,4 +195,118 @@ fn garbage_after_partial_request_is_refused() {
     std::io::Read::read_exact(&mut s, &mut b).unwrap();
     let status = i32::from_le_bytes(b[0..4].try_into().unwrap());
     assert!(status == -libc::EPROTO, "{status}");
+}
+
+/// Rootless Xwayland frees a pixmap's buffer while its last draws may still be queued on the GPU
+/// (no fences on KGSL): the same memory must not go to the next request of that size at once.
+#[test]
+fn freed_buffer_is_not_handed_out_again_within_the_grace() {
+    let p = sock("h");
+    // small buffers are pooled here so the grace is what keeps them apart
+    let a = Allocator::start(&p, Memfd, Limits { pool_min_bytes: 0, ..Limits::default() }).unwrap();
+    assert!(Limits::default().pool_grace >= Duration::from_millis(500));
+    let mut keys = Vec::new();
+    let mut keep = Vec::new();
+    // an icon-sized buffer freed and asked for again, ten times in a row
+    for _ in 0..10 {
+        let r = alloc(&p, 16, 24);
+        assert_eq!(r.status, 0);
+        let key = key_of(r.fd.as_ref().unwrap().as_fd()).unwrap();
+        assert!(!keys.contains(&key), "a buffer freed within the grace was handed out again");
+        keys.push(key);
+        // the client keeps its dma-buf (its GPU import) after closing the connection
+        let Reply { fd, _conn, .. } = r;
+        drop(_conn);
+        keep.push(fd);
+        let live = keys.len();
+        wait_until(|| a.stats().live == 0 && a.stats().pooled >= live.min(8));
+    }
+    assert_eq!(a.stats().reused_total, 0);
+}
+
+#[test]
+fn freed_buffer_is_reused_after_the_grace() {
+    let p = sock("i");
+    let a = Allocator::start(&p, Memfd, Limits { pool_grace: Duration::from_millis(200), pool_min_bytes: 0, ..Limits::default() }).unwrap();
+    let r = alloc(&p, 32, 32);
+    let key = key_of(r.fd.as_ref().unwrap().as_fd());
+    drop(r);
+    wait_until(|| a.stats().live == 0 && a.stats().pooled == 1);
+    let early = alloc(&p, 32, 32);
+    assert_ne!(key_of(early.fd.as_ref().unwrap().as_fd()), key, "within the grace");
+    std::thread::sleep(Duration::from_millis(250));
+    let late = alloc(&p, 32, 32);
+    assert_eq!(key_of(late.fd.as_ref().unwrap().as_fd()), key, "after the grace");
+    assert_eq!(a.stats().reused_total, 1);
+}
+
+/// Buffers held for their grace are bounded: over the pool's caps the oldest are released first.
+#[test]
+fn held_buffers_are_capped_oldest_first() {
+    let p = sock("j");
+    let a = Allocator::start(&p, Memfd, Limits { pool_entries: 3, pool_grace: Duration::from_millis(200), pool_min_bytes: 0, ..Limits::default() }).unwrap();
+    let fds_before = open_fds();
+    let mut keys = Vec::new();
+    for w in [40u32, 41, 42, 43, 44] {
+        let r = alloc(&p, w, 40);
+        keys.push(key_of(r.fd.as_ref().unwrap().as_fd()));
+        drop(r);
+        wait_until(|| a.stats().live == 0);
+    }
+    let s = a.stats();
+    assert_eq!(s.pooled, 3, "{s:?}");
+    wait_until(|| open_fds() <= fds_before + 3);
+    std::thread::sleep(Duration::from_millis(250));
+    // the oldest (40, 41) were released; the newest (44) is still there
+    let old = alloc(&p, 40, 40);
+    assert_ne!(key_of(old.fd.as_ref().unwrap().as_fd()), keys[0]);
+    let new = alloc(&p, 44, 40);
+    assert_eq!(key_of(new.fd.as_ref().unwrap().as_fd()), keys[4]);
+}
+
+/// Icon-sized buffers are freed when returned: a stream of them must not push the large window
+/// buffers out of the pool.
+#[test]
+fn small_buffers_are_not_pooled_and_do_not_push_large_ones_out() {
+    let p = sock("k");
+    let a = Allocator::start(&p, Memfd, Limits { pool_grace: Duration::from_millis(50), ..Limits::default() }).unwrap();
+    let big = alloc(&p, 1280, 800);
+    let key = key_of(big.fd.as_ref().unwrap().as_fd());
+    drop(big);
+    wait_until(|| a.stats().live == 0 && a.stats().pooled == 1);
+    for _ in 0..40 {
+        let r = alloc(&p, 16, 16);
+        assert_eq!(r.status, 0);
+        drop(r);
+    }
+    wait_until(|| a.stats().live == 0);
+    assert_eq!(a.stats().pooled, 1, "{:?}", a.stats());
+    std::thread::sleep(Duration::from_millis(80));
+    let again = alloc(&p, 1280, 800);
+    assert_eq!(key_of(again.fd.as_ref().unwrap().as_fd()), key, "the large buffer is still pooled");
+}
+
+/// A client at its buffer cap that keeps freeing and asking (Xwayland's icons and pixmaps) is
+/// never refused with the shipped grace: returned buffers stop counting against the client at once.
+#[test]
+fn churn_at_the_client_cap_is_not_refused_with_the_shipped_grace() {
+    let p = sock("l");
+    let lim = Limits { max_buffers_per_client: 32, ..Limits::default() };
+    assert_eq!(lim.pool_grace, Limits::default().pool_grace);
+    let a = Allocator::start(&p, Memfd, lim).unwrap();
+    let fds_before = open_fds();
+    // the cap less two: one for the buffer in flight, one for a close the service has not read yet
+    let held: Vec<_> = (0..30).map(|_| alloc(&p, 64, 64)).collect();
+    assert!(held.iter().all(|r| r.status == 0));
+    for i in 0..1000u32 {
+        let w = if i % 2 == 0 { 16 } else { 600 };
+        let r = alloc(&p, w, w);
+        assert_eq!(r.status, 0, "refused at cycle {i}: {:?}", a.stats());
+        drop(r);
+    }
+    assert_eq!(a.stats().refused_total, 0);
+    drop(held);
+    wait_until(|| a.stats().live == 0);
+    assert!(a.stats().pooled <= Limits::default().pool_entries);
+    wait_until(|| open_fds() <= fds_before + Limits::default().pool_entries);
 }

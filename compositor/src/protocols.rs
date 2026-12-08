@@ -122,15 +122,7 @@ impl XdgActivationHandler for Kestrel {
                 self.raise(&surface);
                 self.focus(Some(&surface));
                 // its own Android window comes to the front
-                let id = self.windows[i].id;
-                // at most once a second per window: a client minting its own tokens cannot keep
-                // reordering Android's tasks
-                let now = std::time::Instant::now();
-                let recent = self.last_activate.get(&id).map(|t| now.duration_since(*t).as_millis() < 1000).unwrap_or(false);
-                if self.per_app && self.opened.contains(&id) && !recent {
-                    self.last_activate.insert(id, now);
-                    self.with_backend(|b| b.window_event(crate::backend::WindowEvent::Activate { id }));
-                }
+                self.app_window_to_front(i, "xdg-activation");
             }
         }
     }
@@ -272,6 +264,7 @@ impl Kestrel {
             let icon = icon.map(std::sync::Arc::new);
             if self.windows[i].own_icon != icon {
                 self.windows[i].own_icon = icon;
+                self.own_icon_changed(i);
                 self.mark_dirty();
             }
         }

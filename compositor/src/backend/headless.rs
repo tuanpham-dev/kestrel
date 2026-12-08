@@ -55,6 +55,12 @@ impl Headless {
         let record = Arc::new(Mutex::new(Record::default()));
         (Headless { size: (width, height), refresh: 60_000, record: record.clone(), shown: Vec::new() }, record)
     }
+
+    /// Tests: the display's size changes (the Activity's window rotated or resized). Through
+    /// `Kestrel::with_backend`, which makes the output follow.
+    pub fn set_size(&mut self, width: i32, height: i32) {
+        self.size = (width, height);
+    }
 }
 
 impl Backend for Headless {

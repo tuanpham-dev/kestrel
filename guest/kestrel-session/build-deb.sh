@@ -31,6 +31,7 @@ install -D -m 755 guest/session/bin/kestrel-icon-cache "$S/usr/libexec/kestrel/k
 install -D -m 755 guest/session/bin/kestrel-postponed "$S/usr/libexec/kestrel/kestrel-postponed"
 install -D -m 755 guest/session/bin/kestrel-shortcuts "$S/usr/libexec/kestrel/kestrel-shortcuts"
 install -D -m 755 guest/session/bin/kestrel-switcher "$S/usr/libexec/kestrel/kestrel-switcher"
+install -D -m 755 guest/session/bin/kestrel-desktop-bg "$S/usr/libexec/kestrel/kestrel-desktop-bg"
 # the window switcher's options in XFCE's Settings
 install -D -m 755 guest/apps/kestrel-window-switcher "$S/usr/libexec/kestrel/kestrel-window-switcher"
 sed 's#^Exec=/opt/kestrel/tools/libexec/#Exec=/usr/libexec/kestrel/#' guest/apps/app.kestrel.WindowSwitcher.desktop > "$S/ws.desktop"
@@ -66,6 +67,7 @@ install -D -m 755 guest/units/journalctl "$S/usr/bin/journalctl"
 ln -s libkestrel-root.so "$S/usr/lib/aarch64-linux-gnu/kestrel/libkestrel-drm.so"
 install -D -m 755 guest/session/bin/kestrel-plasma "$S/usr/libexec/kestrel/kestrel-plasma"
 install -D -m 755 guest/session/bin/kestrel-gnome "$S/usr/libexec/kestrel/kestrel-gnome"
+install -D -m 755 guest/session/bin/kestrel-gnome-modes "$S/usr/libexec/kestrel/kestrel-gnome-modes"
 # the touch shell (its GTK 4 layer-shell libraries come with the "touch" desktop)
 install -D -m 755 guest/shell/kestrel-shell "$S/usr/libexec/kestrel/kestrel-shell"
 install -D -m 644 guest/session/chromium/kestrel-wayland "$S/etc/chromium.d/kestrel-wayland"

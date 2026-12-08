@@ -102,6 +102,13 @@ impl TestServer {
         self.record.lock().unwrap().cursor_images.clone()
     }
 
+    /// The headless display changes size (the Activity's window rotated or resized); the output follows.
+    pub fn set_size(&self, width: i32, height: i32) {
+        self.run(move |k| {
+            k.with_backend(|b| b.as_any().downcast_mut::<Headless>().expect("headless backend").set_size(width, height));
+        });
+    }
+
     pub fn last_scene(&self) -> Scene {
         self.record.lock().unwrap().scenes.last().cloned().unwrap_or_default()
     }
@@ -163,6 +170,8 @@ pub struct App {
     pub text_input_events: Vec<String>,
     /// wl_output modes announced: width, height, refresh (mHz).
     pub output_modes: Vec<(i32, i32, i32)>,
+    /// wl_output.mode flags (current 1, preferred 2), one per `output_modes` entry.
+    pub output_mode_flags: Vec<u32>,
     /// wl_output.done events received: the wl_output's protocol id each time.
     pub output_dones: Vec<u32>,
     /// zxdg_output_v1 logical sizes announced.
@@ -480,7 +489,10 @@ wayland_client::delegate_noop!(App: ignore wl_seat::WlSeat);
 impl Dispatch<wl_output::WlOutput, ()> for App {
     fn event(app: &mut Self, o: &wl_output::WlOutput, e: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
-            wl_output::Event::Mode { width, height, refresh, .. } => app.output_modes.push((width, height, refresh)),
+            wl_output::Event::Mode { flags, width, height, refresh } => {
+                app.output_modes.push((width, height, refresh));
+                app.output_mode_flags.push(flags.into());
+            }
             wl_output::Event::Done => app.output_dones.push(o.id().protocol_id()),
             _ => {}
         }

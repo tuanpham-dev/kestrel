@@ -12,6 +12,9 @@
 #     one in front marked, a close control on each card and Close all
 #   - an app in front fills the area between the bars; on a phone, with Android's keyboard up, the
 #     bottom bar folds into the status bar (the app keeps its height)
+#   - in app windows (Samsung DeX) each app is an Android window of its own: the shell's window stays
+#     Home (its bars, the launcher, Apps to bring an app's window to the front); /run/kestrel/decorations
+#     reads "per-app" then (kestrel-launchd writes it when Kestrel switches the window mode)
 #
 # Looks: Kestrel (XFCE), Breeze (KDE Plasma), Adwaita (GNOME) from KESTREL_SHELL_LOOK = kestrel|kde|gnome,
 # light or dark from KESTREL_THEME, the system's name from KESTREL_SYSTEM_NAME. The Android side
@@ -91,8 +94,28 @@ class EdgeSwipe:
         return "home" if ours and -dy >= HOME_PX else None
 
 
+ST_MAXIMIZED, ST_MINIMIZED, ST_ACTIVATED, ST_FULLSCREEN = 0, 1, 2, 3  # wlr-foreign-toplevel states
+
+
+def app_windows_on(text):
+    """Whether Kestrel gives each app its own Android window (DeX), from /run/kestrel/decorations."""
+    return text.strip() == "per-app"
+
+
+def front_of(tops, app_windows):
+    """The app the shell shows between its bars: the activated one, not minimised and announced in full. None in app
+    windows: each app is then in an Android window of its own, and the shell's window is Home."""
+    if app_windows:
+        return None
+    for t in tops:
+        if ST_ACTIVATED in t.states and ST_MINIMIZED not in t.states and not getattr(t, "new", False):
+            return t
+    return None
+
+
 def selftest():
-    """The edge swipe without a screen: 150 px is Home, 80 px and a rest is Apps, 30 px is nothing."""
+    """The edge swipe without a screen: 150 px is Home, 80 px and a rest is Apps, 30 px is nothing. Which app is in
+    front, in one window and in app windows."""
     s = EdgeSwipe()
     s.begin()
     for i, dy in enumerate((-20, -50, -90, -130, -150)):  # a quick swipe: never rests
@@ -125,6 +148,15 @@ def selftest():
     assert s.update(-150, 0) == [] and s.end(-150, 10) is None, "the keyboard is up: nothing"
     s.begin()
     assert s.end(-72, 10) == "home" and s.end(-71, 10) is None
+
+    class T:
+        def __init__(self, states, new=False):
+            self.states, self.new = set(states), new
+    a, b, c = T({ST_MAXIMIZED}), T({ST_ACTIVATED, ST_MAXIMIZED}), T({ST_ACTIVATED}, new=True)
+    assert front_of([a, b, c], False) is b, "the activated app is in front"
+    assert front_of([a, T({ST_ACTIVATED, ST_MINIMIZED}), c], False) is None, "a minimised or half-announced one is not"
+    assert front_of([a, b], True) is None, "app windows: none, the shell's window is Home"
+    assert app_windows_on("per-app\n") and not app_windows_on("desktop\n") and not app_windows_on("")
     print("kestrel-shell: selftest ok")
 
 
@@ -342,9 +374,6 @@ def glyph(name, size, color, width=2):
 
 # ---- wlr-foreign-toplevel and wlr-screencopy over the Wayland wire protocol ----------------------
 
-ST_MAXIMIZED, ST_MINIMIZED, ST_ACTIVATED, ST_FULLSCREEN = 0, 1, 2, 3
-
-
 def wl_string(s):
     b = s.encode() + b"\0"
     return struct.pack("<I", len(b)) + b + b"\0" * (-len(b) % 4)
@@ -378,6 +407,7 @@ class Toplevels:
         self.copier_version = 1
         self.handles = {}  # object id -> Toplevel
         self.frames = {}  # screencopy frame id -> capture in progress
+        self.app_windows = False  # each app in an Android window of its own (DeX): none is in front here
         self.send(1, 1, struct.pack("<I", self.registry))  # wl_display.get_registry
         GLib.io_add_watch(self.sock.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.readable)
 
@@ -533,10 +563,7 @@ class Toplevels:
         return list(lead.values())
 
     def front(self):
-        for t in self.handles.values():
-            if ST_ACTIVATED in t.states and ST_MINIMIZED not in t.states and not getattr(t, "new", False):
-                return t
-        return None
+        return front_of(self.handles.values(), self.app_windows)
 
     def activate(self, t):
         if ST_MINIMIZED in t.states:
@@ -846,6 +873,8 @@ def layer_window(app, layer, anchors, css_classes, exclusive=None, keyboard=Fals
 ALL_EDGES = (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT)
 RECENT_FILE = os.path.join(GLib.get_user_state_dir(), "kestrel-shell", "recent.json")
 IME_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel"), "ime")
+# "per-app" while each app has its own Android window (DeX), "desktop" otherwise (kestrel-launchd's)
+WINDOWS_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel"), "decorations")
 # the app ticks (a haptic) when this file is written: a swipe took Home or Apps
 TICK_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/kestrel"), "tick")
 
@@ -927,6 +956,12 @@ class Shell(Gtk.Application):
                 self.ime_monitor.connect("changed", lambda *_: self.watch_ime())
             except GLib.Error as e:
                 print(f"kestrel-shell: no file monitor for the keyboard state: {e.message}", file=sys.stderr)
+            self.watch_windows()
+            try:
+                self.windows_monitor = Gio.File.new_for_path(WINDOWS_FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
+                self.windows_monitor.connect("changed", lambda *_: self.watch_windows())
+            except GLib.Error as e:
+                print(f"kestrel-shell: no file monitor for the window mode: {e.message}", file=sys.stderr)
             try:
                 self.pan_monitor = Gio.File.new_for_path(PAN_FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
                 self.pan_monitor.connect("changed", lambda *_: self.watch_pan())
@@ -1154,6 +1189,10 @@ class Shell(Gtk.Application):
         self.fill_grid()
         self.fill_recent()
         self.tick()
+        # the focus is put there, not left to GTK: after a rebuild (a size change, DeX turning on or off) it
+        # could be the search entry's, which then asks for Android's keyboard each time Home gets the keyboard
+        # back (in app windows, every return from an app's window)
+        self.unfocus()
 
     def unfocus(self):
         """Leave the search: focus moves to a non-editable widget, so text input ends and the Android keyboard closes."""
@@ -1535,6 +1574,9 @@ class Shell(Gtk.Application):
 
     def go_home(self):
         self.unfocus()
+        if self.tops.app_windows:
+            self.hide_switcher()  # the apps are in windows of their own: this window is Home already
+            return
         def go():
             for t in list(self.tops.handles.values()):
                 if ST_MINIMIZED not in t.states:
@@ -1735,6 +1777,21 @@ class Shell(Gtk.Application):
             pass
         if shown != self.ime:
             self.ime = shown
+            self.refresh()
+        return False
+
+    # ================= app windows (DeX) =================
+    def watch_windows(self):
+        on = False
+        try:
+            with open(WINDOWS_FILE) as f:
+                on = app_windows_on(f.read(32))
+        except OSError:
+            pass
+        if on != self.tops.app_windows:
+            self.tops.app_windows = on
+            if self.switcher:
+                self.fill_switcher()  # no card is "In front" in app windows
             self.refresh()
         return False
 

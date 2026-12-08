@@ -263,6 +263,45 @@ check status-windows-not-a-number 'v2 state windows 0' 'rm -f "$status"; handle_
 # ---- the caps file announces the bundle step (both lines the program writes)
 check caps-bundle 2 'grep -c "^v2 bundle\"\$" "$src"'
 
+# ---- kestrel-launchd: an XFCE icon theme that is not installed is replaced by the installed default; an installed one stays
+LD=$here/../guest/session/bin/kestrel-launchd
+I=$T/icons; mkdir -p "$I/elementary-xfce" "$I/elementary-xfce-dark" "$I/Adwaita" "$I/Papirus"
+SB=$T/stubbin; mkdir -p "$SB"
+# xfconf-query stub: prints $CUR (none when empty) or, with -s, what is set; gsettings stub: what is set
+printf '#!/bin/sh\ncase "$*" in *" -s "*) eval "echo xfconf \\${$#}" ;; *) [ -n "$CUR" ] && echo "$CUR" ;; esac\nexit 0\n' > "$SB/xfconf-query"
+printf '#!/bin/sh\necho "gsettings $4"\n' > "$SB/gsettings"
+chmod +x "$SB/xfconf-query" "$SB/gsettings"
+icon_case() { # CURRENT DARK DIRS... : prints what was set (xfconf and gsettings), or nothing
+    c=$1 dk=$2; shift 2
+    ( CUR=$c; export CUR; PATH=$SB:$PATH; ICON_DIRS="$*"; dark=$dk
+      eval "$(sed -n '/^icon_theme_repair() {/,/^}/p' "$LD")"
+      icon_theme_repair 2>/dev/null ) | tr '\n' ' '
+}
+check icon-theme-missing-gets-default 'xfconf elementary-xfce gsettings elementary-xfce ' 'icon_case Tango 0 "$I"'
+check icon-theme-missing-dark-gets-dark 'xfconf elementary-xfce-dark gsettings elementary-xfce-dark ' 'icon_case Tango 1 "$I"'
+check icon-theme-empty-gets-default 'xfconf elementary-xfce gsettings elementary-xfce ' 'icon_case "" 0 "$I"'
+check icon-theme-installed-stays '' 'icon_case Papirus 0 "$I"'
+check icon-theme-installed-default-stays '' 'icon_case Adwaita 1 "$I"'
+mkdir -p "$T/icons2/Adwaita"
+check icon-theme-falls-back-to-adwaita 'xfconf Adwaita gsettings Adwaita ' 'icon_case Tango 0 "$T/icons2"'
+check icon-theme-none-installed '' 'icon_case Tango 0 "$T/nothing"'
+check icon-theme-launchd-calls-it-on-xfce 1 'grep -c "XFCE \] && icon_theme_repair" "$LD"'
+
+# an XFCE icon theme change seen by the session's watcher asks the launcher (its FIFO) to write the
+# GTK settings again: X11 GTK apps read the icon theme only from there
+RT=$T/rt; mkdir -p "$RT"; mkfifo "$RT/launch"
+printf '#!/bin/sh\ncase "$*" in *" -m"*) echo "set: /Gtk/CursorThemeName"; echo "set: /Net/IconThemeName" ;; esac\nexit 0\n' > "$SB/xfconf-query"
+icons_case() {
+    ( cat "$RT/launch" > "$T/got" & r=$!
+      ( PATH=$SB:$PATH; XDG_CURRENT_DESKTOP=XFCE; XDG_RUNTIME_DIR=$RT; export XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR
+        eval "$(sed -n "/^cursor_src=\$(cat <<'CURSOR_EOF'/,/^CURSOR_EOF/{/CURSOR_EOF/d;p}" "$LD")"
+        cursor_watch $$ ) 2>/dev/null
+      sleep 0.3; kill $r 2>/dev/null; wait $r 2>/dev/null )
+    tr '\n' ' ' < "$T/got"
+}
+check icons-change-asks-the-launcher '!icons ' 'icons_case'
+check icons-launcher-writes-the-settings 1 'grep -c "^        '"'"'!icons'"'"') gtk_settings;" "$LD"'
+
 echo
 if [ $fail = 0 ]; then echo "all ok"; else echo "FAILED"; fi
 exit $fail

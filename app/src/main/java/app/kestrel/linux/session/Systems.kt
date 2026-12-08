@@ -339,6 +339,19 @@ class Systems(private val files: File, private val isSystem: (File) -> Boolean =
             tmp.renameTo(File(run, "links"))
         } catch (_: Exception) { false }
 
+        /**
+         * Whether Linux apps get their own Android windows: on a [desktop] (as `Compositor.desktopChoice` names it)
+         * whose own compositor fills Kestrel's window, KDE Plasma's or GNOME's ("plasma", "gnome"), never; else by the
+         * system's [windows] mode ("apps", "one", "auto": Samsung DeX, [dex]). The Touch shell ("touch", and with KDE
+         * Plasma or GNOME "plasma-apps", "gnome-apps") is Kestrel's own desktop: its apps get their windows as XFCE's do.
+         */
+        fun appWindows(desktop: String?, windows: String?, dex: Boolean): Boolean = when {
+            desktop == "plasma" || desktop == "gnome" -> false
+            windows == "apps" -> true
+            windows == "one" -> false
+            else -> dex
+        }
+
         /** The windows mode as metadata spells it, from the preference's older spelling. */
         fun windowsOf(pref: String) = when (pref) {
             "per_app", "apps" -> "apps"

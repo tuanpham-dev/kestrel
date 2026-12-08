@@ -8,7 +8,9 @@
 # Ubuntu 26.04's GNOME Shell 50 has --devkit without --devkit-args (the viewer, from the
 # mutter-dev-bin package, makes a 1280x720 monitor and follows its window's size).
 # Older GNOME Shell (Debian, Ubuntu) runs --nested: an X11 window on Kestrel's Xwayland of a
-# fixed size, the desktop window's; a new size applies when GNOME starts again.
+# fixed size, the desktop window's, and the same turned on its side (both orientations are modes of
+# its monitor); a rotation switches between the two (kestrel-gnome-modes), any other size applies
+# when GNOME starts again.
 # GNOME's own Wayland socket and X display, once up, go to $XDG_RUNTIME_DIR/nested-env (for
 # kestrel-launchd) and to the session bus's activation environment (apps D-Bus starts).
 set -- $(head -c 32 /run/kestrel/output 2>/dev/null | tr -cd '0-9 ')
@@ -70,8 +72,22 @@ for s in /tmp/.X11-unix/X[1-9]*; do
     if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$s" "/tmp/.X$n-lock"; fi
 done
 before=$(ls /tmp/.X11-unix 2>/dev/null | tr '\n' ' ')
+# The authority file of GNOME's Xwayland (Mutter starts it with -auth; X clients without it are refused:
+# "Authorization required"). Its process names it; before that process runs (Mutter starts it when
+# the first X client comes) the newest file Mutter made since this start is it.
+touch "$env_file.start"
+x_auth() { # DISPLAY-NUMBER
+    for p in $(pgrep -u "$(id -u)" -x Xwayland); do
+        a=$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | awk -v d=":$1" 'NR > 1 && $0 == d { ok = 1 } prev == "-auth" { a = $0 } { prev = $0 } END { if (ok) print a }')
+        [ -n "$a" ] && { echo "$a"; return; }
+    done
+    for a in $(ls -t "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1); do
+        [ "$a" -nt "$env_file.start" ] && echo "$a"
+    done
+}
 (
     # GNOME's display: the X socket that appears after it starts (Mutter's Xwayland)
+    last=; every=2
     for i in $(seq 1 60); do
         sleep 1
         [ -S "$XDG_RUNTIME_DIR/gnome-0" ] || continue
@@ -84,9 +100,28 @@ before=$(ls /tmp/.X11-unix 2>/dev/null | tr '\n' ' ')
             if [ -z "$d" ] || [ "$n" -lt "$d" ]; then d=$n; fi
         done
         case "$d" in ''|*[!0-9]*) [ "$i" -lt 20 ] && continue; d= ;; esac
-        printf 'WAYLAND_DISPLAY=gnome-0\nDISPLAY=%s\n' "${d:+:$d}" > "$env_file.tmp" && mv -f "$env_file.tmp" "$env_file"
-        dbus-update-activation-environment WAYLAND_DISPLAY=gnome-0 ${d:+DISPLAY=:$d} XDG_CURRENT_DESKTOP=GNOME
-        exit 0
+        break
+    done
+    # written with the authority (and the session bus) once known, and again when the Shell's X
+    # server is started anew (another authority file); ends with the Shell (this script's process id)
+    while kill -0 $$ 2>/dev/null; do
+        auth=; [ -n "$d" ] && auth=$(x_auth "$d")
+        cur="${d:+:$d}|$auth"
+        if [ "$cur" != "$last" ]; then
+            {
+                printf 'WAYLAND_DISPLAY=gnome-0\nDISPLAY=%s\n' "${d:+:$d}"
+                [ -n "$auth" ] && printf 'XAUTHORITY=%s\n' "$auth"
+                [ -n "$DBUS_SESSION_BUS_ADDRESS" ] && printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "$DBUS_SESSION_BUS_ADDRESS"
+            } > "$env_file.tmp" && mv -f "$env_file.tmp" "$env_file"
+            dbus-update-activation-environment WAYLAND_DISPLAY=gnome-0 ${d:+DISPLAY=:$d} ${auth:+XAUTHORITY=$auth} XDG_CURRENT_DESKTOP=GNOME
+            last=$cur; every=2
+        fi
+        # nothing more to learn without a display: the file stays as written
+        [ -n "$d" ] || exit 0
+        # looked at every 2 seconds while it changes or is incomplete, then ever less often (up to 20 s) once the
+        # authority is known: a restarted X server is still caught, a little later
+        sleep $every
+        if [ -n "$auth" ] && [ "$cur" = "$last" ] && [ "$every" -lt 20 ]; then every=$((every * 2)); [ "$every" -le 20 ] || every=20; fi
     done
 ) &
 # GNOME Shell 51 and newer: --devkit, when the viewer (mutter-devkit) is installed or --nested
@@ -110,4 +145,9 @@ if [ -n "$devkit" ] && { [ -n "$viewer" ] || [ -z "$nested" ]; }; then
     esac
 fi
 helper_for "$NESTED_HELPER_NESTED"
+# Mutter's nested monitor takes its modes from this list at start: the desktop window's size first,
+# then the other orientation (colon separated); the monitor follows a rotation (the follower ends with the Shell,
+# which keeps this process's id)
+[ "$w" = "$h" ] || export MUTTER_DEBUG_DUMMY_MODE_SPECS="${w}x$h:${h}x$w"
+[ -x "${0%/*}/kestrel-gnome-modes" ] && "${0%/*}/kestrel-gnome-modes" $$ &
 exec gnome-shell --wayland --nested --wayland-display gnome-0

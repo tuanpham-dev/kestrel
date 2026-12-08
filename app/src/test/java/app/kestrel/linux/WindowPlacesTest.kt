@@ -4,7 +4,9 @@ import app.kestrel.linux.window.WindowPlaces
 import app.kestrel.linux.window.WindowPlaces.Area
 import app.kestrel.linux.window.WindowPlaces.Place
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Where app windows reopen, without Android. */
@@ -133,5 +135,62 @@ class WindowPlacesTest {
         assertEquals(120, WindowPlaces.learnTop(0, 42, 120))
         assertEquals(120, WindowPlaces.learnTop(120, 300, 300))
         assertEquals(0, WindowPlaces.learnTop(0, 300, 300))
+    }
+
+    @Test fun aParentlessDialogOfAProgramWithAMainWindowIsItsChild() {
+        // Thunar's Preferences: no parent, fixed size; Thunar's main window is window 3
+        assertEquals(WindowPlaces.Role(false, 3), WindowPlaces.roleOf(0, false, true, 3))
+        assertEquals(WindowPlaces.Role(false, 3), WindowPlaces.roleOf(0, true, false, 3))
+        // a window with a parent is that window's child, modal or not
+        assertEquals(WindowPlaces.Role(false, 5), WindowPlaces.roleOf(5, false, false, 3))
+        assertEquals(WindowPlaces.Role(false, 5), WindowPlaces.roleOf(-5, true, false, null))
+        // a resizable window without a parent is a main window (a second Thunar window)
+        assertEquals(WindowPlaces.Role(true, 0), WindowPlaces.roleOf(0, false, false, 3))
+        assertEquals(WindowPlaces.Role(true, 0), WindowPlaces.roleOf(0, false, false, null))
+        // the child goes centred over its parent, at its own size
+        val over = Place(false, 156, 176, 1120, 840)
+        val p = WindowPlaces.startPlace(861, 1138, over.x + over.w / 2, over.y + over.h / 2, screen)!!
+        assertEquals(Place(false, 156 + 560 - 430, 176 + 420 - 569, 861, 1138).let { WindowPlaces.fit(it, screen) }, p)
+    }
+
+    @Test fun aDialogBeforeTheMainWindowDoesNotGiveItsSize() {
+        // Mousepad's "restore the session?" dialog is its first window, fixed in size: a main window of its own kind,
+        // whose place is kept apart from the editor's
+        val role = WindowPlaces.roleOf(0, false, true, null)
+        assertEquals(WindowPlaces.Role(true, 0, fixed = true), role)
+        assertEquals("mousepad#fixed", WindowPlaces.placeKey("mousepad", role.fixed))
+        // a dialog by its type with no main window open is no main window
+        assertEquals(WindowPlaces.Role(false, 0), WindowPlaces.roleOf(0, true, false, null))
+        // the program's remembered place was left alone, so its main window takes it (or its own size without one)
+        val remembered = Place(false, 300, 300, 1400, 800)
+        book.put("s1", "mousepad", remembered)
+        assertEquals(remembered, book.get("s1", "mousepad"))
+        assertNull(book.get("s1", "mousepad-new"))
+        assertEquals(WindowPlaces.Role(true, 0), WindowPlaces.roleOf(0, false, false, null))
+        assertEquals("mousepad", WindowPlaces.placeKey("mousepad", false))
+        // the main window then opens at the remembered place, not at the dialog's
+        assertEquals(remembered, WindowPlaces.launchPlace(remembered, 0, 70, screen))
+        // with no remembered place the main window opens at the size it drew, 100 px in
+        assertEquals(Place(false, 100, 100, 1500, 900), WindowPlaces.startPlace(1500, 900, null, null, screen))
+    }
+
+    @Test fun aFixedSizeMainWindowKeepsItsPlaceApart() {
+        // a game's fixed-size window with no other window of its program: a main window, so its place is kept
+        val role = WindowPlaces.roleOf(0, false, true, null)
+        assertTrue(role.main)
+        val key = WindowPlaces.placeKey("game", role.fixed)
+        val left = Place(false, 400, 200, 800, 600)
+        book.put("s1", key, left)
+        assertEquals(left, book.get("s1", key))
+        // the program's resizable window does not take it
+        assertNull(book.get("s1", WindowPlaces.placeKey("game", false)))
+        // once a resizable window showed the fixed one was a dialog, its place goes
+        assertTrue(book.remove("s1", key))
+        assertNull(book.get("s1", key))
+        assertFalse(book.remove("s1", key))
+        // with the program's main window open the same window is a dialog over it
+        assertEquals(WindowPlaces.Role(false, 7), WindowPlaces.roleOf(0, false, true, 7))
+        // an app with no id has no key of its own
+        assertEquals("", WindowPlaces.placeKey("", true))
     }
 }

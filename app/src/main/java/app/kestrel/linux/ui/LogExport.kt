@@ -12,8 +12,9 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * "Export logs": one zip with the app's logcat, the session logs, the guest's logs and
- * crash dumps, and the app's own tombstones/ANR traces Android keeps for it.
+ * "Export logs": one zip with the app's logcat, the session logs, the desktop window's
+ * diagnostics (`files/diag/`), the guest's logs and crash dumps, and the app's own
+ * tombstones/ANR traces Android keeps for it.
  */
 object LogExport {
     private const val MAX_FILE = 64L shl 20
@@ -41,6 +42,8 @@ object LogExport {
             logcat.waitFor()
             add("device.txt", deviceInfo().toByteArray())
             paths.logs.listFiles()?.forEach { addFile("session/${it.name}", it) }
+            // the desktop window's size checks that found a disagreement (and dumps asked for)
+            File(ctx.filesDir, "diag").listFiles()?.filter { it.isFile && !link(it) && it.length() <= MAX_FILE }?.forEach { add("diag/${it.name}", it.readBytes()) }
             // guest logs and crash dumps (apport/systemd-coredump style locations and core files)
             for (rel in listOf("var/log", "var/crash", "var/lib/systemd/coredump")) {
                 File(paths.rootfs, rel).walkTopDown().onEnter { !link(it) }.maxDepth(3).filter { it.isFile }.forEach { addFile("guest/$rel/${it.relativeTo(File(paths.rootfs, rel)).path}", it) }

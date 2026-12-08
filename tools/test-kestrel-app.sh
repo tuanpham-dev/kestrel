@@ -1917,6 +1917,68 @@ check bundle-services-copy-matches "$(grep -v '^#' "$repo/guest/windows/wine-ser
 APPCAT=
 fi
 
+# Chrome and Chromium: the system title bar choice (guest/tools/bin/kestrel-chrome-prefs) and when kestrel-launchd asks for it.
+# Fedora's layout: the profile is ~/.config/chromium (the program is /usr/lib64/chromium-browser/chromium-browser, named
+# "chromium-browser" in the process list); a profile made by an earlier start has no choice yet.
+CP=$repo/guest/tools/bin/kestrel-chrome-prefs
+cpval() { python3 -I -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["browser"]["custom_chrome_frame"]).lower())' "$1"; }
+mkdir -p "$T/cp/fedora/chromium/Default"
+printf '{"browser":{"window_placement":{"left":10}},"profile":{"name":"Person 1"}}' > "$T/cp/fedora/chromium/Default/Preferences"
+check chrome-prefs-fedora-profile-set 'false' \
+    'XDG_CONFIG_HOME=$T/cp/fedora sh "$CP"; cpval "$T/cp/fedora/chromium/Default/Preferences"'
+check chrome-prefs-fedora-keeps-other-values 'Person 1 10' \
+    'python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); print(d[\"profile\"][\"name\"], d[\"browser\"][\"window_placement\"][\"left\"])" "$T/cp/fedora/chromium/Default/Preferences"'
+mkdir -p "$T/cp/chosen/chromium/Default"
+printf '{"browser":{"custom_chrome_frame":true}}' > "$T/cp/chosen/chromium/Default/Preferences"
+check chrome-prefs-keeps-a-later-choice 'true' \
+    'XDG_CONFIG_HOME=$T/cp/chosen sh "$CP"; cpval "$T/cp/chosen/chromium/Default/Preferences"'
+# A Chromium that has never run has no Preferences: Chromium's first run builds the profile from its initial preferences and
+# drops a file it did not write, so the helper also leaves the "First Run" mark (Chromium keeps the file as it is then);
+# Chrome and a profile that exists get no mark
+mkdir -p "$T/cp/fresh/chromium" "$T/cp/fresh/google-chrome"
+check chrome-prefs-first-start-choice-set 'false' \
+    'XDG_CONFIG_HOME=$T/cp/fresh sh "$CP"; cpval "$T/cp/fresh/chromium/Default/Preferences"'
+check chrome-prefs-first-start-has-first-run-mark 1 \
+    '[ -f "$T/cp/fresh/chromium/First Run" ] && echo 1 || echo 0'
+check chrome-prefs-chrome-gets-no-first-run-mark 0 \
+    '[ -e "$T/cp/fresh/google-chrome/First Run" ] && echo 1 || echo 0'
+check chrome-prefs-existing-profile-gets-no-first-run-mark 0 \
+    '[ -e "$T/cp/fedora/chromium/First Run" ] && echo 1 || echo 0'
+# "Running" is told per profile, by the live process its SingletonLock names: Chrome open does not hold Chromium back, and
+# Chromium open on its own profile does (the helper would race with the file it rewrites on exit); a lock left by a process
+# that is gone does not count
+mkdir -p "$T/cp/run/chromium/Default" "$T/cp/run/google-chrome/Default"
+printf '{"profile":{"name":"A"}}' > "$T/cp/run/chromium/Default/Preferences"
+printf '{"profile":{"name":"B"}}' > "$T/cp/run/google-chrome/Default/Preferences"
+sleep 60 & cp_live=$!
+ln -s "host-$cp_live" "$T/cp/run/google-chrome/SingletonLock"
+check chrome-prefs-other-browser-running-does-not-hold-chromium-back 'true false' \
+    'XDG_CONFIG_HOME=$T/cp/run sh "$CP"; cpset() { python3 -I -c "import json,sys; print(\"custom_chrome_frame\" in json.load(open(sys.argv[1])).get(\"browser\", {}))" "$1"; }; echo $(cpset "$T/cp/run/chromium/Default/Preferences" | tr A-Z a-z) $(cpset "$T/cp/run/google-chrome/Default/Preferences" | tr A-Z a-z)'
+rm -f "$T/cp/run/google-chrome/SingletonLock"
+mkdir -p "$T/cp/run2/chromium/Default"
+printf '{"profile":{"name":"A"}}' > "$T/cp/run2/chromium/Default/Preferences"
+ln -s "host-$cp_live" "$T/cp/run2/chromium/SingletonLock"
+check chrome-prefs-browser-running-on-the-profile-is-left-alone 'False' \
+    'XDG_CONFIG_HOME=$T/cp/run2 sh "$CP"; python3 -I -c "import json,sys; print(\"custom_chrome_frame\" in json.load(open(sys.argv[1])).get(\"browser\", {}))" "$T/cp/run2/chromium/Default/Preferences"'
+kill "$cp_live" 2>/dev/null; wait "$cp_live" 2>/dev/null || true
+check chrome-prefs-a-lock-of-a-gone-process-does-not-count 'false' \
+    'XDG_CONFIG_HOME=$T/cp/run2 sh "$CP"; cpval "$T/cp/run2/chromium/Default/Preferences"'
+# kestrel-launchd runs the helper before it starts a Chrome or Chromium (one installed after the session began has no choice
+# yet), on XFCE only and for no other program
+cp_block=$(sed -n '/^chrome_prefs() {/,/^}/p' "$repo/guest/session/bin/kestrel-launchd")
+printf '#!/bin/sh\necho ran >> "%s/cp/ran"\n' "$T" > "$T/cp/helper"
+chmod +x "$T/cp/helper"
+cp_launch() { # DESKTOP COMMAND: how often the helper ran for that start
+    rm -f "$T/cp/ran"
+    XDG_CURRENT_DESKTOP=$1 sh -c "$cp_block"'
+chrome_prefs_bin=$1; chrome_prefs "$2"' sh "$T/cp/helper" "$2"
+    if [ -f "$T/cp/ran" ]; then wc -l < "$T/cp/ran" | tr -d ' '; else echo 0; fi
+}
+check launchd-chrome-prefs-fedora-chromium 1 'cp_launch XFCE "chromium-browser"'
+check launchd-chrome-prefs-chrome 1 'cp_launch XFCE "/usr/bin/google-chrome-stable"'
+check launchd-chrome-prefs-other-program 0 'cp_launch XFCE "mousepad"'
+check launchd-chrome-prefs-not-on-kde 0 'cp_launch KDE "chromium-browser"'
+
 echo
 if [ -n "${skipped:-}" ]; then echo "SKIPPED: $skipped group(s) of cases need gpg, which is not installed here (key_refresh, shipped key fingerprints)"; fi
 if [ $fail = 0 ]; then echo "all ok${skipped:+ (with $skipped group(s) skipped)}"; else echo "FAILED"; fi

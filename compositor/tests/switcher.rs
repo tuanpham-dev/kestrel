@@ -1388,6 +1388,98 @@ fn a_link_or_a_fifo_in_place_of_a_file_is_ignored_without_blocking() {
 }
 
 #[test]
+fn a_window_without_a_session_icon_shows_the_icon_it_gave_itself() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let mut ids = Vec::new();
+    for (app, title) in [("first", "One"), ("second", "Two"), ("third", "Three")] {
+        let (app, title) = (app.to_string(), title.to_string());
+        c.map_toplevel_with(200, 200, 0x00203040, |t| {
+            t.set_app_id(app);
+            t.set_title(title);
+        });
+        ids.push(*stack(&srv).last().unwrap());
+    }
+    c.roundtrip();
+    let h = Helper::start(&srv, "ownicon");
+    h.config("v1\ncycle_preview=0\n");
+    srv.run(|k| k.switcher_publish());
+    let (_, entries) = wait_windows(&h, 3);
+    let (a, b) = (ids[0], ids[1]);
+    assert!(entries.iter().any(|e| e.id == a) && entries.iter().any(|e| e.id == b));
+    // A gave itself a green icon (a program whose menu entry names an icon the theme lacks: the
+    // session wrote no icon file for it); B has none
+    let rgba = [0u8, 255, 0, 255].repeat(16);
+    let own = std::sync::Arc::new(kestrel_compositor::window::OwnIcon { w: 4, h: 4, hash: 7, rgba });
+    srv.run(move |k| {
+        if let Some(w) = k.windows.iter_mut().find(|w| w.id == a) {
+            w.own_icon = Some(own);
+        }
+    });
+    let s = alt_tab_shown(&srv, 1).unwrap();
+    assert_eq!(s.0, vec![ids[2], ids[1], ids[0]]);
+    let tiles = query(&srv, |k| k.switcher_tiles());
+    let icon_at = |t: smithay::utils::Rectangle<i32, smithay::utils::Logical>| (t.loc.x + 56, t.loc.y + 38);
+    let (x, y) = icon_at(tiles[2]);
+    assert_eq!(panel_px(&srv, SWITCHER_KEY, x, y), 0x00FF00, "A's own icon");
+    // B (selected) has none: no green
+    let (x, y) = icon_at(tiles[1]);
+    assert_ne!(panel_px(&srv, SELECTION_KEY, x, y), 0x00FF00);
+    esc_alt_up(&srv, 300);
+}
+
+#[test]
+fn a_changed_own_icon_shows_at_once_and_at_the_next_switch() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let mut ids = Vec::new();
+    // an X11 program without a menu entry: the session finds no icon for it and writes no icon file
+    for (app, title) in [("flicker", "Flicker"), ("other", "Other")] {
+        let (app, title) = (app.to_string(), title.to_string());
+        c.map_toplevel_with(200, 200, 0x00203040, |t| {
+            t.set_app_id(app);
+            t.set_title(title);
+        });
+        ids.push(*stack(&srv).last().unwrap());
+    }
+    c.roundtrip();
+    let h = Helper::start(&srv, "iconchange");
+    h.config("v1\ncycle_preview=0\n");
+    srv.run(|k| k.switcher_publish());
+    wait_windows(&h, 2);
+    let a = ids[0];
+    let set_icon = move |srv: &TestServer, rgb: [u8; 3], hash: u32| {
+        let rgba = [rgb[0], rgb[1], rgb[2], 255].repeat(16);
+        let own = std::sync::Arc::new(kestrel_compositor::window::OwnIcon { w: 4, h: 4, hash, rgba });
+        srv.run(move |k| {
+            if let Some(w) = k.windows.iter_mut().find(|w| w.id == a) {
+                w.own_icon = Some(own);
+            }
+            k.mark_dirty();
+        });
+    };
+    let icon_at = |t: smithay::utils::Rectangle<i32, smithay::utils::Logical>| (t.loc.x + 56, t.loc.y + 38);
+    set_icon(&srv, [255, 0, 0], 1);
+    // the first switch: A (not selected) in its first, red icon
+    let s = alt_tab_shown(&srv, 1).unwrap();
+    assert_eq!(s.0, vec![ids[1], ids[0]]);
+    let (x, y) = icon_at(query(&srv, |k| k.switcher_tiles())[1]);
+    assert_eq!(panel_px(&srv, SWITCHER_KEY, x, y), 0xFF0000);
+    // the window changes its icon while the switcher shows: the tile follows
+    set_icon(&srv, [0, 255, 0], 2);
+    tick(&srv, 300);
+    assert_eq!(panel_px(&srv, SWITCHER_KEY, x, y), 0x00FF00, "the new icon while shown");
+    esc_alt_up(&srv, 400);
+    // and again between two switches
+    set_icon(&srv, [0, 0, 255], 3);
+    let s = alt_tab_shown(&srv, 600).unwrap();
+    assert_eq!(s.0, vec![ids[1], ids[0]]);
+    let (x, y) = icon_at(query(&srv, |k| k.switcher_tiles())[1]);
+    assert_eq!(panel_px(&srv, SWITCHER_KEY, x, y), 0x0000FF, "the latest icon at the next switch");
+    esc_alt_up(&srv, 900);
+}
+
+#[test]
 fn icons_titles_and_colours_show_when_they_are_the_ones_asked_for() {
     let srv = TestServer::start();
     let mut c = srv.connect();

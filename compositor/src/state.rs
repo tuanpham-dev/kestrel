@@ -204,6 +204,16 @@ pub struct Kestrel {
     /// The last press came from touch (not a mouse button): a move/resize follows that finger.
     pub(crate) last_press_touch: bool,
     pub(crate) start: std::time::Instant,
+    /// Layer surfaces that hear wl_output.done again once they ack the configure an output change
+    /// sent them: a serial taken just before it (see `after_output_change`).
+    pub(crate) layers_redone: Vec<(WlSurface, smithay::utils::Serial)>,
+    /// New windows asked at their first map for a smaller size, with the size they first had:
+    /// placed again once they draw another.
+    pub(crate) place_pending: Vec<(WlSurface, Size<i32, Logical>)>,
+    /// Windows moved inside a smaller output, with where they were (`keep_windows_on_screen`),
+    /// and the output size they were last checked against.
+    pub(crate) screen_places: Vec<ScreenPlace>,
+    pub(crate) places_output: Size<i32, Logical>,
     /// The touch gesture recogniser (gesture.rs) and what feeds it.
     pub(crate) gestures: crate::gesture::Recognizer,
     /// Per-app touch choices: app id → `Kestrel` or `Plain` (`nativeSetTouchChoices`).
@@ -376,6 +386,10 @@ impl Kestrel {
             devkit_primed: (0, std::time::Instant::now()),
             last_press_touch: false,
             start: std::time::Instant::now(),
+            layers_redone: Vec::new(),
+            place_pending: Vec::new(),
+            screen_places: Vec::new(),
+            places_output: Size::from((0, 0)),
             gestures: crate::gesture::Recognizer::new(),
             touch_choices: Default::default(),
             loop_handle: None,
@@ -458,6 +472,7 @@ impl Kestrel {
             }
             kb.set_focus(self, surface.cloned(), SERIAL_COUNTER.next_serial());
         }
+        self.x11_focus(surface);
         self.update_activated(surface);
         // the app that got the keyboard, for the quick menu's per-app touch choice (layer surfaces: nothing)
         if self.nested && !self.per_app {
@@ -486,6 +501,8 @@ impl Kestrel {
         if let Some(i) = self.window_index(surface) {
             let w = self.windows.remove(i);
             self.windows.push(w);
+            // an X11 desktop window stays at the bottom
+            self.keep_desktop_bottom();
             self.dirty = true;
         }
     }
@@ -614,6 +631,7 @@ impl Kestrel {
         if (self.scale() - scale).abs() < 1e-6 {
             return;
         }
+        self.note_output_size();
         self.output.change_current_state(None, None, Some(smithay::output::Scale::Fractional(scale)), None);
         self.after_output_change();
     }
@@ -642,10 +660,64 @@ impl Kestrel {
                 |_, _, _| true,
             );
         }
-        layer_map_for_output(&self.output).arrange();
+        // A panel that lays itself out on the configure of its new size may still use the output's
+        // old geometry: XFCE's panel kept its margins for the old width (centred dock as wide as
+        // the old screen allowed) until the pointer passed over it. Once it has acked the configure
+        // this change sent it, its client hears wl_output.done again (twice, so a client that
+        // applies the geometry on every second done applies it once), and lays itself out with the
+        // new one. Smithay's arrange sends a configure exactly to the layers whose size changed,
+        // with a serial newer than `mark`; layers it sent none to are not waited for.
+        {
+            let mut map = layer_map_for_output(&self.output);
+            // the size arrange last asked each layer for (it sends a configure when that changes)
+            let sizes = |m: &smithay::desktop::LayerMap| -> Vec<(WlSurface, Option<Size<i32, Logical>>)> {
+                m.layers().map(|l| (l.wl_surface().clone(), l.layer_surface().with_pending_state(|p| p.size))).collect()
+            };
+            let before = sizes(&map);
+            let mark = smithay::utils::SERIAL_COUNTER.next_serial();
+            map.arrange();
+            for (s, size) in sizes(&map) {
+                let changed = before.iter().find(|(b, _)| *b == s).map_or(true, |(_, b)| *b != size);
+                let configured = with_states(&s, |st| {
+                    st.data_map.get::<smithay::wayland::shell::wlr_layer::LayerSurfaceData>().is_some_and(|d| d.lock().unwrap().initial_configure_sent)
+                });
+                if changed && configured {
+                    self.layers_redone.retain(|(l, _)| *l != s);
+                    self.layers_redone.push((s, mark));
+                }
+            }
+            self.layers_redone.retain(|(l, _)| l.is_alive());
+        }
+        self.fit_desktop_windows();
+        self.keep_windows_on_screen();
         self.reconfigure_app_windows();
         self.relayout_maximized();
         self.dirty = true;
+    }
+
+    /// The output's logical size before its first change, for `keep_windows_on_screen`.
+    fn note_output_size(&mut self) {
+        if self.places_output.w <= 0 && self.output.current_mode().is_some() {
+            self.places_output = self.output_size();
+        }
+    }
+
+    /// A layer surface committed: if it answered the configure of an output change, its client's
+    /// outputs send done again (see `after_output_change`).
+    fn layer_redone(&mut self, surface: &WlSurface) {
+        let Some(i) = self.layers_redone.iter().position(|(s, _)| s == surface) else { return };
+        let mark = self.layers_redone[i].1;
+        if !last_acked_serial(surface).is_some_and(|a| a > mark) {
+            return;
+        }
+        self.layers_redone.swap_remove(i);
+        let Some(client) = surface.client() else { return };
+        for o in self.output.client_outputs(&client) {
+            if o.version() >= 2 {
+                o.done();
+                o.done();
+            }
+        }
     }
 
     /// Maximized and fullscreen windows take the area again (the output or the panels changed).
@@ -665,14 +737,23 @@ impl Kestrel {
         }
     }
 
-    /// Follows the backend's mode (the Activity's window can change size).
+    /// Follows the backend's mode (the Activity's window can change size). The output lists only
+    /// the mode in force: the one before is deleted, so a client that binds later hears one mode,
+    /// not every size the window ever had.
     fn update_output_mode(&mut self) {
         let ((w, h), refresh) = self.backend.mode();
         let mode = Mode { size: (w, h).into(), refresh };
-        if self.output.current_mode() != Some(mode) {
+        let old = self.output.current_mode();
+        if old != Some(mode) {
+            self.note_output_size();
+            // preferred before the change, so bound clients hear the new mode flagged current and
+            // preferred (the flags are sent with the change)
             self.output.add_mode(mode);
-            self.output.change_current_state(Some(mode), None, None, None);
             self.output.set_preferred(mode);
+            self.output.change_current_state(Some(mode), None, None, None);
+            if let Some(old) = old {
+                self.output.delete_mode(old);
+            }
             self.after_output_change();
         }
     }
@@ -688,7 +769,12 @@ impl Kestrel {
     fn desktop_stack(&self, raised_id: Option<u32>) -> Vec<&Window> {
         let raised = raised_id.and_then(|id| self.windows.iter().find(|w| w.id == id));
         let ws = raised.map(|w| w.workspace).unwrap_or(self.workspaces.active);
-        let mut visible: Vec<&Window> = self.windows.iter().filter(|w| w.mapped && !w.minimized && w.workspace == ws && Some(w.id) != raised.map(|r| r.id)).collect();
+        // an X11 desktop window is under every workspace's windows
+        let mut visible: Vec<&Window> = self
+            .windows
+            .iter()
+            .filter(|w| w.mapped && !w.minimized && (w.workspace == ws || crate::xwayland::is_desktop_bg(w)) && Some(w.id) != raised.map(|r| r.id))
+            .collect();
         visible.extend(raised);
         visible
     }
@@ -769,8 +855,18 @@ impl Kestrel {
         };
         let mut menu_scale = Vec::new();
         if self.per_app {
-            // the desktop window keeps the wallpaper and panels (its menu launches apps)
-            for (_, s, loc) in &layers {
+            // the desktop window keeps the wallpaper and panels (its menu launches apps); an X11
+            // desktop (xfdesktop where it has no Wayland support) lies between the background
+            // layers and the panels, as on the one-window desktop: it has no Android window
+            for (_, s, loc) in layers.iter().filter(|l| matches!(l.0, WlrLayer::Background | WlrLayer::Bottom)) {
+                add(s, *loc, &mut scene, &mut shown);
+            }
+            for w in self.windows.iter().filter(|w| w.mapped && crate::xwayland::is_desktop_bg(w)) {
+                if let Some(root) = w.wl_surface() {
+                    add(&root, w.loc - w.geometry_offset(), &mut scene, &mut shown);
+                }
+            }
+            for (_, s, loc) in layers.iter().filter(|l| matches!(l.0, WlrLayer::Top | WlrLayer::Overlay)) {
                 add(s, *loc, &mut scene, &mut shown);
             }
             // each toplevel in its own Android window, at that window's origin
@@ -789,7 +885,14 @@ impl Kestrel {
             let shown_x11 = |w: &&Window| matches!(w.kind, Kind::X11(_)) && w.mapped && self.app_windows.contains_key(&w.id);
             let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
             let owner = self.windows.iter().filter(shown_x11).find(|w| focused.as_ref().map(|f| w.is(f)).unwrap_or(false)).or_else(|| self.windows.iter().rev().find(shown_x11));
-            if let Some(xid) = owner.map(|w| w.id) {
+            // the X11 desktop's own menus (its right-click menu) go with the desktop window, when
+            // the input came from there or no X11 app window is open
+            let desktop_x11 = self.windows.iter().any(|w| w.mapped && crate::xwayland::is_desktop_bg(w));
+            if desktop_x11 && (self.input_root == 0 || owner.is_none()) {
+                for (s, g) in self.x11_overlays() {
+                    add(&s, g.loc, &mut scene, &mut shown);
+                }
+            } else if let Some(xid) = owner.map(|w| w.id) {
                 for (s, g) in self.x11_overlays() {
                     let start = scene.layers.len();
                     add(&s, g.loc, &mut scene, &mut shown);
@@ -1191,16 +1294,27 @@ impl Kestrel {
             if has_buffer && !self.windows[i].mapped {
                 self.windows[i].mapped = true;
                 self.windows[i].workspace = self.workspaces.active;
+                self.touch_release_fixed(surface);
                 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as TState;
                 let (maxd, full) = t.with_pending_state(|s| (s.states.contains(TState::Maximized), s.states.contains(TState::Fullscreen)));
                 // a window wider than the desktop (its bar's buttons would be off the screen) is
-                // asked for the desktop's width; one that cannot be that narrow keeps its minimum
-                if !maxd && !full && self.window_ssd(i) {
+                // asked for the desktop's width; one that cannot be that narrow keeps its minimum.
+                // On Kestrel's own desktop this holds for client-drawn bars too, and for the height
+                // (a window opened on a phone-sized screen fits it); a fixed-size window is not
+                // asked. It is placed again once it has drawn the size it was asked for.
+                let own_desktop = !(self.per_app || self.nested || self.touch);
+                if !maxd && !full && (self.window_ssd(i) || own_desktop) && !self.windows[i].is_fixed_size() {
                     if let Some(r) = self.window_rect(surface) {
-                        let aw = self.usable_area().size.w;
-                        if r.size.w > aw {
-                            self.windows[i].request_size(Some((aw, r.size.h).into()));
+                        let area = self.usable_area();
+                        let bar = if self.window_ssd(i) { crate::deco::BAR_H } else { 0 };
+                        let min = self.window_min_size(i);
+                        let ah = if own_desktop { (area.size.h - bar).max(1) } else { r.size.h };
+                        let size: Size<i32, Logical> = (r.size.w.min(area.size.w).max(min.w), r.size.h.min(ah).max(min.h)).into();
+                        if size != r.size {
+                            self.windows[i].request_size(Some(size));
                             self.windows[i].send_configure();
+                            self.place_pending.retain(|(s, _)| s.is_alive() && s != surface);
+                            self.place_pending.push((surface.clone(), r.size));
                         }
                     }
                 }
@@ -1209,6 +1323,7 @@ impl Kestrel {
                 }
                 let w = self.windows.remove(i);
                 self.windows.push(w);
+                self.keep_desktop_bottom();
                 // opened maximized: the window sits under the bar, which the client's own request
                 // (made before the bar was known) did not allow for
                 if maxd && !full && self.window_ssd(self.windows.len() - 1) {
@@ -1224,9 +1339,24 @@ impl Kestrel {
                 let id = self.windows[i].id;
                 self.close_app_window(id);
             } else {
+                if self.windows[i].mapped {
+                    self.touch_release_fixed(surface);
+                }
                 self.apply_resize_anchor(surface);
                 if self.windows[i].mapped {
                     self.hold_app_window_size(i);
+                }
+                // it drew the size it was asked for at its first map: centred again for that size
+                if let Some(k) = self.place_pending.iter().position(|(s, _)| s == surface) {
+                    let first = self.place_pending[k].1;
+                    if self.window_rect(surface).is_some_and(|r| r.size != first) {
+                        self.place_pending.swap_remove(k);
+                        if let Some(i) = self.window_index(surface) {
+                            if !self.windows[i].has_state(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Maximized) && !self.windows[i].has_state(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen) {
+                                self.windows[i].loc = self.place_window(surface);
+                            }
+                        }
+                    }
                 }
             }
             return;
@@ -1249,6 +1379,7 @@ impl Kestrel {
                 l.layer_surface().send_configure();
             }
             drop(map);
+            self.layer_redone(surface);
             self.layer_focus_sync();
             // a panel's exclusive zone changed the usable area: maximized windows follow it
             if before != after {
@@ -1923,4 +2054,22 @@ fn make_arrow() -> crate::scene::DecoImage {
         }
     }
     crate::scene::DecoImage { id: 0x5059_0001, w: ARROW_W, h: ARROW_H, pixels }
+}
+
+/// The serial of the last configure a layer surface acked.
+fn last_acked_serial(surface: &WlSurface) -> Option<smithay::utils::Serial> {
+    with_states(surface, |s| {
+        s.data_map
+            .get::<smithay::wayland::shell::wlr_layer::LayerSurfaceData>()
+            .and_then(|d| d.lock().unwrap().last_acked.as_ref().map(|c| c.serial))
+    })
+}
+
+/// A window moved inside a narrower output: its place and size (`was`) when the output was
+/// `width` wide, and where it was put (`now`; a window found elsewhere was moved since).
+pub(crate) struct ScreenPlace {
+    pub id: u32,
+    pub width: i32,
+    pub was: Rectangle<i32, Logical>,
+    pub now: Point<i32, Logical>,
 }

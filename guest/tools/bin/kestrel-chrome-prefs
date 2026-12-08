@@ -4,8 +4,18 @@
 # has no minimise, maximise or close buttons here (Plasma) or repeats Kestrel's bar (XFCE's one-window
 # desktop); with the system's one, the window manager draws the frame.
 # Run by kestrel-plasma and kestrel-launchd at the session's start, also before the browser first starts.
-# Acts only for a browser that is installed or has a profile, never while it runs (it rewrites the
-# file on exit), and changes nothing it is not sure about.
+# A Chromium with no profile yet is first run: it then builds the profile from its own initial preferences
+# and drops a Preferences file it did not write (so the choice is lost at the first start). The helper then
+# also writes the "First Run" mark Chromium itself writes at the end of its first run; Chromium takes the
+# existing file as it is. That mark ends Chromium's whole first-run path, on every system this runs on
+# (XFCE and Plasma): its welcome page and the other first-run steps (such as offering to import another
+# browser's data) are skipped and the new tab page opens, as after a first run.
+# Chrome gets no mark: its first run shows Google's terms and usage-statistics choice, which are the
+# user's to answer. Its Preferences file may therefore be dropped at its first start; the helper runs
+# again before its next start and sets the choice then.
+# Acts only for a browser that is installed or has a profile, never while that browser runs on its
+# profile (it rewrites the file on exit: told by the live process its SingletonLock names, so another
+# browser, or one on another profile, does not hold it back), and changes nothing it is not sure about.
 for d in google-chrome chromium; do
     cfg=${XDG_CONFIG_HOME:-$HOME/.config}
     found=
@@ -15,20 +25,23 @@ for d in google-chrome chromium; do
     done
     [ -d "$cfg/$d" ] && found=1
     [ -n "$found" ] || continue
+    # the profile's lock is a link "HOST-PID" to the browser that has it open
     running=
-    for c in /proc/[0-9]*/comm; do
-        read -r name < "$c" 2>/dev/null || continue
-        case "$name" in chrome|chromium|chromium-browse) running=1; break ;; esac
-    done
+    lock=$(readlink "$cfg/$d/SingletonLock" 2>/dev/null) || lock=
+    case "${lock##*-}" in
+        ''|*[!0-9]*) ;;
+        *) [ -d "/proc/${lock##*-}" ] && running=1 ;;
+    esac
     [ -z "$running" ] || continue
-    python3 -I - "$cfg/$d/Default/Preferences" <<'PY' || true
+    python3 -I - "$cfg/$d/Default/Preferences" "$d" <<'PY' || true
 import json, os, sys
 p = sys.argv[1]
+fresh = False
 try:
     data = json.load(open(p))
     mode = os.stat(p).st_mode & 0o777
 except FileNotFoundError:
-    data, mode = {}, 0o600
+    data, mode, fresh = {}, 0o600, True
 except Exception:
     sys.exit()  # unreadable: the browser's own to repair
 if not isinstance(data, dict):
@@ -49,6 +62,9 @@ try:
         os.fsync(f.fileno())
     os.chmod(tmp, mode)
     os.replace(tmp, p)
+    mark = os.path.join(os.path.dirname(d), "First Run")
+    if fresh and sys.argv[2] == "chromium" and not os.path.lexists(mark):
+        open(mark, "w").close()
 except BaseException:
     try: os.unlink(tmp)
     except OSError: pass

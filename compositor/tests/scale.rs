@@ -54,6 +54,28 @@ fn output_refresh_follows_the_display() {
     assert_eq!((now.0, now.1, now.2), (first.0, first.1, 144_000));
 }
 
+/// The output lists only the mode in force: after the display changed size and refresh ten
+/// times, a client that binds hears one mode, the current one.
+#[test]
+fn output_lists_one_mode_after_size_changes() {
+    let srv = TestServer::start();
+    let sizes = [(800, 1280), (1280, 800), (393, 851), (1280, 800), (1000, 700), (1280, 800), (800, 1280), (900, 900), (1691, 1056)];
+    for (w, h) in sizes {
+        srv.set_size(w, h);
+    }
+    let mut bound = srv.connect();
+    bound.roundtrip();
+    srv.run(|k| k.set_refresh(120_000));
+    bound.roundtrip();
+    let mut c = srv.connect();
+    c.roundtrip();
+    assert_eq!(c.app.output_modes, vec![(1691, 1056, 120_000)]);
+    assert_eq!(c.app.output_mode_flags, vec![3], "current and preferred");
+    // a client bound before the change hears the new mode flagged current and preferred
+    assert_eq!(bound.app.output_modes.last(), Some(&(1691, 1056, 120_000)));
+    assert_eq!(bound.app.output_mode_flags.last(), Some(&3));
+}
+
 /// A client with xdg-output 3 hears wl_output.done twice per output change (libxfce4windowing
 /// before 4.20.6 applies a monitor's geometry only on every second done: xfdesktop's background
 /// kept the size from the change before); a client without xdg-output hears it once.

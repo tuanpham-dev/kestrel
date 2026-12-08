@@ -23,9 +23,10 @@
 #
 # The options live where xfwm4 keeps them (xfconf channel xfwm4, /general/cycle_*) and are watched
 # with `xfconf-query -m`, as are the theme, icon theme and font (channel xsettings). An icon is the
-# application's from the icon theme in use, else (X11) the one the window supplies (_NET_WM_ICON),
-# else none: the compositor draws a lettered tile. Titles are drawn with Pango and Cairo through
-# ctypes, so no Python Cairo binding is needed.
+# application's from the icon theme in use, else none: the compositor then shows the icon the window
+# gave itself (xdg-toplevel-icon, X11's _NET_WM_ICON), which it reads again whenever the window changes
+# it, else a lettered tile. Titles are drawn with Pango and Cairo through ctypes, so no Python Cairo
+# binding is needed.
 #
 # Only the standard library is loaded at start; GTK (for icons and colours) is loaded at the first
 # window list, so the helper costs little in sessions that never use the switcher.
@@ -229,6 +230,15 @@ def selftest():
     assert theme_colours_from_css("@define-color theme_bg_color #000;") is None
     assert parse_colour("@a", {"a": "@a"}) is None, "a loop of names ends"
     assert parse_colour("rgb(1.2.3, 4, 5)") is None, "a malformed number is no colour"
+    # an X11 window whose app the icon theme has no icon for gets no icon file: the compositor shows
+    # the icon the window gave itself, and the one it changes to (a file here would win over it)
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        h = Helper(d)
+        h.painter = Painter.__new__(Painter)
+        h.painter.gtk = h.painter.text = h.painter.colours = None
+        h.window(5, 4194307, "org.example.NoEntry", "", 48, 100, 20, 13)
+        assert not os.path.exists(os.path.join(d, "icon-5")), "an X11 window's own icon is the compositor's"
     print("ok")
 
 
@@ -260,13 +270,12 @@ def xfwm4_props():
 # ---- drawing: loaded at the first window list ----
 
 class Painter:
-    """Icons (GTK's icon theme, GdkPixbuf), titles (Pango and Cairo through ctypes), the theme's
-    colours and a window's own icon (Xlib through ctypes). A part that cannot load is left out."""
+    """Icons (GTK's icon theme, GdkPixbuf), titles (Pango and Cairo through ctypes) and the theme's
+    colours. A part that cannot load is left out."""
 
     def __init__(self):
         self.gtk = None
         self.text = None
-        self.x11 = None
         self.theme = None
         self.icon_theme = None
         self.font = "Sans 10"
@@ -286,7 +295,6 @@ class Painter:
             self.text = TextPainter()
         except Exception as e:
             log("Pango/Cairo:", e)
-        self.x11_next = 0.0
         self.settings_changed()
 
     def settings_changed(self):
@@ -403,53 +411,16 @@ class Painter:
         pb = GdkPixbuf.Pixbuf.new_from_file_at_size(path, size, size)
         return pixbuf_bgra(pb, size)
 
-    def x11_icons(self):
-        """The X display's reader, opened when first needed (again at most every 10 s while it cannot be)."""
-        if self.x11 is None and time.monotonic() >= self.x11_next:
-            try:
-                self.x11 = X11Icons()
-            except Exception as e:
-                log("X11:", e)
-                self.x11_next = time.monotonic() + 10
-        return self.x11
-
-    def window_icon(self, x11_id, size):
-        x11 = self.x11_icons() if x11_id else None
-        if not x11:
+    def icon(self, app, size):
+        """The app's icon from the icon theme in use, or None. A window's own icon is not read here: the
+        compositor has it, and reads it again when the window changes it."""
+        if not self.gtk:
             return None
-        icon = x11.icon(x11_id, size)
-        if not icon:
+        try:
+            return self.theme_icon(app, size)
+        except Exception as e:
+            log("icon of %r:" % app, e)
             return None
-        w, h, argb = icon
-        if self.gtk:
-            GdkPixbuf, GLib = self.gtk[2], self.gtk[3]
-            rgba = bytearray(w * h * 4)
-            for i, v in enumerate(argb):
-                rgba[i * 4:i * 4 + 4] = bytes(((v >> 16) & 255, (v >> 8) & 255, v & 255, (v >> 24) & 255))
-            pb = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(rgba)), GdkPixbuf.Colorspace.RGB, True, 8, w, h, w * 4)
-            s = size / max(w, h)
-            pb = pb.scale_simple(max(1, round(w * s)), max(1, round(h * s)), GdkPixbuf.InterpType.BILINEAR)
-            return pixbuf_bgra(pb, size)
-        # nearest neighbour, square
-        out = bytearray(size * size * 4)
-        for y in range(size):
-            for x in range(size):
-                v = argb[(y * h // size) * w + x * w // size]
-                a = (v >> 24) & 255
-                o = (y * size + x) * 4
-                out[o:o + 4] = bytes(((v & 255) * a // 255, ((v >> 8) & 255) * a // 255, ((v >> 16) & 255) * a // 255, a))
-        return bytes(out)
-
-    def icon(self, app, x11, size):
-        for f in (lambda: self.theme_icon(app, size) if self.gtk else None, lambda: self.window_icon(x11, size)):
-            try:
-                px = f()
-            except Exception as e:
-                log("icon of %r:" % app, e)
-                px = None
-            if px:
-                return px
-        return None
 
     def title(self, title, w, h, font):
         if not self.text:
@@ -557,80 +528,6 @@ class TextPainter:
         return b"".join(raw[y * stride:y * stride + w * 4] for y in range(2 * h))
 
 
-class X11Icons:
-    """_NET_WM_ICON of an X11 window (Xlib through ctypes, on $DISPLAY)."""
-
-    def __init__(self):
-        import ctypes
-        self.c = ctypes
-        if not os.environ.get("DISPLAY"):
-            raise RuntimeError("no DISPLAY")
-        x = ctypes.CDLL("libX11.so.6")
-        vp, ul = ctypes.c_void_p, ctypes.c_ulong
-        x.XOpenDisplay.restype = vp
-        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        x.XInternAtom.restype = ul
-        x.XInternAtom.argtypes = [vp, ctypes.c_char_p, ctypes.c_int]
-        x.XGetWindowProperty.restype = ctypes.c_int
-        x.XGetWindowProperty.argtypes = [vp, ul, ul, ctypes.c_long, ctypes.c_long, ctypes.c_int, ul, ctypes.POINTER(ul),
-                                         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ul), ctypes.POINTER(ul),
-                                         ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte))]
-        x.XFree.argtypes = [vp]
-        x.XSync.argtypes = [vp, ctypes.c_int]
-        # a window gone meanwhile is an X error: Xlib's default handler would end the process
-        self.handler_type = ctypes.CFUNCTYPE(ctypes.c_int, vp, vp)
-        self.handler = self.handler_type(lambda d, e: 0)
-        x.XSetErrorHandler.restype = vp
-        x.XSetErrorHandler.argtypes = [self.handler_type]
-        x.XSetErrorHandler(self.handler)
-        self.x = x
-        self.dpy = x.XOpenDisplay(None)
-        if not self.dpy:
-            raise RuntimeError("cannot open the X display")
-        self.atom = x.XInternAtom(self.dpy, b"_NET_WM_ICON", 0)
-
-    def read(self, win, at, count):
-        """`count` 32-bit values of the window's _NET_WM_ICON from value `at`, and how many follow them."""
-        c, x = self.c, self.x
-        t, fmt, n, after = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
-        data = c.POINTER(c.c_ubyte)()
-        r = x.XGetWindowProperty(self.dpy, win, self.atom, at, count, 0, 6, c.byref(t), c.byref(fmt), c.byref(n),
-                                 c.byref(after), c.byref(data))
-        x.XSync(self.dpy, 0)
-        if r != 0 or not data:
-            return [], 0
-        try:
-            if fmt.value != 32:
-                return [], 0
-            # format 32 data comes as C longs
-            longs = c.cast(data, c.POINTER(c.c_ulong))
-            return [v & 0xFFFFFFFF for v in longs[:n.value]], after.value
-        finally:
-            x.XFree(data)
-
-    def icon(self, win, size):
-        """(w, h, [ARGB...]) of the window's icon nearest `size` (the smallest at least as big, else the
-        biggest; at most 256 px a side), or None. Only the sizes and the chosen icon's pixels are read."""
-        sizes, at = [], 0
-        for _ in range(64):
-            wh, after = self.read(win, at, 2)
-            if len(wh) < 2:
-                break
-            w, h = wh
-            if not w or not h or w * h > after // 4:
-                break
-            if w <= MAX_ICON and h <= MAX_ICON:
-                sizes.append((w, h, at + 2))
-            at += 2 + w * h
-            if after // 4 == w * h:
-                break
-        if not sizes:
-            return None
-        w, h, start = min(sizes, key=lambda i: (i[0] < size, abs(i[0] - size)))
-        px, _ = self.read(win, start, w * h)
-        return (w, h, px) if len(px) == w * h else None
-
-
 # ---- the helper ----
 
 class Helper:
@@ -727,12 +624,12 @@ class Helper:
         name = "icon-%d" % wid
         key = (app, x11, icon)
         if read_header(self.path(name)) != (KIND_ICON, icon, icon, tag) and self.no_icon.get(key, 0) <= time.monotonic():
-            px = self.painter.icon(app, x11, icon)
+            px = self.painter.icon(app, icon)
             if px:
                 self.write(name, header(KIND_ICON, icon, icon, tag) + px)
                 self.no_icon.pop(key, None)
             else:
-                # none now: looked for again in a minute (an app installed, a window setting its icon late)
+                # none now: looked for again in a minute (an app installed meanwhile)
                 self.no_icon[key] = time.monotonic() + 60
                 try:
                     os.unlink(self.path(name))

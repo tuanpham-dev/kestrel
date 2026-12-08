@@ -171,6 +171,25 @@ fn popups_stay_inside_the_host_window_and_dialogs_know_their_parent() {
     assert_eq!(parent, Some(Some(id)));
 }
 
+/// A toplevel that names no parent but is fixed in size (Thunar's Preferences: `set_parent(nil)`, then min = max)
+/// is told to the host as fixed, before its open, so the host can place it over its program's main window; a
+/// resizable one is not.
+#[test]
+fn a_parentless_fixed_size_toplevel_is_told_as_fixed() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    srv.run(|k| k.set_per_app(true));
+    let _main = c.map_toplevel(400, 300, 0x00ff0000);
+    let _dlg = c.map_toplevel_with(150, 100, 0x0000ff00, |t| {
+        t.set_min_size(150, 100);
+        t.set_max_size(150, 100);
+    });
+    // a fixed size alone is told as such, not as a dialog: the host decides by whether the
+    // program has a main window open (a game's main window can be fixed too)
+    let opens: Vec<_> = srv.window_events().into_iter().filter_map(|e| if let WindowEvent::Open { parent, dialog, fixed, .. } = e { Some((parent, dialog, fixed)) } else { None }).collect();
+    assert_eq!(opens, vec![(None, false, false), (None, false, true)]);
+}
+
 /// Going to another window (focus loss reported by the host) closes open menus.
 #[test]
 fn focus_loss_closes_popups() {
@@ -563,4 +582,57 @@ fn a_window_maximized_before_it_is_shown_opens_maximized() {
     let open = evs.iter().position(|e| matches!(e, WindowEvent::Open { .. })).unwrap();
     let max = evs.iter().position(|e| *e == WindowEvent::Maximize { id, on: true }).expect("maximized");
     assert!(max > open);
+}
+
+mod own_icon {
+    use super::common::{App, TestServer};
+    use super::WindowEvent;
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_protocols::xdg::toplevel_icon::v1::client::{
+        xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
+        xdg_toplevel_icon_v1::XdgToplevelIconV1,
+    };
+
+    impl Dispatch<XdgToplevelIconManagerV1, ()> for App {
+        fn event(_: &mut Self, _: &XdgToplevelIconManagerV1, _: <XdgToplevelIconManagerV1 as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<XdgToplevelIconV1, ()> for App {
+        fn event(_: &mut Self, _: &XdgToplevelIconV1, _: <XdgToplevelIconV1 as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    fn icon_events(srv: &TestServer, id: u32) -> usize {
+        srv.window_events().iter().filter(|e| **e == WindowEvent::Icon { id }).count()
+    }
+
+    #[test]
+    fn an_icon_set_after_the_app_window_opened_is_announced() {
+        let srv = TestServer::start();
+        let mut c = srv.connect();
+        srv.run(|k| k.set_per_app(true));
+        let m: XdgToplevelIconManagerV1 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+        c.roundtrip();
+        let t = c.map_toplevel(200, 100, 0xff);
+        let id = super::open_ids(&srv)[0];
+        assert_eq!(icon_events(&srv, id), 0);
+        // an icon set later: one event; the same icon again: none; a different one: another
+        let set = |c: &mut super::common::Client, color: u32| {
+            let icon = m.create_icon(&c.qh, ());
+            icon.add_buffer(&c.buffer(48, 48, color), 1);
+            m.set_icon(&t.toplevel, Some(&icon));
+            icon.destroy();
+            t.surface.commit();
+            c.roundtrip();
+        };
+        set(&mut c, 0x00102030);
+        assert_eq!(icon_events(&srv, id), 1);
+        set(&mut c, 0x00102030);
+        assert_eq!(icon_events(&srv, id), 1, "unchanged");
+        set(&mut c, 0x00405060);
+        assert_eq!(icon_events(&srv, id), 2);
+        // taken away: the host is told as well
+        m.set_icon(&t.toplevel, None);
+        t.surface.commit();
+        c.roundtrip();
+        assert_eq!(icon_events(&srv, id), 3);
+    }
 }

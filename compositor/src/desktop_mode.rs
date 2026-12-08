@@ -18,6 +18,15 @@ use crate::{backend::WindowEvent, input::InputEvent, state::Kestrel, window::Kin
 /// How long after its Android window closed a toplevel that is still there gets a new one.
 const REOPEN_AFTER: Duration = Duration::from_millis(500);
 
+/// A window that is a dialog by what its client said: a modal hint or an X11 dialog window type. The
+/// host places one that names no parent over its program's main window (Thunar's Preferences sets no
+/// parent at all) and keeps it out of the program's remembered place. A fixed size alone is told
+/// apart (`WindowEvent::Open::fixed`): a game's or a tool's main window can have one too.
+fn window_is_dialog(w: &crate::window::Window) -> bool {
+    w.is_modal()
+        || matches!(&w.kind, Kind::X11(x) if x.window_type() == Some(smithay::xwayland::xwm::WmWindowType::Dialog))
+}
+
 impl Kestrel {
     /// Switches between one desktop and per-app windows (DeX connected or not).
     /// A full desktop's own compositor runs nested (KDE Plasma, GNOME): every toplevel fills the
@@ -63,7 +72,14 @@ impl Kestrel {
                 // a window minimized on the desktop is shown in its own window (Android
                 // minimizes it there if the user wants)
                 self.windows[i].minimized = false;
-                if self.windows[i].mapped {
+                // the Touch shell maximized its main windows by its own rule, not the user's: they
+                // open where their app's window was last (Android remembers it), not maximized
+                if self.touch && self.windows[i].mapped && self.touch_main_window(i) {
+                    self.windows[i].restore = None;
+                    self.windows[i].set_state(TState::Maximized, false);
+                }
+                // an X11 desktop window (XFCE's desktop) gets no Android window of its own
+                if self.windows[i].mapped && !crate::xwayland::is_desktop_bg(&self.windows[i]) {
                     self.open_app_window(i);
                 }
             }
@@ -75,8 +91,13 @@ impl Kestrel {
             }
             self.app_windows.clear();
             // back on the desktop: maximized and fullscreen windows take the desktop's area,
-            // the others are placed like new windows at their own size
+            // the others are placed like new windows at their own size; in the Touch shell a main
+            // window fills the area between the bars again (it opened at its own size in app windows)
             for i in 0..self.windows.len() {
+                // the X11 desktop window is fitted to the output below, not placed as a window
+                if crate::xwayland::is_desktop_bg(&self.windows[i]) {
+                    continue;
+                }
                 let Some(s) = self.windows[i].wl_surface() else { continue };
                 let (maxd, full) = (self.windows[i].has_state(TState::Maximized), self.windows[i].has_state(TState::Fullscreen));
                 self.windows[i].restore = None;
@@ -85,11 +106,22 @@ impl Kestrel {
                     let st = if full { TState::Fullscreen } else { TState::Maximized };
                     self.windows[i].set_state(st, false);
                     if full { self.set_fullscreen(&s, true) } else { self.set_maximized(&s, true) }
+                } else if self.touch && self.touch_main_window(i) {
+                    self.set_maximized(&s, true);
                 } else {
                     self.windows[i].loc = self.place_window(&s);
                     self.windows[i].request_size(None);
                     self.windows[i].send_configure();
                 }
+            }
+            self.fit_desktop_windows();
+            self.keep_desktop_bottom();
+            // the Touch shell shows the app that has the focus between its bars: the top window
+            // gets it again (in app windows the desktop window's focus took it from the apps)
+            if self.touch {
+                let ws = self.workspaces.active;
+                let top = self.windows.iter().rev().find(|w| w.mapped && !w.minimized && w.workspace == ws && !crate::xwayland::is_desktop_bg(w)).and_then(|w| w.wl_surface());
+                self.focus_hand_on(top.as_ref());
             }
         }
         self.mark_dirty();
@@ -117,9 +149,11 @@ impl Kestrel {
         let px = ((size.w as f64 * k).round() as i32, (size.h as f64 * k).round() as i32);
         let parent = self.windows[i].parent_id(&self.windows).or_else(|| self.windows_program_owner(i, &app_id));
         let modal = self.windows[i].is_modal();
+        let dialog = window_is_dialog(&self.windows[i]);
+        let fixed = self.windows[i].is_fixed_size();
         self.windows[i].host_size_asked = None;
         let maxd = matches!(self.windows[i].kind, Kind::Wayland(_)) && self.windows[i].has_state(TState::Maximized);
-        let ev = WindowEvent::Open { id, title: title.clone(), app_id, size: px, parent, modal };
+        let ev = WindowEvent::Open { id, title: title.clone(), app_id, size: px, parent, modal, dialog, fixed };
         self.sent_titles_insert(id, title);
         self.opened.insert(id);
         self.pending_reopen.retain(|(p, _)| *p != id);
@@ -127,6 +161,32 @@ impl Kestrel {
         // maximized before it was shown (a program that starts maximized): so is its Android window
         if maxd {
             self.with_backend(|b| b.window_event(WindowEvent::Maximize { id, on: true }));
+        }
+    }
+
+    /// Window `i`'s Android window is brought to the front (app windows only; a window not open yet
+    /// is not). At most once a second per window: a client minting its own activation tokens, or
+    /// sending foreign-toplevel activates, cannot keep reordering Android's tasks.
+    pub(crate) fn app_window_to_front(&mut self, i: usize, why: &str) {
+        let id = self.windows[i].id;
+        if !self.per_app || !self.opened.contains(&id) {
+            return;
+        }
+        let now = Instant::now();
+        if self.last_activate.get(&id).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(1)) {
+            return;
+        }
+        self.last_activate.insert(id, now);
+        log::info!("app window {id} to the front: {why}");
+        self.with_backend(|b| b.window_event(WindowEvent::Activate { id }));
+    }
+
+    /// Window `i`'s own icon was set or changed: when it is open as an app window, the host is told
+    /// to fetch it again (a window not open yet is fetched at its open).
+    pub(crate) fn own_icon_changed(&mut self, i: usize) {
+        let id = self.windows[i].id;
+        if self.per_app && self.opened.contains(&id) {
+            self.with_backend(|b| b.window_event(WindowEvent::Icon { id }));
         }
     }
 

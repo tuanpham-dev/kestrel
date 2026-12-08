@@ -61,6 +61,44 @@ pub struct XwaylandState {
     pub sock: std::path::PathBuf,
     /// Override-redirect windows (menus, tooltips): drawn above windows at their own position.
     pub override_redirect: Vec<X11Surface>,
+    /// Kestrel's own connection for the X keyboard focus, and the window that has it (see `x11_focus`).
+    pub focus: Option<XFocus>,
+    pub focused: Option<u32>,
+    /// X11 desktop windows that take the whole output (the desktop itself, not a widget of the
+    /// desktop type such as conky): X window ids.
+    pub full_desktop: Vec<u32>,
+    /// Fullscreen and maximized states asked for before Kestrel knew the window's surface: set in
+    /// _NET_WM_STATE before the map (taken at the map request), or requested right after it (GTK
+    /// and SDL do): X window id, which state, on or off. Applied once the window is mapped and
+    /// its surface known.
+    pub early_state: Vec<(u32, EarlyState, bool)>,
+    /// X windows whose `_NET_WM_ICON` changed and is read again once [`ICON_SETTLE_MS`] passed.
+    pub icon_due: Vec<u32>,
+}
+
+/// A program that changes its icon often (a progress or an unread count drawn into it) is read
+/// once in this time, not on every change.
+const ICON_SETTLE_MS: u64 = 250;
+
+/// A size state an X11 window asks for (see `XwaylandState::early_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlyState {
+    Fullscreen,
+    Maximized,
+}
+
+/// What an X11 window asked for state `kind` before Kestrel knew its surface: the last of its
+/// requests for that state (its state before the map counts as the first), or nothing.
+pub(crate) fn early_state_wanted(requests: &[(EarlyState, bool)], kind: EarlyState) -> Option<bool> {
+    requests.iter().rev().find(|r| r.0 == kind).map(|r| r.1)
+}
+
+/// A connection of Kestrel's own to the X server, for the X keyboard focus, with its two atoms.
+pub struct XFocus {
+    conn: smithay::reexports::x11rb::rust_connection::RustConnection,
+    wm_protocols: u32,
+    wm_take_focus: u32,
+    net_wm_icon: u32,
 }
 
 fn no_cloexec(fd: RawFd) -> std::io::Result<()> {
@@ -148,7 +186,7 @@ pub fn start_xwayland(state: &mut Kestrel, handle: &LoopHandle<'static, Kestrel>
     }
 
     let client = state.dh.insert_client(wl_me, Arc::new(XWaylandClientData::new(Default::default()))).map_err(std::io::Error::other)?;
-    state.xwayland = Some(XwaylandState { child: Some(child), wm: None, sock: sock.clone(), override_redirect: Vec::new() });
+    state.xwayland = Some(XwaylandState { child: Some(child), wm: None, sock: sock.clone(), override_redirect: Vec::new(), focus: None, focused: None, full_desktop: Vec::new(), early_state: Vec::new(), icon_due: Vec::new() });
 
     // ready: Xwayland writes the display number to -displayfd
     let mut wm_me = Some(wm_me);
@@ -181,9 +219,325 @@ pub fn start_xwayland(state: &mut Kestrel, handle: &LoopHandle<'static, Kestrel>
     Ok(())
 }
 
+fn x11rb_current_time() -> u32 {
+    smithay::reexports::x11rb::CURRENT_TIME
+}
+
+/// A timestamp for X requests that must carry one (`WM_TAKE_FOCUS`; ICCCM forbids CurrentTime
+/// there, and a program then sets no focus): the X server's time is the shared monotonic clock in
+/// milliseconds. The coarse clock is never ahead of the one the server reads, and a time ahead of
+/// the server's is ignored.
+fn x11_now() -> u32 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+    (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32
+}
+
+/// Whether a window is an X11 desktop window (`_NET_WM_WINDOW_TYPE_DESKTOP`: a file manager's
+/// icons and background, XFCE's `xfdesktop`). It lies under every other window on every
+/// workspace, takes the whole output, has no title bar and is in no window list.
+pub fn is_desktop_bg(w: &crate::window::Window) -> bool {
+    matches!(&w.kind, crate::window::Kind::X11(x)
+        if !x.is_override_redirect() && x.window_type() == Some(smithay::xwayland::xwm::WmWindowType::Desktop))
+}
+
+/// Whether a new X11 desktop window is made as large as the output: the first one (the desktop
+/// itself), or one asking for at least three quarters of the output each way; a smaller one (a
+/// desktop widget such as conky) keeps its own size and place.
+pub fn desktop_takes_output(first: bool, size: smithay::utils::Size<i32, Logical>, out: smithay::utils::Size<i32, Logical>) -> bool {
+    first || (size.w * 4 >= out.w * 3 && size.h * 4 >= out.h * 3)
+}
+
+/// Moves the entries `is_bg` picks to the bottom of the stack (index 0 first), the rest keeping
+/// their order: what "below every other window" means for `Kestrel::windows`.
+pub fn desktop_to_bottom<T>(v: &mut Vec<T>, is_bg: impl Fn(&T) -> bool) {
+    let (mut bg, mut rest): (Vec<T>, Vec<T>) = std::mem::take(v).into_iter().partition(|w| is_bg(w));
+    bg.append(&mut rest);
+    *v = bg;
+}
+
+impl XwaylandState {
+    /// Makes sure Kestrel's own X connection (`focus`) is there; false when it cannot be made.
+    fn connect(&mut self) -> bool {
+        use smithay::reexports::x11rb::{
+            protocol::xproto::ConnectionExt,
+            rust_connection::{DefaultStream, RustConnection},
+        };
+        if self.focus.is_some() {
+            return true;
+        }
+        let conn = std::os::unix::net::UnixStream::connect(&self.sock)
+            .map_err(|e| e.to_string())
+            .and_then(|s| DefaultStream::from_unix_stream(s).map_err(|e| e.to_string()))
+            .and_then(|(s, _)| RustConnection::connect_to_stream(s, 0).map_err(|e| e.to_string()));
+        let atoms = |c: &RustConnection| -> Option<(u32, u32, u32)> {
+            let a = c.intern_atom(false, b"WM_PROTOCOLS").ok()?.reply().ok()?.atom;
+            let b = c.intern_atom(false, b"WM_TAKE_FOCUS").ok()?.reply().ok()?.atom;
+            let i = c.intern_atom(false, b"_NET_WM_ICON").ok()?.reply().ok()?.atom;
+            Some((a, b, i))
+        };
+        match conn {
+            Ok(conn) => match atoms(&conn) {
+                Some((wm_protocols, wm_take_focus, net_wm_icon)) => {
+                    self.focus = Some(XFocus { conn, wm_protocols, wm_take_focus, net_wm_icon });
+                    true
+                }
+                None => {
+                    log::warn!("x11 focus: atoms not interned");
+                    false
+                }
+            },
+            Err(e) => {
+                log::warn!("x11 focus: no X connection: {e}");
+                false
+            }
+        }
+    }
+
+    /// The `_NET_WM_ICON` of X window `win` as an own icon (the window's sizes, see
+    /// [`crate::window::own_icon_from_net_wm_icon`]); None when it has none. Only the sizes'
+    /// headers and then the pixels of the size kept are read (at most [`crate::window::OWN_ICON_MAX`]
+    /// square), not the whole property, which can hold megabytes. A broken connection is dropped,
+    /// to be made again.
+    fn read_icon(&mut self, win: u32) -> Option<crate::window::OwnIcon> {
+        use smithay::reexports::x11rb::{
+            errors::ReplyError,
+            protocol::xproto::{AtomEnum, ConnectionExt},
+        };
+        use crate::window::OWN_ICON_MAX;
+        if !self.connect() {
+            return None;
+        }
+        let f = self.focus.as_ref()?;
+        // Err(true): the connection broke; Err(false): no such window or property
+        let words = |at: u32, n: u32| -> Result<(Vec<u32>, u32), bool> {
+            match f.conn.get_property(false, win, f.net_wm_icon, AtomEnum::CARDINAL, at, n).map(|c| c.reply()) {
+                Ok(Ok(r)) if r.format == 32 => Ok((r.value.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect(), r.bytes_after)),
+                Ok(Ok(_)) | Ok(Err(ReplyError::X11Error(_))) => Err(false),
+                _ => Err(true),
+            }
+        };
+        // (offset of the pixels in words, side) of each square size that fits
+        let mut sizes: Vec<(u32, i32)> = Vec::new();
+        let mut at = 0u32;
+        for _ in 0..32 {
+            let (head, after) = match words(at, 2) {
+                Ok(v) => v,
+                Err(broken) => {
+                    if broken {
+                        self.focus = None;
+                        self.focused = None;
+                    }
+                    return None;
+                }
+            };
+            let (Some(&w), Some(&h)) = (head.first(), head.get(1)) else { break };
+            let n = w as u64 * h as u64;
+            // a size cut short ends the list
+            if w == 0 || h == 0 || n * 4 > after as u64 {
+                break;
+            }
+            if w == h && w <= OWN_ICON_MAX as u32 {
+                sizes.push((at + 2, w as i32));
+            }
+            if n * 4 == after as u64 {
+                break;
+            }
+            at = at + 2 + n as u32;
+        }
+        let k = crate::window::pick_own_icon(&sizes.iter().map(|s| s.1).collect::<Vec<_>>())?;
+        let (off, side) = sizes[k];
+        let px = match words(off, (side * side) as u32) {
+            Ok((px, _)) => px,
+            Err(broken) => {
+                if broken {
+                    self.focus = None;
+                    self.focused = None;
+                }
+                return None;
+            }
+        };
+        let mut data = vec![side as u32, side as u32];
+        data.extend(px);
+        crate::window::own_icon_from_net_wm_icon(&data)
+    }
+}
+
 impl Kestrel {
+    /// Reads X window `window`'s `_NET_WM_ICON` into its window's own icon; an open app window
+    /// is told when it changed.
+    fn x11_icon(&mut self, window: &X11Surface) {
+        let Some(i) = self.x11_index(window) else { return };
+        let Some(xs) = self.xwayland.as_mut() else { return };
+        let icon = xs.read_icon(window.window_id()).map(std::sync::Arc::new);
+        if self.windows[i].own_icon != icon {
+            self.windows[i].own_icon = icon;
+            self.own_icon_changed(i);
+            self.mark_dirty();
+        }
+    }
+
+    /// `_NET_WM_ICON` of X window `win` changed: read again once it settled ([`ICON_SETTLE_MS`]);
+    /// read at once where there is no event loop (tests).
+    fn x11_icon_changed(&mut self, win: u32) {
+        let Some(xs) = self.xwayland.as_mut() else { return };
+        if xs.icon_due.contains(&win) {
+            return;
+        }
+        let Some(handle) = self.loop_handle.clone() else {
+            if let Some(x) = self.x11_window_by_id(win) {
+                self.x11_icon(&x);
+            }
+            return;
+        };
+        xs.icon_due.push(win);
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(std::time::Duration::from_millis(ICON_SETTLE_MS));
+        let _ = handle.insert_source(timer, move |_, _, k: &mut Kestrel| {
+            if let Some(xs) = k.xwayland.as_mut() {
+                xs.icon_due.retain(|&w| w != win);
+            }
+            if let Some(x) = k.x11_window_by_id(win) {
+                k.x11_icon(&x);
+            }
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        });
+    }
+
+    fn x11_window_by_id(&self, win: u32) -> Option<X11Surface> {
+        self.windows.iter().find_map(|w| match &w.kind {
+            Kind::X11(x) if x.window_id() == win => Some(x.clone()),
+            _ => None,
+        })
+    }
+
+    /// Gives the X keyboard focus to the X11 window of `surface`, or to none when the keyboard
+    /// went to anything else. Kestrel's keyboard focus is the Wayland surface, which only tells
+    /// Xwayland; the X focus (`SetInputFocus`, `WM_TAKE_FOCUS` by the window's input model) is the
+    /// window manager's to set, and without it X11 programs never hear FocusIn: GTK 3 then keeps
+    /// the window in its unfocused look and never redraws it whole, so a dialog whose first
+    /// picture was lost stays in pieces, and keys go to whatever window is under the pointer.
+    pub(crate) fn x11_focus(&mut self, surface: Option<&WlSurface>) {
+        use smithay::reexports::x11rb::{
+            connection::Connection,
+            protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask, InputFocus},
+        };
+        use smithay::xwayland::xwm::WmInputModel;
+        let target = surface.and_then(|s| {
+            self.windows.iter().find(|w| w.is(s) && !is_desktop_bg(w)).and_then(|w| match &w.kind {
+                Kind::X11(x) if !x.is_override_redirect() => Some((x.window_id(), x.input_model())),
+                _ => None,
+            })
+        });
+        let Some(xs) = self.xwayland.as_mut() else { return };
+        if xs.wm.is_none() || (target.is_none() && xs.focused.is_none()) {
+            return;
+        }
+        if !xs.connect() {
+            return;
+        }
+        let f = xs.focus.as_ref().unwrap();
+        // the window Kestrel last gave the focus to: sent again unless the server says it still
+        // has it (a program can move the X focus itself)
+        if let (Some((win, _)), Some(had)) = (target, xs.focused) {
+            if had == win && f.conn.get_input_focus().ok().and_then(|c| c.reply().ok()).is_some_and(|r| r.focus == win) {
+                return;
+            }
+        }
+        let ok = match target {
+            Some((win, model)) => {
+                let (set, take) = match model {
+                    WmInputModel::None => (false, false),
+                    WmInputModel::Passive => (true, false),
+                    WmInputModel::LocallyActive => (true, true),
+                    WmInputModel::GloballyActive => (false, true),
+                };
+                let mut ok = true;
+                if set {
+                    ok &= f.conn.set_input_focus(InputFocus::NONE, win, x11rb_current_time()).is_ok();
+                }
+                if take {
+                    let ev = ClientMessageEvent::new(32, win, f.wm_protocols, [f.wm_take_focus, x11_now(), 0, 0, 0]);
+                    ok &= f.conn.send_event(false, win, EventMask::NO_EVENT, ev).is_ok();
+                }
+                ok
+            }
+            None => f.conn.set_input_focus(InputFocus::NONE, 0u32, x11rb_current_time()).is_ok(),
+        };
+        let ok = ok && f.conn.flush().is_ok();
+        if ok {
+            xs.focused = target.map(|t| t.0);
+        } else {
+            // the X server went away (or restarted): connect again next time
+            xs.focus = None;
+            xs.focused = None;
+        }
+    }
+
     fn x11_index(&self, w: &X11Surface) -> Option<usize> {
         self.windows.iter().position(|x| x.is_x11(w))
+    }
+
+    /// A request for `kind` from a window whose surface is not known yet: kept for
+    /// `x11_apply_early_state`.
+    fn x11_early(&mut self, window: &X11Surface, kind: EarlyState, on: bool) {
+        if let Some(x) = self.xwayland.as_mut() {
+            x.early_state.push((window.window_id(), kind, on));
+        }
+    }
+
+    /// Once a mapped window's surface is known: the fullscreen and maximized state it set before
+    /// its map (_NET_WM_STATE), or asked for since, is given to it (a game that starts fullscreen).
+    /// The X11 window's own state already says so (it is read from _NET_WM_STATE), so the size and
+    /// place are what is applied here.
+    fn x11_apply_early_state(&mut self, window: &X11Surface) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as TState;
+        let Some(s) = window.wl_surface() else { return };
+        if self.x11_index(window).is_none() {
+            return;
+        }
+        let id = window.window_id();
+        let mut reqs = Vec::new();
+        if let Some(x) = self.xwayland.as_mut() {
+            x.early_state.retain(|e| if e.0 == id { reqs.push((e.1, e.2)); false } else { true });
+        }
+        for (kind, st) in [(EarlyState::Maximized, TState::Maximized), (EarlyState::Fullscreen, TState::Fullscreen)] {
+            let has = self.x11_index(window).is_some_and(|i| self.windows[i].has_state(st));
+            let want = match early_state_wanted(&reqs, kind) {
+                Some(true) => true,
+                Some(false) if has => false,
+                _ => continue,
+            };
+            match kind {
+                EarlyState::Maximized => self.set_maximized(&s, want),
+                EarlyState::Fullscreen => self.set_fullscreen(&s, want),
+            }
+        }
+    }
+
+    /// Desktop windows stay at the bottom of the stack (a raise or a new window put on top of
+    /// them does not change that).
+    pub(crate) fn keep_desktop_bottom(&mut self) {
+        if self.windows.iter().any(is_desktop_bg) {
+            desktop_to_bottom(&mut self.windows, is_desktop_bg);
+        }
+    }
+
+    /// Whether the X11 desktop window `x` takes the whole output (see `full_desktop`).
+    pub(crate) fn is_full_desktop(&self, x: &X11Surface) -> bool {
+        self.xwayland.as_ref().is_some_and(|s| s.full_desktop.contains(&x.window_id()))
+    }
+
+    /// The desktop windows that fill the output take the whole output (it changed size, or they
+    /// asked for another).
+    pub(crate) fn fit_desktop_windows(&mut self) {
+        let full = Rectangle::new((0, 0).into(), self.output_size());
+        let ids = self.xwayland.as_ref().map(|s| s.full_desktop.clone()).unwrap_or_default();
+        for w in self.windows.iter_mut().filter(|w| is_desktop_bg(w) && matches!(&w.kind, Kind::X11(x) if ids.contains(&x.window_id()))) {
+            w.loc = full.loc;
+            if let Kind::X11(x) = &w.kind {
+                let _ = x.configure(full);
+            }
+        }
     }
 
     /// Override-redirect X11 windows to draw above everything, with their positions.
@@ -217,19 +571,58 @@ impl XwmHandler for Kestrel {
         if window.set_mapped(true).is_err() {
             return;
         }
+        // XFCE's desktop (Fedora's xfdesktop has no Wayland support): under every window, the
+        // whole output, and it does not take the keyboard; in app-window mode it gets no Android
+        // window. Only the first desktop window, or one asking for about the output's size, is
+        // made full size: a desktop widget (conky) keeps its own size and place.
+        if !window.is_override_redirect() && window.window_type() == Some(smithay::xwayland::xwm::WmWindowType::Desktop) {
+            let out = self.output_size();
+            let g = window.geometry();
+            let first = !self.windows.iter().any(is_desktop_bg);
+            let mut w = Window::new(Kind::X11(window.clone()));
+            w.mapped = true;
+            w.workspace = self.workspaces.active;
+            w.loc = g.loc;
+            self.windows.insert(0, w);
+            if desktop_takes_output(first, g.size, out) {
+                if let Some(x) = self.xwayland.as_mut() {
+                    x.full_desktop.push(window.window_id());
+                }
+            } else {
+                let _ = window.configure(g);
+            }
+            self.fit_desktop_windows();
+            self.keep_desktop_bottom();
+            self.mark_dirty();
+            return;
+        }
+        // the state it set before the map (a game starting fullscreen) is given once its surface is known
+        if window.is_maximized() {
+            self.x11_early(&window, EarlyState::Maximized, true);
+        }
+        if window.is_fullscreen() {
+            self.x11_early(&window, EarlyState::Fullscreen, true);
+        }
         let mut size = window.geometry().size;
         let mut w = Window::new(Kind::X11(window.clone()));
         w.mapped = true;
         w.workspace = self.workspaces.active;
         let area = self.usable_area();
-        w.loc = (area.loc.x + ((area.size.w - size.w) / 2).max(0), area.loc.y + ((area.size.h - size.h) / 2).max(0)).into();
+        let fixed = matches!((window.min_size(), window.max_size()), (Some(a), Some(b)) if a == b && b.w > 0);
+        // on Kestrel's own desktop a window larger than the usable area opens at the area's size
+        // (not below its minimum), as Wayland windows do
+        // a window with Kestrel's bar fits under it, and is centred in what the bar leaves
+        let bar = if self.x11_ssd(&window) { crate::deco::BAR_H } else { 0 };
+        if !(self.per_app || self.nested || self.touch) {
+            let min = window.min_size().unwrap_or_default();
+            size = crate::shell::fit_rect(Rectangle::new(area.loc, size), area, bar, fixed, min).size;
+        }
+        let under_bar = Rectangle::new((area.loc.x, area.loc.y + bar).into(), (area.size.w, (area.size.h - bar).max(0)).into());
+        w.loc = crate::shell::centred_in(under_bar, size);
         if self.per_app {
             w.loc = (0, 0).into(); // its own Android window
         }
-        let fixed = matches!((window.min_size(), window.max_size()), (Some(a), Some(b)) if a == b && b.w > 0);
-        if self.touch && !self.per_app && window.is_transient_for().is_none() && !fixed
-            && matches!(window.window_type(), None | Some(smithay::xwayland::xwm::WmWindowType::Normal))
-        {
+        if self.touch && !self.per_app && crate::shell::touch_maximizes_x11(window.is_transient_for().is_some(), fixed, window.window_type()) {
             // touch shell: a main window opens maximized in the area the bars leave
             w.loc = area.loc;
             size = area.size;
@@ -244,15 +637,39 @@ impl XwmHandler for Kestrel {
             w.set_state(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen, true);
         }
         let _ = window.configure(Rectangle::new(w.loc, size));
+        let id = w.id;
         self.windows.push(w);
-        if self.per_app {
-            let last = self.windows.len() - 1;
-            self.open_app_window(last);
+        // its own icon, before an app window opens (which fetches it)
+        self.x11_icon(&window);
+        // a window with Kestrel's bar (X11 windows that draw no frame of their own) is placed so
+        // the bar is on screen
+        let i = self.windows.len() - 1;
+        let before = self.windows[i].loc;
+        self.keep_bar_reachable(i, size);
+        if self.windows[i].loc != before {
+            let _ = window.configure(Rectangle::new(self.windows[i].loc, size));
         }
+        self.keep_desktop_bottom();
+        if self.per_app {
+            // found by id: keeping the desktop at the bottom may have moved it
+            if let Some(i) = self.windows.iter().position(|w| w.id == id) {
+                self.open_app_window(i);
+            }
+        }
+        self.x11_apply_early_state(&window);
         if let Some(s) = window.wl_surface() {
             self.focus(Some(&s));
         }
         self.mark_dirty();
+    }
+
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: smithay::xwayland::xwm::WmWindowProperty) {
+        // the icon (a program changing it later; Smithay reports atoms it does not know as `Other`)
+        if let smithay::xwayland::xwm::WmWindowProperty::Other(atom) = property {
+            if self.xwayland.as_ref().and_then(|x| x.focus.as_ref()).is_some_and(|f| f.net_wm_icon == atom) {
+                self.x11_icon_changed(window.window_id());
+            }
+        }
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -265,6 +682,13 @@ impl XwmHandler for Kestrel {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        // the X server dropped its focus with the window: a focus given to it again (a dialog
+        // shown again) is sent again
+        if let Some(x) = self.xwayland.as_mut() {
+            if x.focused == Some(window.window_id()) {
+                x.focused = None;
+            }
+        }
         if let Some(i) = self.x11_index(&window) {
             let id = self.windows[i].id;
             self.close_app_window(id);
@@ -274,6 +698,9 @@ impl XwmHandler for Kestrel {
         }
         if let Some(x) = self.xwayland.as_mut() {
             x.override_redirect.retain(|w| w != &window);
+            x.full_desktop.retain(|&id| id != window.window_id());
+            x.early_state.retain(|e| e.0 != window.window_id());
+            x.icon_due.retain(|&id| id != window.window_id());
         }
         if !window.is_override_redirect() {
             let _ = window.set_mapped(false);
@@ -303,6 +730,10 @@ impl XwmHandler for Kestrel {
         if let Some(size) = host {
             g.size = size;
         }
+        // a desktop window that fills the output keeps the whole output
+        if self.is_full_desktop(&window) {
+            g = Rectangle::new((0, 0).into(), self.output_size());
+        }
         let _ = window.configure(g);
     }
 
@@ -311,23 +742,27 @@ impl XwmHandler for Kestrel {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(s) = window.wl_surface() {
-            self.set_maximized(&s, true);
+        match window.wl_surface() {
+            Some(s) => self.set_maximized(&s, true),
+            None => self.x11_early(&window, EarlyState::Maximized, true),
         }
     }
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(s) = window.wl_surface() {
-            self.set_maximized(&s, false);
+        match window.wl_surface() {
+            Some(s) => self.set_maximized(&s, false),
+            None => self.x11_early(&window, EarlyState::Maximized, false),
         }
     }
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(s) = window.wl_surface() {
-            self.set_fullscreen(&s, true);
+        match window.wl_surface() {
+            Some(s) => self.set_fullscreen(&s, true),
+            None => self.x11_early(&window, EarlyState::Fullscreen, true),
         }
     }
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(s) = window.wl_surface() {
-            self.set_fullscreen(&s, false);
+        match window.wl_surface() {
+            Some(s) => self.set_fullscreen(&s, false),
+            None => self.x11_early(&window, EarlyState::Fullscreen, false),
         }
     }
     fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -385,6 +820,10 @@ impl XwmHandler for Kestrel {
     }
 
     fn active_window_request(&mut self, _xwm: XwmId, window: X11Surface, _timestamp: u32, _current: Option<X11Surface>) {
+        // the desktop asking to be active neither rises nor takes the keyboard from an app
+        if self.x11_index(&window).is_some_and(|i| is_desktop_bg(&self.windows[i])) {
+            return;
+        }
         if let Some(s) = window.wl_surface() {
             self.raise(&s);
             self.focus(Some(&s));
@@ -404,6 +843,55 @@ impl XWaylandShellHandler for Kestrel {
                 self.focus(Some(&wl_surface));
             }
         }
+        self.x11_apply_early_state(&window);
         self.mark_dirty();
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::{desktop_takes_output, desktop_to_bottom, early_state_wanted, EarlyState};
+
+    #[test]
+    fn early_state_the_last_request_of_a_state_counts() {
+        use EarlyState::{Fullscreen as F, Maximized as M};
+        // nothing asked: nothing to apply
+        assert_eq!(early_state_wanted(&[], F), None);
+        // set before the map (taken at the map request) or requested right after it
+        assert_eq!(early_state_wanted(&[(F, true)], F), Some(true));
+        // the last request of that state counts; another state's requests do not
+        assert_eq!(early_state_wanted(&[(F, true), (M, true), (F, false)], F), Some(false));
+        assert_eq!(early_state_wanted(&[(F, true), (M, true), (F, false)], M), Some(true));
+        assert_eq!(early_state_wanted(&[(F, true)], M), None);
+    }
+
+    #[test]
+    fn only_the_desktop_itself_takes_the_whole_output() {
+        let out = (1691, 1056).into();
+        // the first desktop window, whatever it asks for
+        assert!(desktop_takes_output(true, (200, 300).into(), out));
+        // a later one asking for about the output's size
+        assert!(desktop_takes_output(false, (1691, 1056).into(), out));
+        assert!(desktop_takes_output(false, (1300, 800).into(), out));
+        // a widget of the desktop type (conky) keeps its size
+        assert!(!desktop_takes_output(false, (300, 600).into(), out));
+        assert!(!desktop_takes_output(false, (1691, 400).into(), out));
+    }
+
+    #[test]
+    fn desktop_windows_go_under_the_others_in_order() {
+        // (name, is the desktop)
+        let mut v = vec![("a", false), ("bg", true), ("b", false), ("c", false)];
+        desktop_to_bottom(&mut v, |w| w.1);
+        assert_eq!(v.iter().map(|w| w.0).collect::<Vec<_>>(), ["bg", "a", "b", "c"]);
+        // a raise (the desktop moved to the top) is undone
+        let bg = v.remove(0);
+        v.push(bg);
+        desktop_to_bottom(&mut v, |w| w.1);
+        assert_eq!(v.iter().map(|w| w.0).collect::<Vec<_>>(), ["bg", "a", "b", "c"]);
+        // nothing to move
+        let mut none = vec![("a", false), ("b", false)];
+        desktop_to_bottom(&mut none, |w| w.1);
+        assert_eq!(none, [("a", false), ("b", false)]);
     }
 }

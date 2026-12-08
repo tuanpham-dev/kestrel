@@ -338,4 +338,20 @@ class SystemsTest {
         assertFalse(Systems.handlesHttps(listOf("Hidden=true", "MimeType=x-scheme-handler/https;")))
         assertFalse(Systems.handlesHttps(listOf("Exec=/usr/bin/kestrel-open %u", "MimeType=x-scheme-handler/https;")))
     }
+
+    @Test fun theTouchShellGetsAppWindowsAsXfceDoes() {
+        // Automatic: app windows in DeX, one desktop otherwise; the Touch shell on any desktop like XFCE
+        for (d in listOf("xfce", "touch", "plasma-apps", "gnome-apps")) {
+            assertTrue(d, Systems.appWindows(d, "auto", dex = true))
+            assertFalse(d, Systems.appWindows(d, "auto", dex = false))
+            assertTrue(d, Systems.appWindows(d, null, dex = true))
+            assertTrue(d, Systems.appWindows(d, "apps", dex = false))
+            assertFalse(d, Systems.appWindows(d, "one", dex = true))
+        }
+        // KDE Plasma and GNOME run their own compositor inside Kestrel's window: never
+        for (d in listOf("plasma", "gnome")) {
+            assertFalse(d, Systems.appWindows(d, "auto", dex = true))
+            assertFalse(d, Systems.appWindows(d, "apps", dex = true))
+        }
+    }
 }

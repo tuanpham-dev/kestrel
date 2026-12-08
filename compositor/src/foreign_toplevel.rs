@@ -101,7 +101,7 @@ fn new_handle(dh: &DisplayHandle, m: &ZwlrForeignToplevelManagerV1, surface: &Wl
 
 impl Kestrel {
     pub fn refresh_foreign_toplevels(&mut self) {
-        let current: Vec<(WlSurface, bool)> = self.windows.iter().filter(|w| w.mapped).filter_map(|w| Some((w.wl_surface()?, w.minimized))).collect();
+        let current: Vec<(WlSurface, bool)> = self.windows.iter().filter(|w| w.mapped && !crate::xwayland::is_desktop_bg(w)).filter_map(|w| Some((w.wl_surface()?, w.minimized))).collect();
         let dh = self.dh.clone();
         // gone
         let alive: Vec<ObjectId> = current.iter().map(|(s, _)| s.id()).collect();
@@ -184,6 +184,9 @@ impl Dispatch2<ZwlrForeignToplevelHandleV1, Kestrel> for HandleData {
                     state.windows[i].minimized = false;
                     let w = state.windows[i].workspace;
                     state.activate_workspace(w);
+                    // in app windows (DeX) its Android window comes to the front: the task list of
+                    // the desktop window (XFCE's panel, the Touch shell's Apps) picked it
+                    state.app_window_to_front(i, "a task list picked it");
                 }
                 state.raise(&surface);
                 state.focus(Some(&surface));

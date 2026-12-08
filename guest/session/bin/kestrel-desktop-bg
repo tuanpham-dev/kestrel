@@ -1,0 +1,62 @@
+#!/bin/sh
+# The XFCE desktop's background and icons (the 51-xfdesktop service runs this). Where the system's xfdesktop can run on
+# Wayland (it links the layer-shell library: Debian's and Arch's), it runs there, a background surface of its own. Fedora
+# builds xfdesktop for X11 only ("not built with Wayland support"): it then runs on Kestrel's X server (Xwayland), where
+# the compositor keeps its desktop window under every other window, full size, out of the window lists. With no xfdesktop
+# or no X server, the wallpaper program draws the picture (no icons, no menu); it also does when xfdesktop
+# exits with an error within 5 seconds of its start three times in a row (each failure is logged to stderr).
+#   kestrel-desktop-bg
+#   kestrel-desktop-bg --repair [SERVICES-DIR]   the start-time step (06-kestrel-setup, root): removes Fedora's old image
+#       override of 51-xfdesktop (swaybg only, no icons) when the file holds exactly the image's text; any other file stays
+# KESTREL_DESKTOP_BG_PRINT=1 prints the choice (wayland, x11 or wallpaper) and runs nothing.
+if [ "${1:-}" = --repair ]; then
+    o=${2:-/etc/kestrel/services}/51-xfdesktop
+    want="# Desktop background: Fedora's xfdesktop has no Wayland support, so swaybg draws the wallpaper
+desktop=xfce
+exec=exec swaybg -m fill -i /usr/share/backgrounds/xfce/xfce-shapes.svg"
+    [ -f "$o" ] && [ "$(cat "$o")" = "$want" ] && rm -f "$o"
+    exit 0
+fi
+pic=/usr/share/backgrounds/xfce/xfce-shapes.svg
+choice=wallpaper
+if command -v xfdesktop >/dev/null 2>&1; then
+    if ldd "$(command -v xfdesktop)" 2>/dev/null | grep -qi 'layer-shell'; then
+        choice=wayland
+    else
+        # Kestrel's X server: its socket is in /tmp/.X11-unix, the display number in DISPLAY (":0")
+        d=${DISPLAY:-:0}
+        n=${d#:}; n=${n%%.*}
+        i=0
+        while [ ! -S "/tmp/.X11-unix/X$n" ] && [ "$i" -lt 100 ] && [ "${KESTREL_DESKTOP_BG_PRINT:-}" != 1 ]; do sleep 0.1; i=$((i + 1)); done
+        [ -S "/tmp/.X11-unix/X$n" ] && choice=x11
+    fi
+fi
+[ "${KESTREL_DESKTOP_BG_PRINT:-}" = 1 ] && { echo "$choice"; exit 0; }
+case "$choice" in
+    wayland|x11)
+        # run it here (not exec) to see how it ends: an error exit within 5 seconds of the start is "it cannot run
+        # here" (tried up to 3 times, an early start can fail once), and the wallpaper program takes over; a stop from
+        # init, or an exit after a while, is passed on
+        stopping=; pid=
+        trap 'stopping=1; [ -z "$pid" ] || kill "$pid" 2>/dev/null' TERM INT HUP
+        try=1
+        while :; do
+            t0=$(date +%s)
+            if [ "$choice" = x11 ]; then GDK_BACKEND=x11 DISPLAY=${DISPLAY:-:0} xfdesktop --disable-wm-check & else xfdesktop --disable-wm-check & fi
+            pid=$!
+            wait "$pid"; rc=$?
+            # a trapped signal ends the first wait early: wait for the program itself
+            [ -z "$stopping" ] || { wait "$pid" 2>/dev/null; exit $rc; }
+            if [ "$rc" != 0 ] && [ $(( $(date +%s) - t0 )) -lt 5 ]; then
+                echo "kestrel-desktop-bg: xfdesktop ($choice) exited with status $rc right after its start (try $try of 3)" >&2
+                [ "$try" -lt 3 ] || { echo "kestrel-desktop-bg: falling back to swaybg" >&2; trap - TERM INT HUP; exec swaybg -m fill -i "$pic"; }
+                try=$((try + 1)); sleep 1
+                [ -z "$stopping" ] || exit $rc
+                continue
+            fi
+            break
+        done
+        trap - TERM INT HUP
+        exit $rc ;;
+    *) exec swaybg -m fill -i "$pic" ;;
+esac

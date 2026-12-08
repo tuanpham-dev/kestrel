@@ -59,6 +59,8 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
     private var closedByLinux = false
     /** The app's icon from its .desktop file, for the taskbar and recents (null: Kestrel's). */
     private var icon: android.graphics.Bitmap? = null
+    /** The icon is the desktop entry's, which the window's own never replaces. */
+    @Volatile private var entryIcon = false
     private val cursorListener: (Compositor.Cursor) -> Unit = { c -> view.post { view.pointerIcon = c.icon(this); if (::pointer.isInitialized) pointer.invalidate() } }
     private val captureListener: () -> Unit = { if (::pointer.isInitialized) pointer.postInvalidate() }
 
@@ -68,6 +70,8 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
     /** The Linux app id, and whether this is an app's main window (no parent): only those are remembered. */
     private var appId = ""
     private var mainWindow = false
+    /** The key this main window's place is kept under (see [WindowPlaces.placeKey]). */
+    private var placeKey = ""
     /** Places are recorded only where this window can float (DeX, a pop-up window seen, or opened from a stored place). */
     private var canFloat = false
     /** The last floating bounds of this window (kept while it is maximized, so it goes back to them). */
@@ -95,20 +99,18 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         title(intent.getStringExtra(EXTRA_TITLE) ?: "Linux")
         appId = intent.getStringExtra(EXTRA_APP_ID) ?: ""
         mainWindow = intent.getBooleanExtra(EXTRA_MAIN, false)
+        placeKey = WindowPlaces.placeKey(appId, intent.getBooleanExtra(EXTRA_FIXED, false))
         canFloat = intent.getBooleanExtra(EXTRA_FROM_PLACE, false) || Compositor.isDex(this) || isInMultiWindowMode
-        if (mainWindow && appId.isNotEmpty()) WindowPlaces.get(this, placeSystem(), appId)?.let { lastFloat = android.graphics.Rect(it.x, it.y, it.x + it.w, it.y + it.h) }
+        if (mainWindow && appId.isNotEmpty()) WindowPlaces.get(this, placeSystem(), placeKey)?.let { lastFloat = android.graphics.Rect(it.x, it.y, it.x + it.w, it.y + it.h) }
         kotlin.concurrent.thread(name = "kestrel-window-icon") {
-            var bmp = if (appId.isEmpty()) null else try {
+            val entry = if (appId.isEmpty()) null else try {
                 val apps = GuestApps(app.kestrel.linux.session.Paths(this))
                 apps.forAppId(appId)?.let { apps.icon(it.icon) } ?: apps.icon(appId)
             } catch (e: Throwable) { null } // a broken icon must not take the app down
-            // no desktop entry names it (a Windows program started from the file manager): the
-            // icon the window gave itself, which it may set only after it is shown
-            for (wait in longArrayOf(0, 2000)) {
-                if (bmp != null || isDestroyed) break
-                if (wait > 0) Thread.sleep(wait)
-                bmp = try { Compositor.windowIcon(id) } catch (e: Throwable) { null }
-            }
+            entryIcon = entry != null
+            // no desktop entry icon (none names one the theme has, or a Windows program started from the file
+            // manager): the icon the window gave itself; one it sets or changes later comes as an event (refreshOwnIcon)
+            val bmp = entry ?: try { Compositor.windowIcon(id) } catch (e: Throwable) { null }
             if (bmp != null) runOnUiThread { if (!isDestroyed) { icon = bmp; title(title.toString()) } }
         }
         // full screen reaches into the camera cutout, as the desktop window does (bars: applyBars)
@@ -180,7 +182,7 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         if (!maximized && !imeUp()) lastFloat = android.graphics.Rect(cur)
         val b = lastFloat ?: cur
         val place = WindowPlaces.Place(maximized, b.left, b.top, b.width(), b.height())
-        if (WindowPlaces.put(this, placeSystem(), appId, place)) android.util.Log.i("kestrel-windows", "place '$appId' max ${place.max} ${place.x},${place.y} ${place.w}x${place.h}")
+        if (WindowPlaces.put(this, placeSystem(), placeKey, place)) android.util.Log.i("kestrel-windows", "place '$placeKey' max ${place.max} ${place.x},${place.y} ${place.w}x${place.h}")
     }
 
     /** Android's keyboard is up over this window: by its insets, or (a pop-up window gets none) by the visible frame. */
@@ -368,6 +370,32 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         if (::view.isInitialized) { window.decorView.removeCallbacks(placeSave); window.decorView.postDelayed(placeSave, 300) }
     }
 
+    /** The window set or changed its own icon: fetched again and put on the task (not when the desktop entry's icon is shown). */
+    fun refreshOwnIcon() {
+        if (entryIcon) return
+        // one fetch at a time: changes that come while one runs are fetched once after it
+        synchronized(iconFetch) {
+            if (iconFetch[0]) { iconFetch[1] = true; return }
+            iconFetch[0] = true
+        }
+        kotlin.concurrent.thread(name = "kestrel-window-icon") {
+            while (true) {
+                val bmp = try { Compositor.windowIcon(id) } catch (e: Throwable) { null }
+                runOnUiThread { if (!isDestroyed && !entryIcon) { icon = bmp; title(title.toString()) } }
+                synchronized(iconFetch) {
+                    if (!iconFetch[1] || isDestroyed) { iconFetch[0] = false; iconFetch[1] = false; return@thread }
+                    iconFetch[1] = false
+                }
+            }
+        }
+    }
+    /** An own-icon fetch is running, and another change came meanwhile. */
+    private val iconFetch = BooleanArray(2)
+
+    /** A fixed-size window taken for its program's main window turned out to be a dialog (a resizable window of the
+     *  program followed): its place is no longer remembered. */
+    fun notMain() { mainWindow = false }
+
     fun title(t: String) {
         title = t.ifEmpty { "Linux" }
         val label = title.toString()
@@ -403,7 +431,7 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         super.onWindowFocusChanged(hasFocus)
         if (::input.isInitialized) {
             // only the live window (one restored for a toplevel gone is not)
-            if (hasFocus && current) { app.kestrel.linux.input.SystemKeys.apply(this); app.kestrel.linux.input.KeyCaptureService.focus(input) }
+            if (hasFocus && current) { val dex = app.kestrel.linux.Compositor.isDex(this); app.kestrel.linux.input.SystemKeys.apply(this, dex); app.kestrel.linux.input.KeyCaptureService.focus(input, dex) }
             else app.kestrel.linux.input.KeyCaptureService.unfocus(input)
         }
         if (::input.isInitialized) uiChanged()
@@ -463,6 +491,8 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_SESSION = "session"
         /** An app's main window (no parent): its place is remembered. */
         const val EXTRA_MAIN = "main"
+        /** A main window that cannot be resized: its place is kept apart (see [WindowPlaces.placeKey]). */
+        const val EXTRA_FIXED = "fixed"
         /** Opened at a remembered place (so it can float here). */
         const val EXTRA_FROM_PLACE = "from_place"
         /** The top of the launch bounds asked for (no extra: none asked). */
@@ -481,18 +511,30 @@ object AppWindows {
     /** Closed by Linux before their window registered: the window closes itself when it does. */
     private val closed = HashSet<Int>()
 
-    @Synchronized fun register(id: Int, a: WindowActivity) { open[id] = WeakReference(a); pending.remove(id); maxAsked.remove(id)?.let { a.maxOnResume = it } }
+    @Synchronized fun register(id: Int, a: WindowActivity) { open[id] = WeakReference(a); pending.remove(id); maxAsked.remove(id)?.let { a.maxOnResume = it }; waitingDone(a, id) }
     /** Maximize asked for before the window registered (a program that starts maximized). */
     private val maxAsked = HashMap<Int, Boolean>()
     @Synchronized fun unregister(id: Int, a: WindowActivity) {
-        if (open[id]?.get() === a) { open.remove(id); modalParent.remove(id); dialogParent.remove(id); minimized.remove(id); focusOrder.remove(id); mainApp.remove(id) }
+        if (open[id]?.get() === a) { open.remove(id); modalParent.remove(id); dialogParent.remove(id); minimized.remove(id); focusOrder.remove(id); mainApp.remove(id); dialogLike.remove(id); fixedMain.remove(id) }
     }
     /** Main windows (no parent) by their app id: a second one of an app opens stepped from the first. */
     private val mainApp = HashMap<Int, String>()
+    /** Windows the compositor said look like dialogs by their own hints, until they open: true a dialog (modal, a
+     *  dialog type), false only a fixed size. */
+    private val dialogLike = HashMap<Int, Boolean>()
+    /** Fixed-size windows taken for their program's main window (no main window was open). */
+    private val fixedMain = HashSet<Int>()
 
     /** Main windows of [appId] open or asked for, other than [id]. */
     @Synchronized private fun openOf(appId: String, id: Int): Int =
         mainApp.count { (k, v) -> k != id && v == appId && (k in open || k in pending) }
+
+    /** The main window of [appId] open now that its dialogs go over (the one used last), other than [id]; null: none. */
+    @Synchronized private fun ownerOf(appId: String, id: Int): Int? {
+        if (appId.isEmpty()) return null
+        val mine = mainApp.filter { (k, v) -> k != id && v == appId && k in open }.keys
+        return focusOrder.lastOrNull { it in mine } ?: mine.firstOrNull()
+    }
 
     /**
      * How a window opens at a remembered [place] (on One UI a full-screen windowing mode in the launch
@@ -553,6 +595,36 @@ object AppWindows {
         }
     }
 
+    /** A window not started this long after it was asked for was held back by Android (see [waiting]). */
+    private const val WAITING_AFTER_MS = 2500L
+    private const val WAITING_CHANNEL = "windows"
+
+    /**
+     * Window [id] of a Linux program was not started: Android starts no activity for an app with no window in front
+     * (background start limits; the program opened it while another app was in front). A notification names it, and a
+     * tap opens it (a start the user asked for is allowed); bringing any Kestrel window to the front opens it too
+     * ([retryPending]). One notification per window, gone once the window is there or Linux closed it.
+     */
+    private fun waiting(ctx: android.content.Context, id: Int, title: String, i: android.content.Intent, opts: Bundle?) {
+        android.util.Log.i("kestrel-windows", "window $id not started: no Kestrel window in front; told by a notification")
+        val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
+        nm.createNotificationChannel(android.app.NotificationChannel(WAITING_CHANNEL, "Linux windows waiting to open", android.app.NotificationManager.IMPORTANCE_DEFAULT))
+        val pi = android.app.PendingIntent.getActivity(ctx, id, i, android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT, opts)
+        val n = android.app.Notification.Builder(ctx, WAITING_CHANNEL)
+            .setSmallIcon(app.kestrel.linux.R.drawable.ic_stat_kestrel)
+            .setContentTitle(title.ifEmpty { "A Linux window" })
+            .setContentText("A Linux program opened a window. Tap to show it.")
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .build()
+        try { nm.notify(WAITING_TAG, id, n) } catch (e: Exception) { android.util.Log.w("kestrel-windows", "window $id: $e") }
+    }
+    private const val WAITING_TAG = "window-waiting"
+
+    private fun waitingDone(ctx: android.content.Context, id: Int) =
+        ctx.getSystemService(android.app.NotificationManager::class.java).cancel(WAITING_TAG, id)
+
     /**
      * Android may not start a window while no Kestrel window is in front (background start
      * limits): windows still not there after 2 s are asked for again when a Kestrel window
@@ -599,7 +671,7 @@ object AppWindows {
 
     /**
      * Called from the compositor thread (kind 0 open, 1 title, 2 close, 3 minimize, 4 drag
-     * start, 5 drag end, 6 to the front, 7 maximize: w 1 on, 0 off). For an open, [parent] is the window it is a dialog of (0: none),
+     * start, 5 drag end, 6 to the front, 7 maximize: w 1 on, 0 off, 8 its own icon set or changed, 9 a dialog by its own hints, before its open). For an open, [parent] is the window it is a dialog of (0: none),
      * negative when the dialog is modal.
      */
     fun onEvent(ctx: android.content.Context, kind: Int, id: Int, title: String, appId: String, w: Int, h: Int, parent: Int) {
@@ -607,15 +679,29 @@ object AppWindows {
         android.util.Log.i("kestrel-windows", "event $kind window $id '$title' app '$appId' ${w}x$h parent $parent")
         when (kind) {
             0 -> main.post {
-                synchronized(this) {
+                // a dialog that names no parent goes over the program's main window; one with no main window yet
+                // is not the program's main window (WindowPlaces.roleOf)
+                val role = synchronized(this) {
                     closed.remove(id)
+                    val hint = dialogLike.remove(id)
+                    val r = WindowPlaces.roleOf(parent, hint == true, hint == false, ownerOf(appId, id))
                     if (parent < 0) modalParent[id] = -parent
-                    if (parent != 0) dialogParent[id] = kotlin.math.abs(parent)
-                    if (parent == 0 && appId.isNotEmpty()) mainApp[id] = appId
+                    if (r.over != 0) dialogParent[id] = r.over
+                    if (r.main && appId.isNotEmpty()) mainApp[id] = appId
+                    if (r.main && r.fixed) fixedMain += id
+                    // a resizable window of a program whose fixed-size window was taken for its main window: that
+                    // one was a dialog (a start-up question); it no longer counts as a main window, and its place
+                    // is not kept
+                    if (r.main && !r.fixed && appId.isNotEmpty()) {
+                        val was = fixedMain.filter { mainApp[it] == appId }
+                        for (k in was) { fixedMain.remove(k); mainApp.remove(k); get(k)?.let { a -> a.runOnUiThread { a.notMain() } } }
+                        if (was.isNotEmpty()) WindowPlaces.remove(ctx, app.kestrel.linux.session.SessionService.stateSystem ?: app.kestrel.linux.session.Paths(ctx).system, WindowPlaces.placeKey(appId, true))
+                    }
+                    r
                 }
                 // a main window opens where the app's was last left
                 val sys = app.kestrel.linux.session.SessionService.stateSystem ?: app.kestrel.linux.session.Paths(ctx).system
-                val stored = if (parent == 0) WindowPlaces.get(ctx, sys, appId) else null
+                val stored = if (role.main) WindowPlaces.get(ctx, sys, WindowPlaces.placeKey(appId, role.fixed)) else null
                 val place = stored?.let {
                     WindowPlaces.launchPlace(it, openOf(appId, id), Math.round(32 * ctx.resources.displayMetrics.density), synchronized(this) { usableArea(ctx) })
                 }
@@ -623,20 +709,27 @@ object AppWindows {
                     .setData(android.net.Uri.parse("kestrel://window/$id"))
                     .putExtra(WindowActivity.EXTRA_ID, id).putExtra(WindowActivity.EXTRA_TITLE, title).putExtra(WindowActivity.EXTRA_APP_ID, appId)
                     .putExtra(WindowActivity.EXTRA_SESSION, Compositor.session)
-                    .putExtra(WindowActivity.EXTRA_MAIN, parent == 0).putExtra(WindowActivity.EXTRA_FROM_PLACE, place != null)
+                    .putExtra(WindowActivity.EXTRA_MAIN, role.main).putExtra(WindowActivity.EXTRA_FIXED, role.fixed).putExtra(WindowActivity.EXTRA_FROM_PLACE, place != null)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NEW_DOCUMENT or android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
                 // starting bounds (freeform/DeX): the client's own size (output pixels); a dialog
                 // centred over its parent's window, anything else near the top-left; kept on the
                 // screen, and maximized when it cannot fit (a program already fullscreen)
                 val start = if (place == null) {
-                    val over = get(kotlin.math.abs(parent))?.takeIf { parent != 0 }?.screenBounds()
-                    WindowPlaces.startPlace(w, h, over?.centerX(), over?.centerY(), synchronized(this) { usableArea(ctx) })
+                    val area = synchronized(this) { usableArea(ctx) }
+                    val over = get(role.over)?.takeIf { role.over != 0 }?.screenBounds()
+                    // a dialog alone (no window of its program to go over) is centred on the screen
+                    val lone = role.over == 0 && !role.main
+                    WindowPlaces.startPlace(w, h, over?.centerX() ?: if (lone) (area.left + area.right) / 2 else null,
+                        over?.centerY() ?: if (lone) (area.top + area.bottom) / 2 else null, area)
                 } else null
                 val opts = (place ?: start)?.let { launchOptions(it) }
                 (place ?: start)?.takeIf { !it.max }?.let { i.putExtra(WindowActivity.EXTRA_ASKED_TOP, it.y) }
                 if (place != null) android.util.Log.i("kestrel-windows", "window $id opens at the place of '$appId': max ${place.max} ${place.x},${place.y} ${place.w}x${place.h}")
                 synchronized(this) { pending[id] = Pending(i, opts, android.os.SystemClock.uptimeMillis()) }
                 try { ctx.startActivity(i, opts) } catch (e: Exception) { android.util.Log.w("kestrel-windows", "window $id: $e") }
+                // Android does not start a window while no Kestrel window is in front (a program that opens one
+                // while another app is in front): the user is told, and a tap opens it
+                main.postDelayed({ if (synchronized(this) { id in pending }) waiting(ctx, id, title, i, opts) }, WAITING_AFTER_MS)
                 // opened again while its dialogs are up ("Save changes?" after a close): they go
                 // back in front of it once it is shown
                 if (dialogsOf(id).isNotEmpty()) main.postDelayed({
@@ -651,7 +744,9 @@ object AppWindows {
                 else synchronized(this) {
                     // not registered yet (or never started): it must not stay open when it is
                     pending.remove(id)
+                    waitingDone(ctx, id)
                     mainApp.remove(id)
+                    dialogLike.remove(id)
                     modalParent.remove(id)
                     dialogParent.remove(id)
                     closed.add(id)
@@ -670,6 +765,11 @@ object AppWindows {
                 val a = get(id)
                 if (a != null) a.programMaximize(w != 0) else synchronized(this) { maxAsked[id] = w != 0 }
             }
+            // the window's own icon was set or changed
+            8 -> get(id)?.refreshOwnIcon()
+            // the window looks like a dialog by its own hints (w 1: modal or a dialog type, 0: only a fixed size); told
+            // before its open
+            9 -> synchronized(this) { dialogLike[id] = w == 1 }
             // the app asked to come to the front (a notification's action): its window does
             6 -> main.post {
                 val a = get(id) ?: return@post

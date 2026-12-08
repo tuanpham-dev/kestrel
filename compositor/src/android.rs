@@ -54,12 +54,16 @@ enum Cmd {
 pub(crate) static JVM: std::sync::OnceLock<(jni::JavaVM, jni::objects::GlobalRef)> = std::sync::OnceLock::new();
 
 /// `Compositor.onWindowEvent(kind, id, title, appId, w, h, parent)`: open (0), retitle (1), close (2) or
-/// minimize (3) a per-app window; a drag starts (4) or ends (5).
+/// minimize (3) a per-app window; a drag starts (4) or ends (5); to the front (6); maximize (7); own icon changed (8); the window looks like a dialog by its own hints (9, sent before its open; w 1: modal or a dialog type, 0: only a fixed size).
 pub(crate) fn host_window_event(ev: crate::backend::WindowEvent) {
     use crate::backend::WindowEvent as W;
     // parent: the parent window's id, or 0; negative when the dialog is modal
     let (kind, id, title, app_id, w, h, parent) = match ev {
-        W::Open { id, title, app_id, size, parent, modal } => {
+        W::Open { id, title, app_id, size, parent, modal, dialog, fixed } => {
+            // a dialog by its own hints is told first (9), so the host knows it when the open (0) comes
+            if dialog || fixed {
+                call_window_event(9, id, String::new(), String::new(), dialog as i32, 0, 0);
+            }
             let p = parent.unwrap_or(0) as i32;
             (0, id, title, app_id, size.0, size.1, if modal { -p } else { p })
         }
@@ -72,7 +76,13 @@ pub(crate) fn host_window_event(ev: crate::backend::WindowEvent) {
         W::DragEnd => (5, 0, String::new(), String::new(), 0, 0, 0),
         // w: 1 to maximize, 0 to restore
         W::Maximize { id, on } => (7, id, String::new(), String::new(), on as i32, 0, 0),
+        // the window's own icon was set or changed
+        W::Icon { id } => (8, id, String::new(), String::new(), 0, 0, 0),
     };
+    call_window_event(kind, id, title, app_id, w, h, parent);
+}
+
+fn call_window_event(kind: i32, id: u32, title: String, app_id: String, w: i32, h: i32, parent: i32) {
     let Some((vm, class)) = JVM.get() else { return };
     let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
     let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {

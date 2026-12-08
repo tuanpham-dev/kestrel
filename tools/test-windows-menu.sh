@@ -348,6 +348,25 @@ echo \"\$cmd\"; done" 2>&1
     grep -v '^TryExec=' "$A/kestrel-windows-$hg.desktop" > "$T/e3.desktop"
     check "launchd: no TryExec" "/opt/kestrel-windows/bin/kestrel-wine run $hg" "launchd_cmd '$T/e3.desktop'"
 
+    # the nested desktop's environment (nested_env): what the file of GNOME's shell names reaches the started app
+    nfn=$(sed -n '/^nested_env() {/,/^}/p' "$repo/guest/session/bin/kestrel-launchd")
+    NR=$T/nested-run; mkdir -p "$NR"
+    nested_vars() { # [NESTED-SHELL]: the four variables the app would get, from the env file in $NR (the host's own are cleared first)
+        env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$NR" KESTREL_NESTED_SHELL="$1" KESTREL_NESTED_WAYLAND=gnome-0 \
+            sh -c "$nfn
+nested_env && echo \"rc=0 \$WAYLAND_DISPLAY|\$DISPLAY|\$XAUTHORITY|\$DBUS_SESSION_BUS_ADDRESS\"" 2>&1
+    }
+    printf 'WAYLAND_DISPLAY=gnome-0\nDISPLAY=:1\nXAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.AB12Z3\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\n' > "$NR/nested-env"
+    check "nested env: the display, the X authority and the session bus are exported" \
+        "rc=0 gnome-0|:1|/run/user/1000/.mutter-Xwaylandauth.AB12Z3|unix:path=/run/user/1000/bus" "nested_vars gnome-shell"
+    printf 'WAYLAND_DISPLAY=gnome-0\nDISPLAY=:1\nXAUTHORITY=/run/user/1000/a b;rm\nDBUS_SESSION_BUS_ADDRESS=unix:path=/x;touch /y\n' > "$NR/nested-env"
+    check "nested env: values with unsafe characters are dropped" "rc=0 gnome-0|:1||" "nested_vars gnome-shell"
+    printf 'WAYLAND_DISPLAY=gnome-0\nDISPLAY=:1\nXAUTHORITY=relative/auth\n' > "$NR/nested-env"
+    check "nested env: an authority that is not an absolute path is dropped" "rc=0 gnome-0|:1||" "nested_vars gnome-shell"
+    printf 'WAYLAND_DISPLAY=gnome-0\nDISPLAY=:1\n' > "$NR/nested-env"
+    check "nested env: a file without authority or bus leaves those unset" "rc=0 gnome-0|:1||" "nested_vars gnome-shell"
+    check "nested env: no nested shell, nothing changes" "rc=0 |||" "nested_vars ''"
+
     # --- watch: an uninstaller that runs from a temporary copy ends after kestrel-wine's sync
     W=$T/menu5; menu_home "$W"; WA=$W/.local/share/applications
     menu_file "$W" 'C:\Program Files\Late\late.exe'

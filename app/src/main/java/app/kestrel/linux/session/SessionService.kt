@@ -33,6 +33,16 @@ class SessionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * DeX turned on or off while the desktop window is behind another app: Android tells a stopped activity of the
+     * change only when it comes back, so the window mode is switched here, and a program opened meanwhile gets its
+     * own window rather than one inside the hidden desktop.
+     */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::supervisor.isInitialized && supervisor.running) Compositor.setPerApp(Compositor.perAppWanted(this))
+    }
+
     override fun onCreate() {
         super.onCreate()
         live = this

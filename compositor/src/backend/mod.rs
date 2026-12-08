@@ -126,7 +126,12 @@ pub enum WindowEvent {
     /// A toplevel needs its own Android window. `size` is the client's own size in output
     /// pixels (0×0 when it has not drawn yet).
     /// `parent` is the window it is a dialog of (shown over it); a `modal` one stays above it.
-    Open { id: u32, title: String, app_id: String, size: (i32, i32), parent: Option<u32>, modal: bool },
+    /// `dialog`: the window is a dialog by what the client said (modal, X11 dialog type), whether or
+    /// not it names a parent: the host places one without a parent over the program's main window.
+    /// `fixed`: it cannot be resized (min = max), which a dialog often is and a game's or a tool's
+    /// main window can be too: the host takes it for a dialog only when its program has a main
+    /// window open.
+    Open { id: u32, title: String, app_id: String, size: (i32, i32), parent: Option<u32>, modal: bool, dialog: bool, fixed: bool },
     Title { id: u32, title: String },
     Close { id: u32 },
     /// The client asked to be minimized.
@@ -141,6 +146,9 @@ pub enum WindowEvent {
     /// The client asked to be maximized (`on`) or restored: its Android window takes the
     /// screen's usable area, or goes back to where it was (not full screen).
     Maximize { id: u32, on: bool },
+    /// An open app window's own icon was set or changed (xdg-toplevel-icon, `_NET_WM_ICON`): the
+    /// host fetches it again.
+    Icon { id: u32 },
 }
 
 #[derive(Debug, Default, Clone)]

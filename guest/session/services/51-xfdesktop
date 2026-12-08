@@ -1,4 +1,5 @@
-# Desktop background and icons (a wlr-layer-shell background surface).
+# Desktop background and icons: xfdesktop on Wayland (a wlr-layer-shell background surface) where it can run there,
+# on Kestrel's X server where it cannot (Fedora), the wallpaper program otherwise (kestrel-desktop-bg chooses).
 desktop=xfce
 shell=off
-exec=exec xfdesktop --disable-wm-check
+exec=t=/opt/kestrel/tools/libexec; [ -x $t/kestrel-desktop-bg ] || t=/usr/libexec/kestrel; exec $t/kestrel-desktop-bg

@@ -168,6 +168,39 @@ pub fn wants_server_bar(app_id: &str) -> bool {
     KNOWN.iter().any(|p| hit(&a, p) || (a.contains('.') && a.split('.').skip(1).any(|seg| hit(seg, p))))
 }
 
+/// What a window says about its title bar, for [`bar_wanted`].
+#[derive(Clone, Copy, Debug)]
+pub enum BarAsk {
+    /// A Wayland toplevel; `server`: it took server-side decorations.
+    Wayland { server: bool },
+    /// An X11 window. `client_drawn`: its Motif hints ask for no decorations (it draws its own
+    /// frame or none: GTK header bars, splash screens). `override_redirect`: menus, tooltips,
+    /// drop-downs. `framed_type`: a normal window, a dialog, or one with no type.
+    X11 { client_drawn: bool, override_redirect: bool, framed_type: bool },
+}
+
+/// Whether a window on Kestrel's own desktop gets Kestrel's title bar: a Wayland window that took
+/// server-side decorations, and an X11 window (Kestrel is also the X window manager, and draws the
+/// only frame X11 windows get) that is not a menu or tooltip, does not draw its own frame and is
+/// a normal window or a dialog; never while fullscreen.
+fn x11_bar_ask(x: &smithay::xwayland::X11Surface) -> BarAsk {
+    use smithay::xwayland::xwm::WmWindowType as T;
+    BarAsk::X11 {
+        client_drawn: x.is_decorated(),
+        override_redirect: x.is_override_redirect(),
+        // the desktop (a window of the desktop type) is not framed
+        framed_type: matches!(x.window_type(), None | Some(T::Normal) | Some(T::Dialog)),
+    }
+}
+
+pub fn bar_wanted(ask: BarAsk, fullscreen: bool) -> bool {
+    !fullscreen
+        && match ask {
+            BarAsk::Wayland { server } => server,
+            BarAsk::X11 { client_drawn, override_redirect, framed_type } => !client_drawn && !override_redirect && framed_type,
+        }
+}
+
 impl Kestrel {
     /// Server-side bars are the compositor's job on the one-window desktop only.
     pub(crate) fn ssd_enabled(&self) -> bool {
@@ -177,7 +210,17 @@ impl Kestrel {
     /// Whether window `i` has a bar now.
     pub fn window_ssd(&self, i: usize) -> bool {
         let w = &self.windows[i];
-        self.ssd_enabled() && w.deco_server && matches!(w.kind, Kind::Wayland(_)) && !w.has_state(TState::Fullscreen)
+        let ask = match &w.kind {
+            Kind::Wayland(_) => BarAsk::Wayland { server: w.deco_server },
+            Kind::X11(x) => x11_bar_ask(x),
+        };
+        self.ssd_enabled() && bar_wanted(ask, w.has_state(TState::Fullscreen))
+    }
+
+    /// Whether an X11 window about to be mapped gets Kestrel's bar (as [`Self::window_ssd`] will
+    /// say once it is in the window list).
+    pub(crate) fn x11_ssd(&self, x: &smithay::xwayland::X11Surface) -> bool {
+        self.ssd_enabled() && bar_wanted(x11_bar_ask(x), x.is_fullscreen())
     }
 
     /// The bar's rectangle: above the window geometry, output coordinates.

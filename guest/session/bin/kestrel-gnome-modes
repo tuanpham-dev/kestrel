@@ -1,0 +1,70 @@
+#!/bin/sh
+# GNOME Shell 48 run nested (Debian) has one screen size for its whole life: Mutter's dummy monitor
+# manager reads its modes at start (MUTTER_DEBUG_DUMMY_MODE_SPECS, which kestrel-gnome sets to the
+# desktop window's size and the same turned on its side) and the Shell puts its window back to
+# the monitor's size when anything else resizes it. After a rotation this program switches the
+# monitor to the mode of the new orientation (org.gnome.Mutter.DisplayConfig, a temporary
+# configuration), so the desktop and its top bar fill the window and the open windows stay.
+# GetCurrentState lists only the modes Mutter advertises (the current one and those of 800x480 or
+# more), the other orientation of a phone's screen not among them, but a configuration may name
+# any mode the monitor has. A size that is not one of them (a resized DeX window) is refused by
+# Mutter and left as it is. The scale is kept when the mode lists it as supported, else the nearest supported one is
+# taken; a configuration Mutter refuses is tried once more with scale 1.0.
+#   kestrel-gnome-modes PID    follows /run/kestrel/output until the process PID (the Shell) is gone
+#   kestrel-gnome-modes -1     applies the current size once (tests)
+# KESTREL_OUTPUT_FILE names another size file ("WIDTH HEIGHT"), for tests.
+out=${KESTREL_OUTPUT_FILE:-/run/kestrel/output}
+dc() { # METHOD [ARGS]: a call on Mutter's display configuration
+    m=$1; shift
+    gdbus call --session --dest org.gnome.Mutter.DisplayConfig --object-path /org/gnome/Mutter/DisplayConfig \
+        --method "org.gnome.Mutter.DisplayConfig.$m" "$@" 2>/dev/null
+}
+size() { # prints "W H" of the output file, nothing when it is unusable
+    set -- $(head -c 32 "$out" 2>/dev/null | tr -cd '0-9 ')
+    [ "${1:-0}" -ge 320 ] 2>/dev/null && [ "${2:-0}" -ge 320 ] 2>/dev/null && echo "$1 $2"
+}
+apply() { # W H: 0 when the monitor has that size now, 1 when Mutter refused it (the size is no mode), 2 when it is not there to ask yet
+    w=$1; h=$2
+    state=$(dc GetCurrentState) || return 2
+    serial=$(printf '%s' "$state" | sed -n 's/^(uint32 \([0-9][0-9]*\),.*/\1/p')
+    conn=$(printf '%s' "$state" | grep -o "(('[^']*'" | head -1 | tr -d "()'")
+    [ -n "$serial" ] && [ -n "$conn" ] || return 2
+    # the logical monitor as it is (position, scale, transform): only the mode changes
+    set -- $(printf '%s' "$state" | sed -n 's/.*\[(\(-\{0,1\}[0-9][0-9]*\), \(-\{0,1\}[0-9][0-9]*\), \([0-9.][0-9.]*\), uint32 \([0-9][0-9]*\), .*/\1 \2 \3 \4/p' | head -1)
+    lx=${1:-0}; ly=${2:-0}; scale=${3:-1.0}; transform=${4:-0}
+    # the mode of this size (the list's, else the 60 Hz one Mutter makes of a spec without a rate)
+    mode=$(printf '%s' "$state" | grep -o "'${w}x${h}@[0-9.]*'" | head -1 | tr -d "'")
+    mode=${mode:-${w}x${h}@60.000}
+    # the scales the target mode supports (its list, when it has one): the kept scale if among them, else the nearest
+    sup=$(printf '%s' "$state" | grep -o "'$mode', $w, $h, [0-9.]*, [0-9.]*, \[[0-9., ]*\]" | head -1 | sed 's/.*\[\([0-9., ]*\)\]$/\1/' | tr -d ',')
+    [ -z "$sup" ] || scale=$(printf '%s\n' $sup | awk -v s="$scale" 'BEGIN { b = "" } { d = $1 - s; if (d < 0) d = -d; if (b == "" || d < bd - 1e-9) { b = $1; bd = d } } END { print b }')
+    # "is-current" follows the mode in the list's text
+    printf '%s' "$state" | grep -q "'$mode', $w, $h, [0-9.]*, [0-9.]*, \[[0-9., ]*\], {'is-current'" && return 0
+    dc ApplyMonitorsConfig "$serial" 1 "[($lx, $ly, $scale, uint32 $transform, true, [('$conn', '$mode', @a{sv} {})])]" "@a{sv} {}" >/dev/null && return 0
+    # refused: once more with the plain scale (the state's serial is still the one to use)
+    [ "$scale" = 1.0 ] && return 1
+    dc ApplyMonitorsConfig "$serial" 1 "[($lx, $ly, 1.0, uint32 $transform, true, [('$conn', '$mode', @a{sv} {})])]" "@a{sv} {}" >/dev/null || return 1
+    return 0
+}
+if [ "${1:-}" = -1 ]; then
+    s=$(size) || exit 1
+    set -- $s; apply "$1" "$2"; r=$?; [ $r = 0 ] && exit 0; exit 1
+fi
+pid=${1:?usage: kestrel-gnome-modes PID}
+# a size is tried until it works or Mutter refused it 8 times (a size that is no mode never works); while the
+# Shell is not on the bus yet nothing is counted, so a rotation during its start is still applied
+done_for=; tries=0; last=
+while kill -0 "$pid" 2>/dev/null; do
+    s=$(size)
+    if [ -n "$s" ] && [ "$s" != "$done_for" ]; then
+        [ "$s" = "$last" ] || { last=$s; tries=0; }
+        set -- $s
+        apply "$1" "$2"; r=$?
+        if [ $r = 0 ]; then done_for="$s"
+        elif [ $r = 1 ]; then
+            tries=$((tries + 1))
+            [ $tries -lt 8 ] || done_for="$s"
+        fi
+    fi
+    sleep 0.3
+done

@@ -16,6 +16,7 @@ import android.view.inputmethod.ExtractedText
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import app.kestrel.linux.BuildConfig
 import app.kestrel.linux.Compositor
 
 /**
@@ -72,6 +73,18 @@ object ImeBridge {
     /** The cursor rectangle in the host window's pixels (null: unknown). */
     private var cursorRect: android.graphics.RectF? = null
     private var connection: Connection? = null
+    /**
+     * Whether the keyboard is told of the text, cursor and composition it does not own (`updateSelection`). The debug
+     * builds' typed-text command switches it off while it plays a composing keyboard: the real keyboard, which did not
+     * compose that word, answers such a report by ending the composition, and the word was typed twice over. Read only
+     * in debug builds; release builds always report.
+     */
+    @Volatile internal var reportSelection = true
+    /**
+     * The editor Android's keyboard writes to now: the active field's connection, or typing mode's
+     * (null: none). Read only, by the debug builds' typed-text command.
+     */
+    internal val currentConnection: InputConnection? get() = if (active) connection else if (typingRoot >= 0) typing else null
     private var viewFor: (Int) -> View? = { null }
 
     /** Keyboard = PC: Android's keyboard is switched off, the PC keyboard answers the opening and closing. */
@@ -165,7 +178,7 @@ object ImeBridge {
         active = true; root = r; purpose = p; hint = h; tappedField = tapped
         stateChanged()
         editable.clear(); linuxText = ""; linuxCursor = 0; cursorRect = null
-        lastPreedit = null; inFlight = 0; haveSurrounding = false
+        lastPreedit = null; echoes.reset(); haveSurrounding = false
         old?.let { imm(ctx).restartInput(it); (it as? KestrelView)?.keepVisible(null) }
         val v = viewFor(r) ?: return
         v.requestFocus()
@@ -246,8 +259,10 @@ object ImeBridge {
         if (!active) return
         haveSurrounding = true
         // the echo of an update sent before the latest one: the field will echo the latest too
-        if (inFlight > 0 && --inFlight > 0) return
         val cursor = charIndex(text, cursorBytes)
+        val accept = echoes.received(text, cursor, linuxText, linuxCursor)
+        if (BuildConfig.DEBUG) Log.i("kestrel-keys", "ime-echo \"$text\" cursor=$cursor pending=${echoes.pending} ${if (accept) "applied" else "older, skipped"}")
+        if (!accept) return
         val anchor = charIndex(text, anchorBytes)
         linuxText = text; linuxCursor = cursor
         // the keyboard's copy: Linux's text with our composition (not part of it) at the cursor
@@ -267,6 +282,7 @@ object ImeBridge {
         val sel = cursor + composing.length
         Selection.setSelection(editable, if (composing.isNotEmpty()) sel else minOf(anchor, cursor), if (composing.isNotEmpty()) sel else maxOf(anchor, cursor))
         val v = viewFor(root) ?: return
+        if (BuildConfig.DEBUG && !reportSelection) return
         imm(ctx).updateSelection(v, Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable),
             BaseInputConnection.getComposingSpanStart(editable), BaseInputConnection.getComposingSpanEnd(editable))
     }
@@ -396,7 +412,7 @@ object ImeBridge {
         active = false; typingRoot = -1; byX11 = false; x11Wanted = false; x11Gen++
         byHandRoot = -1; handHiddenRoot = -1; pendingTyping = 0
         x11Spot = null; nestedSpot = null; cursorRect = null
-        editable.clear(); linuxText = ""; linuxCursor = 0; lastPreedit = null; inFlight = 0; haveSurrounding = false
+        editable.clear(); linuxText = ""; linuxCursor = 0; lastPreedit = null; echoes.reset(); haveSurrounding = false
         if (had) { stateChanged(); v?.let { imm(it.context).restartInput(it); (it as? KestrelView)?.keepVisible(null) } }
     }
 
@@ -633,8 +649,8 @@ object ImeBridge {
         }
     }
 
-    /** Updates sent whose echo (the field's surrounding text) has not come back yet. */
-    private var inFlight = 0
+    /** The text Linux should report back after each update sent (its echo): see [ImeEcho]. */
+    private val echoes = ImeEcho()
     /**
      * The field told us its text. Until then (and always for terminals) the local copy is a
      * guess, so deletions go as BackSpace/Delete keys, which every app understands.
@@ -700,7 +716,8 @@ object ImeBridge {
             Compositor.imeUpdate(0, 0, insert.ifEmpty { null }, preedit, pc, pc)
         } else {
             Compositor.imeUpdate(before, after, insert.ifEmpty { null }, preedit, pc, pc)
-            inFlight++
+            echoes.sent(committed, p + insert.length)
+            if (BuildConfig.DEBUG) Log.i("kestrel-keys", "ime-flush before=$before after=$after insert=\"$insert\" preedit=\"${preedit ?: ""}\" pending=${echoes.pending}")
         }
         linuxText = committed
         linuxCursor = p + insert.length
@@ -730,29 +747,34 @@ object ImeBridge {
             get() = typed.composing
             set(v) { typed.composing = v }
         private fun retype(to: String) = typed.retype(to)
+        private inline fun <T> logged(method: String, text: CharSequence?, f: () -> T): T {
+            val before = composing
+            val r = f()
+            ImeCallLog.log(this, method, text, before, composing)
+            return r
+        }
 
-        override fun commitText(text: CharSequence, pos: Int): Boolean {
+        override fun commitText(text: CharSequence, pos: Int): Boolean = logged("commitText", text) {
             if (!shortcut(view, text, false)) retype(text.toString())
             composing = ""
-            return true
+            true
         }
-        override fun setComposingText(text: CharSequence, pos: Int): Boolean {
-            if (shortcut(view, text, true)) { composing = text.toString(); return true }
-            retype(text.toString()); return true
+        override fun setComposingText(text: CharSequence, pos: Int): Boolean = logged("setComposingText", text) {
+            if (shortcut(view, text, true)) { composing = text.toString(); true } else { retype(text.toString()); true }
         }
         /** Whether the last [finishComposingText] ended a composition. */
         var hadComposing = false
             private set
-        override fun finishComposingText(): Boolean {
+        override fun finishComposingText(): Boolean = logged("finishComposingText", null) {
             hadComposing = composing.isNotEmpty()
-            composing = ""; return true
+            composing = ""; true
         }
-        override fun deleteSurroundingText(before: Int, after: Int): Boolean {
+        override fun deleteSurroundingText(before: Int, after: Int): Boolean = logged("deleteSurroundingText", "$before,$after") {
             composing = ""
             repeat(before.coerceAtMost(100)) { key(14) } // BackSpace
             repeat(after.coerceAtMost(100)) { key(111) } // Delete
             if (before > 0 || after > 0) StickyMods.afterKey()
-            return true
+            true
         }
         /** Code points, and a BackSpace per grapheme cluster of what was composed. */
         override fun deleteSurroundingTextInCodePoints(before: Int, after: Int): Boolean {
@@ -762,14 +784,14 @@ object ImeBridge {
             return true
         }
         // Enter, Tab, arrows, Delete: what was composed is final now. DEL (BackSpace) removes one code point of it.
-        override fun sendKeyEvent(event: android.view.KeyEvent): Boolean {
+        override fun sendKeyEvent(event: android.view.KeyEvent): Boolean = logged("sendKeyEvent", "${event.action}/${event.keyCode}") {
             if (event.action == android.view.KeyEvent.ACTION_DOWN) composing = TypedComposition.afterKey(composing, event.keyCode)
-            return super.sendKeyEvent(event)
+            super.sendKeyEvent(event)
         }
-        override fun performEditorAction(actionCode: Int): Boolean {
+        override fun performEditorAction(actionCode: Int): Boolean = logged("performEditorAction", "$actionCode") {
             composing = ""
             key(28) // Enter
-            return true
+            true
         }
         private fun key(code: Int) {
             val now = android.os.SystemClock.uptimeMillis()
@@ -792,6 +814,7 @@ object ImeBridge {
             // a connection left from a field that is gone sends nothing
             if (!active || connection !== this) return
             flush()
+            if (BuildConfig.DEBUG && !reportSelection) return
             view.context.getSystemService(InputMethodManager::class.java).updateSelection(view,
                 Selection.getSelectionStart(ImeBridge.editable), Selection.getSelectionEnd(ImeBridge.editable),
                 getComposingSpanStart(ImeBridge.editable), getComposingSpanEnd(ImeBridge.editable))
@@ -805,12 +828,25 @@ object ImeBridge {
          */
         private fun syncNow() { val b = batch; batch = 0; try { changed() } finally { batch = b } }
 
-        override fun setComposingText(text: CharSequence, pos: Int) = shortcut(view, text, true) || after(super.setComposingText(text, pos))
-        override fun setComposingRegion(start: Int, end: Int) = after(super.setComposingRegion(start, end))
-        override fun commitText(text: CharSequence, pos: Int) = shortcut(view, text, false) || after(super.commitText(text, pos))
-        override fun finishComposingText() = after(super.finishComposingText())
-        override fun deleteSurroundingText(b: Int, a: Int) = after(super.deleteSurroundingText(b, a))
-        override fun deleteSurroundingTextInCodePoints(b: Int, a: Int) = after(super.deleteSurroundingTextInCodePoints(b, a))
+        /** The composition in the keyboard's copy ("" when none). */
+        private fun comp(): String {
+            val cs = getComposingSpanStart(ImeBridge.editable)
+            val ce = getComposingSpanEnd(ImeBridge.editable)
+            return if (cs in 0 until ce) ImeBridge.editable.subSequence(cs, ce).toString() else ""
+        }
+        private inline fun <T> logged(method: String, text: CharSequence?, f: () -> T): T {
+            val before = if (BuildConfig.DEBUG) comp() else ""
+            val r = f()
+            ImeCallLog.log(this, method, text, before, if (BuildConfig.DEBUG) comp() else "")
+            return r
+        }
+
+        override fun setComposingText(text: CharSequence, pos: Int) = logged("setComposingText", text) { shortcut(view, text, true) || after(super.setComposingText(text, pos)) }
+        override fun setComposingRegion(start: Int, end: Int) = logged("setComposingRegion", "$start,$end") { after(super.setComposingRegion(start, end)) }
+        override fun commitText(text: CharSequence, pos: Int) = logged("commitText", text) { shortcut(view, text, false) || after(super.commitText(text, pos)) }
+        override fun finishComposingText() = logged("finishComposingText", null) { after(super.finishComposingText()) }
+        override fun deleteSurroundingText(b: Int, a: Int) = logged("deleteSurroundingText", "$b,$a") { after(super.deleteSurroundingText(b, a)) }
+        override fun deleteSurroundingTextInCodePoints(b: Int, a: Int) = logged("deleteSurroundingTextInCodePoints", "$b,$a") { after(super.deleteSurroundingTextInCodePoints(b, a)) }
         // Enter and other keys: the composition is final first (else it is committed after the key, in front of the next text)
         override fun sendKeyEvent(event: android.view.KeyEvent): Boolean {
             if (event.action == android.view.KeyEvent.ACTION_DOWN) {
@@ -839,7 +875,7 @@ object ImeBridge {
         private fun enterPressed() {
             if (!active || connection !== this) return
             if (haveSurrounding && purpose != PURPOSE_TERMINAL) return
-            inFlight = 0
+            echoes.reset()
             ImeBridge.editable.clear()
             linuxText = ""; linuxCursor = 0; lastPreedit = null
             Selection.setSelection(ImeBridge.editable, 0, 0)
@@ -1278,4 +1314,60 @@ object ImePolicy {
 
     /** [insetPx] is a full keyboard's height. */
     fun isFull(insetPx: Int, density: Float): Boolean = insetPx > FULL_DP * density
+}
+
+/**
+ * Which of the field's reports of its text (echoes) answer our updates. Every update sent leaves the text Linux should
+ * report once it has applied it. A report equal to the text expected after an update is the echo of the earliest such
+ * update: it and the older ones are consumed, and it is applied only when it was the latest. Anything else is Linux
+ * changing the text itself and is applied, which also drops the updates still waiting. A client that reports once per
+ * update, twice, late or not at all (Chromium's address bar) therefore never leaves a stale count behind. An update
+ * whose echo has not come within [MAX_AGE_MS] is forgotten: a report that late is Linux's own change (a field cleared
+ * after a typed a, backspace, a whose echoes came as one report must not be taken for an echo of the older updates).
+ */
+class ImeEcho(private val clock: () -> Long = { android.os.SystemClock.uptimeMillis() }) {
+    private val expected = ArrayDeque<Triple<String, Int, Long>>()
+    /** Updates sent whose echo has not been seen. */
+    val pending: Int get() = expected.size
+
+    /** An update was sent; Linux's text will be [text] with the cursor at [cursor] (chars). */
+    fun sent(text: String, cursor: Int) {
+        expected.addLast(Triple(text, cursor, clock()))
+        while (expected.size > MAX_PENDING) expected.removeFirst()
+    }
+
+    /**
+     * A report of [text] with the cursor at [cursor] came: whether it is to be applied. It answers the earliest update
+     * with that text (identical updates, such as repeated preedits, are echoed one by one); [currentText] and
+     * [currentCursor] are what Linux's text is taken to be now, and a report equal to them is never Linux's own change.
+     */
+    fun received(text: String, cursor: Int, currentText: String, currentCursor: Int): Boolean {
+        val old = clock() - MAX_AGE_MS
+        while (expected.isNotEmpty() && expected.first().third < old) expected.removeFirst()
+        val i = expected.indexOfFirst { it.first == text && it.second == cursor }
+        if (i < 0) {
+            if (text == currentText && cursor == currentCursor) return true // a late duplicate: nothing changed
+            expected.clear(); return true
+        }
+        repeat(i + 1) { expected.removeFirst() }
+        return expected.isEmpty()
+    }
+
+    fun reset() = expected.clear()
+
+    private companion object {
+        const val MAX_PENDING = 16
+        /** An echo comes within a few frames; this is well above the slowest client and under the 3 s a typing request waits. */
+        const val MAX_AGE_MS = 1000L
+    }
+}
+
+/** Debug builds: one `kestrel-keys` line per call the keyboard (or the debug hook) makes on an editor connection. */
+internal object ImeCallLog {
+    fun log(conn: Any, method: String, text: CharSequence?, before: String, after: String) {
+        if (!BuildConfig.DEBUG) return
+        val kind = if (conn is ImeBridge.TypingConnection) "typing" else "field"
+        android.util.Log.i("kestrel-keys", "ime-call $kind@${System.identityHashCode(conn).toString(16)} ${Thread.currentThread().name} " +
+            "$method \"${text ?: ""}\" composing \"$before\" -> \"$after\"")
+    }
 }
