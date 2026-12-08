@@ -3,6 +3,15 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
+## 0.2.1 — 2026-12-08
+
+### Changed
+- The APK's signature no longer carries Google's dependency-info block (an encrypted blob only Google can read), so
+  F-Droid-style repositories such as IzzyOnDroid can list Kestrel. Nothing else changed in the app.
+
+### Added
+- A website with every feature and screenshots: https://tuanpham-dev.github.io/kestrel/
+
 ## 0.2.0 — 2026-12-08
 
 ### Added
