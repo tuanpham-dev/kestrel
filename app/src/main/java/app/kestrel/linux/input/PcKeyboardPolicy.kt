@@ -5,7 +5,11 @@ import android.content.SharedPreferences
 /** The PC keyboard's settings, kept in the `desktop` prefs. */
 object PcPrefs {
     const val KIND = "keyboard_kind"
+    /** The last preset chosen in Settings (`s`, `m`, `l`): the height of an orientation with nothing of its own saved. */
     const val HEIGHT = "pc_kbd_height"
+    /** The height of each orientation: a preset or a custom key-row height in dp ([PcResize]). */
+    const val HEIGHT_P = "pc_kbd_height_p"
+    const val HEIGHT_L = "pc_kbd_height_l"
     const val SPLIT = "pc_kbd_split"
     const val SEE = "pc_kbd_see"
     const val LAYOUT = "pc_kbd_layout"

@@ -40,7 +40,13 @@ class PcKeyboardView(ctx: Context) : View(ctx) {
         set(v) { field = v; relayout(); requestLayout(); invalidate() }
     /** `s`, `m` or `l` (the Keyboard height setting). */
     var heightSetting = PcPrefs.DEFAULT_HEIGHT
-        set(v) { field = v; relayout(); requestLayout(); invalidate() }
+        set(v) { if (field != v) { field = v; relayout(); requestLayout(); invalidate() } }
+    /** A dragged height: every key row this many dp tall instead of [heightSetting]'s (null: the preset). */
+    var customRowDp: Float? = null
+        set(v) { if (field != v) { field = v; relayout(); requestLayout(); invalidate() } }
+
+    /** The key rows' height in dp now. */
+    fun rowDp(): Float = customRowDp ?: PcGeometry.rowDp(layout, heightSetting)
     /** See-through and the overlay layouts: keys are drawn translucent and the background is clear. */
     var alphaMode = false
         set(v) { field = v; invalidate() }
@@ -127,10 +133,10 @@ class PcKeyboardView(ctx: Context) : View(ctx) {
     fun retheme(tokens: Theme.Tokens) { t = tokens; invalidate() }
 
     /** The keyboard's height in pixels for the current layout and setting. */
-    fun wantedHeight() = PcGeometry.height(layout, d, heightSetting)
+    fun wantedHeight() = PcGeometry.heightForRow(layout, d, rowDp())
 
     private fun relayout() {
-        placed = if (width > 0) PcGeometry.rects(layout, width, d, heightSetting) else emptyList()
+        placed = if (width > 0) PcGeometry.rectsForRow(layout, width, d, rowDp()) else emptyList()
         pressed = emptySet()
     }
 
@@ -426,5 +432,65 @@ class PcKeyboardView(ctx: Context) : View(ctx) {
             }
         }
         return super.dispatchHoverEvent(e)
+    }
+}
+
+/**
+ * The resize handle on the PC keyboard's top edge: a small rounded bar, centred, in the theme's dim key-label colour. It
+ * only draws and speaks; [KeyboardFrame] routes its touches ([KeyboardFrame.Grip]) and [PcKeyboard] does the resizing. For
+ * TalkBack it is "Resize keyboard" with Make taller and Make shorter actions ([onStep]). Main thread only.
+ */
+class PcResizeGrip(ctx: Context) : View(ctx) {
+    private val d = resources.displayMetrics.density
+    private var t = Theme.tokens(ctx)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bar = RectF()
+    /** TalkBack's Taller ([up] true) or Shorter: true when the height changed. */
+    var onStep: (up: Boolean) -> Boolean = { false }
+
+    init {
+        isClickable = false
+        isFocusable = false
+        contentDescription = "Resize keyboard"
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+    }
+
+    fun retheme(tokens: Theme.Tokens) { t = tokens; invalidate() }
+
+    /** The touch target: [TARGET_W_DP] wide, at least [TARGET_H_DP] tall ([minH] px: the strip's height when it is taller). */
+    fun widthPx() = (TARGET_W_DP * d).toInt()
+    fun heightPx(minH: Int) = maxOf((TARGET_H_DP * d).toInt(), minH)
+
+    override fun onDraw(c: Canvas) {
+        val w = BAR_W_DP * d; val h = BAR_H_DP * d
+        val l = (width - w) / 2
+        val top = BAR_TOP_DP * d
+        bar.set(l, top, l + w, top + h)
+        paint.color = t.kbdmodtext
+        c.drawRoundRect(bar, h / 2, h / 2, paint)
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.SeekBar"
+        info.addAction(AccessibilityNodeInfo.AccessibilityAction(R_TALLER, "Make taller"))
+        info.addAction(AccessibilityNodeInfo.AccessibilityAction(R_SHORTER, "Make shorter"))
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean = when (action) {
+        R_TALLER -> onStep(true)
+        R_SHORTER -> onStep(false)
+        else -> super.performAccessibilityAction(action, arguments)
+    }
+
+    companion object {
+        const val TARGET_W_DP = 96f
+        const val TARGET_H_DP = 48f
+        private const val BAR_W_DP = 36f
+        private const val BAR_H_DP = 4f
+        /** The bar sits in the strip's padding above its pills (5 or 6 dp). */
+        private const val BAR_TOP_DP = 1f
+        private val R_TALLER = app.kestrel.linux.R.id.kbd_action_taller
+        private val R_SHORTER = app.kestrel.linux.R.id.kbd_action_shorter
     }
 }

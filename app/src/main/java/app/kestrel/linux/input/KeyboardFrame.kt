@@ -27,7 +27,21 @@ class KeyboardFrame(ctx: Context) : FrameLayout(ctx) {
         fun move(id: Int, x: Float, y: Float, t: Long) {}
     }
 
+    /**
+     * The keyboard's resize handle: a gesture that lands in [inGrip] is the handle's alone, one pointer, in frame pixels.
+     * Where the handle's target lies over a strip pill ([childTakes]) the pill keeps the gesture until it moves vertically past
+     * the touch slop; a plain tap there reaches the pill.
+     */
+    interface Grip {
+        fun inGrip(x: Float, y: Float): Boolean
+        fun down(y: Float, t: Long)
+        fun move(y: Float)
+        /** [cancel]: the gesture was cancelled (nothing is saved). */
+        fun up(t: Long, cancel: Boolean)
+    }
+
     var router: Router? = null
+    var grip: Grip? = null
     /** The controller that owns this frame's keyboard ([PcKeyboard.of]). */
     var keyboard: PcKeyboard? = null
     /** Views over the picture that take their own touches (the strip's buttons, the bubble): a finger on one is never claimed. */
@@ -48,6 +62,62 @@ class KeyboardFrame(ctx: Context) : FrameLayout(ctx) {
 
     private fun isFinger(e: MotionEvent) = e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
 
+    /** The handle's gesture: none, maybe (landed on a pill inside its target), or its own. */
+    private var gripState = GRIP_NONE
+    private var gripDownX = 0f
+    private var gripDownY = 0f
+    private var gripId = 0
+    private val slop = android.view.ViewConfiguration.get(ctx).scaledTouchSlop
+
+    /** The handle's part of [dispatchTouchEvent]: true when it took [e] whole. */
+    private fun gripTouch(e: MotionEvent, a: Int): Boolean {
+        val g = grip ?: return false
+        if (a == MotionEvent.ACTION_DOWN) {
+            gripState = GRIP_NONE
+            if (!g.inGrip(e.x, e.y)) return false
+            gripDownX = e.x; gripDownY = e.y
+            if (childTakes(e.x, e.y)) { gripState = GRIP_MAYBE; return false }
+            gripState = GRIP_OWN
+            gripId = e.getPointerId(0)
+            g.down(e.y, e.eventTime)
+            return true
+        }
+        when (gripState) {
+            GRIP_OWN -> {
+                // one pointer drives it; other fingers are ignored until the gesture ends
+                when (a) {
+                    MotionEvent.ACTION_MOVE -> e.findPointerIndex(gripId).takeIf { it >= 0 }?.let { g.move(e.getY(it)) }
+                    MotionEvent.ACTION_POINTER_UP -> if (e.getPointerId(e.actionIndex) == gripId) { gripState = GRIP_SWALLOW; g.up(e.eventTime, cancel = false) }
+                    MotionEvent.ACTION_UP -> { gripState = GRIP_NONE; g.up(e.eventTime, cancel = false) }
+                    MotionEvent.ACTION_CANCEL -> { gripState = GRIP_NONE; g.up(e.eventTime, cancel = true) }
+                }
+                return true
+            }
+            GRIP_SWALLOW -> {
+                if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) gripState = GRIP_NONE
+                return true
+            }
+            GRIP_MAYBE -> {
+                if (a == MotionEvent.ACTION_POINTER_DOWN || a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) { gripState = GRIP_NONE; return false }
+                if (a != MotionEvent.ACTION_MOVE) return false
+                val dy = e.getY(0) - gripDownY
+                val dx = e.getX(0) - gripDownX
+                if (Math.abs(dy) <= slop || Math.abs(dy) <= Math.abs(dx)) return false
+                // a vertical drag: the pill (and whatever else had the gesture) is cancelled and the handle takes it
+                val c = MotionEvent.obtain(e).also { it.action = MotionEvent.ACTION_CANCEL }
+                if (rebuilding) routed(c, MotionEvent.ACTION_CANCEL, router ?: return false) else super.dispatchTouchEvent(c)
+                c.recycle()
+                contentDown = false; claimed.clear(); rebuilding = false
+                gripState = GRIP_OWN
+                gripId = e.getPointerId(0)
+                g.down(gripDownY, e.eventTime)
+                g.move(e.getY(0))
+                return true
+            }
+        }
+        return false
+    }
+
     private fun claims(x: Float, y: Float): Boolean {
         val r = router ?: return false
         return !childTakes(x, y) && r.claims(x, y)
@@ -67,6 +137,7 @@ class KeyboardFrame(ctx: Context) : FrameLayout(ctx) {
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         val r = router ?: return super.dispatchTouchEvent(e)
         val a = e.actionMasked
+        if (gripTouch(e, a)) return true
         if (!isFinger(e)) return tool(e, a, r)
         if (a == MotionEvent.ACTION_DOWN) { claimed.clear(); rebuilding = false; contentDown = false }
         if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) {
@@ -175,5 +246,10 @@ class KeyboardFrame(ctx: Context) : FrameLayout(ctx) {
         const val TAG = "kestrel-keyboard-frame"
         /** The pointer id a pen or mouse stream has for the router (no finger has it). */
         const val TOOL_ID = 1000
+        private const val GRIP_NONE = 0
+        private const val GRIP_MAYBE = 1
+        private const val GRIP_OWN = 2
+        /** The handle's finger lifted while others stay: the rest of the gesture goes nowhere. */
+        private const val GRIP_SWALLOW = 3
     }
 }

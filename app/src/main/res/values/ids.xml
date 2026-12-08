@@ -5,4 +5,7 @@
     <item name="pad_action_smaller" type="id" />
     <item name="pad_action_assign" type="id" />
     <item name="pad_action_remove" type="id" />
+    <!-- TalkBack's custom actions on the PC keyboard's resize handle (PcResizeGrip) -->
+    <item name="kbd_action_taller" type="id" />
+    <item name="kbd_action_shorter" type="id" />
 </resources>

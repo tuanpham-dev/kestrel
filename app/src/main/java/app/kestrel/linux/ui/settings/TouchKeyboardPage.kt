@@ -26,11 +26,14 @@ class TouchKeyboardPage(c: SettingsCtx) : Page(c) {
     /** The shortcut capture's state, again when coming back from Android's accessibility settings. */
     private fun showKeyCapture() {
         val on = app.kestrel.linux.input.KeyCaptureService.enabled(c.host)
-        keyCaptureNote?.text = if (on) "On: with a physical keyboard, Alt+Tab and Android's other shortcuts go to Linux while Kestrel is in front."
-            else "Off. Only needed where Android still takes Alt+Tab (outside Samsung DeX, or on other devices): open Accessibility, then Installed apps → Kestrel keyboard shortcuts, and turn it on."
+        keyCaptureNote?.text = if (on) "On: with a physical keyboard, Alt+Tab and Android's other shortcuts go to Linux while Kestrel is in front (in Samsung DeX, Alt+Tab stays DeX's own switcher)."
+            else "Off. Needed for Alt+Tab where Android still takes it (outside Samsung DeX, or on other devices), and in Samsung DeX for the Meta shortcuts (Meta+E and the like): open Accessibility, then Installed apps → Kestrel keyboard shortcuts, and turn it on."
     }
 
-    override fun onResume() = showKeyCapture()
+    /** Draws the Keyboard height choice again (a height dragged on the keyboard while this page was away). */
+    private var heightRender: (() -> Unit)? = null
+
+    override fun onResume() { showKeyCapture(); heightRender?.invoke() }
 
     /**
      * The sentence for a system with KDE Plasma or GNOME in one window, or null for any other: full support
@@ -142,10 +145,22 @@ class TouchKeyboardPage(c: SettingsCtx) : Page(c) {
         keyboard.addView(kindHolder)
         // the height; the split halves, on a tablet only
         pcHolder.addView(c.kit.titled("Keyboard height", "Applies at once to an open keyboard").apply { setPadding(c.dp(16), c.dp(10), c.dp(16), c.dp(8)) })
-        val heights = listOf("s", "m", "l")
-        pcHolder.addView(options(listOf("Small", "Medium", "Large"), heights.indexOf(prefs.getString(PcPrefs.HEIGHT, PcPrefs.DEFAULT_HEIGHT)).coerceAtLeast(0)) { i ->
-            prefs.edit().putString(PcPrefs.HEIGHT, heights[i]).apply()
-        }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(c.dp(16), 0, c.dp(16), c.dp(12)) })
+        // a preset sets both orientations; a height dragged with the keyboard's handle shows no preset selected
+        val heightHolder = LinearLayout(c.host).apply { orientation = LinearLayout.VERTICAL }
+        fun renderHeight() {
+            heightHolder.removeAllViews()
+            val heights = app.kestrel.linux.input.PcResize.PRESETS
+            val sel = app.kestrel.linux.input.PcResize.settingsIndex(prefs.getString(PcPrefs.HEIGHT_P, null), prefs.getString(PcPrefs.HEIGHT_L, null),
+                prefs.getString(PcPrefs.HEIGHT, PcPrefs.DEFAULT_HEIGHT))
+            heightHolder.addView(options(listOf("Small", "Medium", "Large"), sel) { i ->
+                prefs.edit().putString(PcPrefs.HEIGHT, heights[i]).putString(PcPrefs.HEIGHT_P, heights[i]).putString(PcPrefs.HEIGHT_L, heights[i]).apply()
+                renderHeight()
+            }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(c.dp(16), 0, c.dp(16), c.dp(if (sel < 0) 4 else 12)) })
+            if (sel < 0) heightHolder.addView(c.ui.note("Custom: set with the handle on the keyboard's top edge. Pick a size to use it in both orientations."))
+        }
+        renderHeight()
+        heightRender = ::renderHeight
+        pcHolder.addView(heightHolder)
         if (app.kestrel.linux.input.PcLayouts.isTablet(c.host)) {
             ui.switch(pcHolder, "Split the keys in landscape", "Two halves at the screen edges for thumb typing, in windows 900 dp wide or more.",
                 prefs.getBoolean(PcPrefs.SPLIT, false)) { on -> prefs.edit().putBoolean(PcPrefs.SPLIT, on).apply() }

@@ -42,6 +42,8 @@ class PcKeyboard(
     /** The strip over the keys, in one column at the bottom of the frame (the top in the Game layout). */
     private val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     private val bubble = PcBubble(activity)
+    /** The resize handle on the keys' top edge (typing layouts, solid or phone landscape; not the Game layout, see-through or the bubble). */
+    private val grip = PcResizeGrip(activity)
     /** The key previews over the window, on top of everything the keyboard draws. */
     private val preview = PcKeyPreview(activity)
     private val clipboard = activity.getSystemService(ClipboardManager::class.java)
@@ -157,6 +159,11 @@ class PcKeyboard(
         box.addView(strip, LinearLayout.LayoutParams(-1, strip.heightPx()))
         box.addView(view, LinearLayout.LayoutParams(-1, -2))
         frame.addView(box, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        // the handle follows the box's top edge (the box grows and shrinks from the bottom)
+        grip.visibility = View.GONE
+        grip.onStep = { up -> stepHeight(up) }
+        frame.addView(grip, FrameLayout.LayoutParams(grip.widthPx(), grip.heightPx(strip.heightPx()), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        box.addOnLayoutChangeListener { _, _, top, _, _, _, _, _, _ -> grip.translationY = top.toFloat() }
         bubble.visibility = View.GONE
         frame.addView(bubble, FrameLayout.LayoutParams(bubble.sizePx(), bubble.sizePx(), Gravity.TOP or Gravity.START))
         frame.addView(preview, FrameLayout.LayoutParams(-1, -1))
@@ -167,7 +174,7 @@ class PcKeyboard(
         frame.childTakes = { x, y -> takes(x, y) }
         frame.sizeListener = { w, h -> sized(w, h) }
         Theme.listen(activity) {
-            view.retheme(it); strip.retheme(it); bubble.retheme(it); preview.retheme(it); pad.retheme(it); handle.retheme(it); refreshScrim(it)
+            view.retheme(it); strip.retheme(it); bubble.retheme(it); grip.retheme(it); preview.retheme(it); pad.retheme(it); handle.retheme(it); refreshScrim(it)
             // an open card or sheet is opened again in the new theme, in the same state
             cards.retheme(it); edit.retheme(it)
         }
@@ -270,6 +277,8 @@ class PcKeyboard(
         view.visibility = if (shown && !game) View.VISIBLE else View.GONE
         pad.visibility = if (shown && game) View.VISIBLE else View.GONE
         handle.visibility = if (shown && game) View.VISIBLE else View.GONE
+        grip.visibility = if (shown && !game && !see()) View.VISIBLE else View.GONE
+        if (grip.visibility != View.VISIBLE) endResize(cancel = true)
         pad.see = see()
         val lp = box.layoutParams as FrameLayout.LayoutParams
         val g = if (game) Gravity.TOP else Gravity.BOTTOM
@@ -375,6 +384,7 @@ class PcKeyboard(
         pad.importantForAccessibility = v
         box.importantForAccessibility = v
         handle.importantForAccessibility = v
+        grip.importantForAccessibility = if (covered()) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_YES
     }
 
     private fun cancelLongPresses() {
@@ -779,7 +789,14 @@ class PcKeyboard(
     private fun relayout(w: Int = frame.width, h: Int = frame.height) {
         if (w <= 0) return
         val l = PcLayouts.pick(deviceSmallestDp(), Math.round(w / d), Math.round(h / d), prefs.getBoolean(PcPrefs.SPLIT, false))
-        view.heightSetting = prefs.getString(PcPrefs.HEIGHT, PcPrefs.DEFAULT_HEIGHT) ?: PcPrefs.DEFAULT_HEIGHT
+        // this orientation's height: a preset, or a dragged one kept within this window's limits (nothing saved by clamping)
+        val global = prefs.getString(PcPrefs.HEIGHT, PcPrefs.DEFAULT_HEIGHT) ?: PcPrefs.DEFAULT_HEIGHT
+        val saved = PcResize.effective(prefs.getString(PcResize.key(w > h), null), global)
+        if (resizing == null) {
+            view.heightSetting = if (PcResize.isPreset(saved)) saved else global
+            view.customRowDp = PcResize.custom(saved)?.let { PcResize.clamp(it, PcResize.limits(l, h / d, strip.heightPx() / d, PcKeyboardPolicy.passThrough(see(), if (game()) PcKeyboardPolicy.GAME_ID else l.id))) }
+        }
+        grip.stateDescription = when (saved) { "s" -> "Small"; "m" -> "Medium"; "l" -> "Large"; else -> "Custom" }
         if (l !== view.layout) {
             view.layout = l; view.resetA11yFocus()
             // a size change picked another layout: it may be drawn over the picture now (phone landscape), and the
@@ -792,7 +809,7 @@ class PcKeyboard(
         when (key) {
             PcPrefs.KIND -> frame.post { kindChanged() }
             PcPrefs.SEE -> frame.post { releaseHeld(keepEdit = true); relayout(); apply() }
-            PcPrefs.HEIGHT, PcPrefs.SPLIT, PcPrefs.LAYOUT -> frame.post { releaseHeld(); relayout(); apply() }
+            PcPrefs.HEIGHT, PcPrefs.HEIGHT_P, PcPrefs.HEIGHT_L, PcPrefs.SPLIT, PcPrefs.LAYOUT -> frame.post { releaseHeld(); relayout(); apply() }
             PcPrefs.BUBBLE_P, PcPrefs.BUBBLE_L -> {}
         }
     }
@@ -808,6 +825,89 @@ class PcKeyboard(
         if (!focusedHere) return
         if (toPc && androidWasUp) trigger(PcKeyboardPolicy.T.SWIPE_UP)
         else if (!toPc && pcWasOpen) ImeBridge.showByHand(root)
+    }
+
+    // --- the resize handle ------------------------------------------------------------------
+
+    /** A drag of the handle in progress: where it landed (frame px), the row height then (dp), whether it passed the slop. */
+    private class Resize(val y: Float, val row: Float, var moved: Boolean = false, var edge: Int = 0)
+    private var resizing: Resize? = null
+    /** The time of the last plain tap on the handle (a second one soon after resets the height to Medium). */
+    private var gripTapAt = 0L
+    private val touchSlop = android.view.ViewConfiguration.get(activity).scaledTouchSlop
+    private val doubleTapMs = android.view.ViewConfiguration.getDoubleTapTimeout().toLong()
+
+    private fun heightKey() = PcResize.key(frame.width > frame.height)
+
+    /** The row-height range for this window now. */
+    private fun heightLimits() = PcResize.limits(view.layout, frame.height / d, strip.heightPx() / d, overPicture = passThrough())
+
+    private val gripTouch = object : KeyboardFrame.Grip {
+        override fun inGrip(x: Float, y: Float): Boolean {
+            if (grip.visibility != View.VISIBLE || !open() || suspendedNow() || covered()) return false
+            val top = grip.top + grip.translationY
+            return x >= grip.left && x < grip.right && y >= top && y < top + grip.height
+        }
+
+        override fun down(y: Float, t: Long) { resizing = Resize(y, view.rowDp()) }
+
+        override fun move(y: Float) {
+            val r = resizing ?: return
+            if (!r.moved) {
+                if (Math.abs(y - r.y) <= touchSlop) return
+                r.moved = true
+                gripTapAt = 0L
+                // the keys move under the fingers: nothing stays held on them (Fn's latch stays)
+                releaseHeld(keepFn = true)
+            }
+            val range = heightLimits()
+            val want = PcResize.dragged(view.layout, r.row, (y - r.y) / d)
+            val edge = if (want <= range.start) -1 else if (want >= range.endInclusive) 1 else 0
+            if (edge != 0 && edge != r.edge) Haptics.tick(grip, Haptics.Kind.HANDLE_DRAG)
+            r.edge = edge
+            view.customRowDp = PcResize.clamp(want, range)
+            // the picture above follows as for a height change from Settings
+            row.update()
+        }
+
+        override fun up(t: Long, cancel: Boolean) {
+            val r = resizing ?: return
+            if (r.moved) { endResize(cancel); return }
+            resizing = null
+            if (cancel) return
+            if (gripTapAt != 0L && t - gripTapAt <= doubleTapMs) {
+                gripTapAt = 0L
+                saveHeight(PcPrefs.DEFAULT_HEIGHT)
+            } else gripTapAt = t
+        }
+    }
+
+    // after the handle's touch object exists (this block runs after the first init)
+    init { frame.grip = gripTouch }
+
+    /** Ends a drag of the handle: its height is saved for this orientation, or ([cancel]) the saved one comes back. */
+    private fun endResize(cancel: Boolean) {
+        val r = resizing ?: return
+        resizing = null
+        if (!r.moved) return
+        if (cancel) { relayout(); row.update(); return }
+        saveHeight(PcResize.toSaved(view.layout, view.rowDp()))
+    }
+
+    /** Saves [v] (a preset or a row height) as this orientation's height and shows it at once. */
+    private fun saveHeight(v: String) {
+        prefs.edit().putString(heightKey(), v).apply()
+        relayout()
+        row.update()
+    }
+
+    /** TalkBack's Make taller / Make shorter: the next preset size that way within the limits (or the limit). */
+    private fun stepHeight(up: Boolean): Boolean {
+        if (grip.visibility != View.VISIBLE || covered()) return false
+        val next = PcResize.step(view.layout, view.rowDp(), up, heightLimits()) ?: return false
+        releaseHeld(keepFn = true)
+        saveHeight(PcResize.toSaved(view.layout, next))
+        return true
     }
 
     // --- the fingers (KeyboardFrame.Router) ----------------------------------------------------
@@ -977,6 +1077,11 @@ class PcKeyboard(
         val bl = IntArray(2).also { box.getLocationOnScreen(it) }
         out += "box ${box.visibility == View.VISIBLE} ${bl[0]} ${bl[1]} ${box.width} ${box.height}"
         out += "frame ${frame.width} ${frame.height}"
+        if (grip.visibility == View.VISIBLE) {
+            val g = IntArray(2).also { grip.getLocationOnScreen(it) }
+            val r = heightLimits()
+            out += "grip ${g[0]} ${g[1]} ${grip.width} ${grip.height} row ${"%.1f".format(java.util.Locale.ROOT, view.rowDp())} min ${"%.1f".format(java.util.Locale.ROOT, r.start)} max ${"%.1f".format(java.util.Locale.ROOT, r.endInclusive)}"
+        }
         if (bubble.visibility == View.VISIBLE) {
             val b = IntArray(2).also { bubble.getLocationOnScreen(it) }
             out += "bubble ${b[0]} ${b[1]} ${bubble.width} ${bubble.height}"

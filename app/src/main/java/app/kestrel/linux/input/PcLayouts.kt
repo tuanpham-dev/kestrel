@@ -174,7 +174,8 @@ object PcGeometry {
     /** Width in dp of a key in a six-key row of one half of phone landscape in a window [wDp] wide. */
     fun landKeyDp(wDp: Int): Float = (wDp * HALF - PAD - GAP * 5) / 6
 
-    private fun rowDp(layout: PcLayout, height: String): Float {
+    /** A key row's height in dp for the preset [height] (`s`, `m` or `l`; anything else is Medium). */
+    fun rowDp(layout: PcLayout, height: String): Float {
         val i = when (height) { "s" -> 0; "l" -> 2; else -> 1 }
         // the tablet layouts' keys are 50 dp, the function row too
         return (if (layout.tablet) floatArrayOf(42f, 50f, 58f) else floatArrayOf(38f, 44f, 50f))[i]
@@ -182,17 +183,26 @@ object PcGeometry {
 
     private fun gapDp(layout: PcLayout) = if (layout.tablet) TABLET_GAP else GAP
 
-    fun height(layout: PcLayout, density: Float, height: String): Int {
-        val dp = PAD * 2 + gapDp(layout) * (layout.rowCount - 1) + rowDp(layout, height) * layout.rowCount
-        return Math.round(dp * density)
-    }
+    /** What the keys take in dp besides their rows: the padding above and below and the gaps between rows. */
+    fun fixedDp(layout: PcLayout): Float = PAD * 2 + gapDp(layout) * (layout.rowCount - 1)
+
+    /** The keys' height in dp with rows [rowDp] tall. */
+    fun heightDp(layout: PcLayout, rowDp: Float): Float = fixedDp(layout) + rowDp * layout.rowCount
+
+    fun height(layout: PcLayout, density: Float, height: String): Int = heightForRow(layout, density, rowDp(layout, height))
+
+    /** The keys' height in pixels with rows [rowDp] tall (a dragged height). */
+    fun heightForRow(layout: PcLayout, density: Float, rowDp: Float): Int = Math.round(heightDp(layout, rowDp) * density)
 
     /** Every key but the spacers, with its rectangle, in a keyboard [wPx] wide. */
-    fun rects(layout: PcLayout, wPx: Int, density: Float, height: String): List<Placed> {
+    fun rects(layout: PcLayout, wPx: Int, density: Float, height: String): List<Placed> = rectsForRow(layout, wPx, density, rowDp(layout, height))
+
+    /** [rects] with rows [rowDp] tall: every row scales, the padding and gaps stay. */
+    fun rectsForRow(layout: PcLayout, wPx: Int, density: Float, rowDp: Float): List<Placed> {
         val out = ArrayList<Placed>()
         val pad = PAD * density
         val gap = gapDp(layout) * density
-        val h = rowDp(layout, height) * density
+        val h = rowDp * density
         // tablet_nav: the column is laid out on its own, so every row's main keys end at the same x
         val nav = layout.id == "tablet_nav"
         for (b in layout.blocks) {
@@ -247,4 +257,79 @@ object PcGeometry {
         }
         return if (exact || best == null || bestD > reach * reach) null else best
     }
+}
+
+/**
+ * The resize handle's numbers, pure. A height is saved per orientation as text: a preset (`s`, `m`, `l`) or a custom key-row
+ * height in dp (`"47.5"`). Limits are in key-row dp of the current layout: Small at least; at most the larger of Large and the
+ * height that makes the whole keyboard (strip and keys) [MAX_SHARE] of the window, so a drag reaches whatever Settings can;
+ * then, unless the keys are drawn over the picture, never so tall that less than [MIN_PICTURE_DP] is left above it. Where the
+ * window is too short for that, Small wins. */
+object PcResize {
+    const val MAX_SHARE = 0.5f
+    const val MIN_PICTURE_DP = 160f
+    val PRESETS = listOf("s", "m", "l")
+    /** A custom height this close to a preset's row (dp) is saved as that preset. */
+    private const val SAME_DP = 0.5f
+
+    /** The prefs key of the height for a window in landscape ([landscape]) or portrait. */
+    fun key(landscape: Boolean): String = if (landscape) PcPrefs.HEIGHT_L else PcPrefs.HEIGHT_P
+
+    fun isPreset(v: String?): Boolean = v in PRESETS
+
+    /** A saved custom row height in dp, or null for a preset, nothing or bad text. */
+    fun custom(v: String?): Float? = if (v == null || isPreset(v)) null else v.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+
+    /** What an orientation's saved [v] means: its own text when valid, else the global preset [global] (older saves have only it). */
+    fun effective(v: String?, global: String?): String = when {
+        isPreset(v) || custom(v) != null -> v!!
+        isPreset(global) -> global!!
+        else -> PcPrefs.DEFAULT_HEIGHT
+    }
+
+    /** Key-row dp of the [layout] for the effective saved text [v] (unclamped). */
+    fun rowDp(layout: PcLayout, v: String): Float = custom(v) ?: PcGeometry.rowDp(layout, v)
+
+    /** The row height in dp that makes the whole keyboard (a strip [stripDp] tall and the keys) [totalDp] tall. */
+    fun rowForTotal(layout: PcLayout, totalDp: Float, stripDp: Float): Float = (totalDp - stripDp - PcGeometry.fixedDp(layout)) / layout.rowCount
+
+    /**
+     * The row-dp range for [layout] in a window [windowHDp] tall with a strip [stripDp] tall above the keys. [overPicture]: the
+     * keys are drawn over the picture (phone landscape), which keeps its size, so the [MIN_PICTURE_DP] rule does not apply.
+     */
+    fun limits(layout: PcLayout, windowHDp: Float, stripDp: Float, overPicture: Boolean = false): ClosedFloatingPointRange<Float> {
+        val min = PcGeometry.rowDp(layout, "s")
+        val half = rowForTotal(layout, windowHDp * MAX_SHARE, stripDp)
+        val picture = if (overPicture) Float.MAX_VALUE else rowForTotal(layout, windowHDp - MIN_PICTURE_DP, stripDp)
+        val max = minOf(maxOf(PcGeometry.rowDp(layout, "l"), half), picture)
+        return min..maxOf(min, max)
+    }
+
+    /** [rowDp] within [range]. */
+    fun clamp(rowDp: Float, range: ClosedFloatingPointRange<Float>): Float = rowDp.coerceIn(range.start, range.endInclusive)
+
+    /** The text to save for a dragged row height: a preset's letter when it is (within half a dp) that preset's, else the dp. */
+    fun toSaved(layout: PcLayout, rowDp: Float): String {
+        for (p in PRESETS) if (Math.abs(PcGeometry.rowDp(layout, p) - rowDp) < SAME_DP) return p
+        return String.format(java.util.Locale.ROOT, "%.1f", rowDp)
+    }
+
+    /** Settings' Small / Medium / Large index: the preset both orientations have, or -1 (none selected) when either is custom or they differ. */
+    fun settingsIndex(portrait: String?, landscape: String?, global: String?): Int {
+        val p = effective(portrait, global)
+        val l = effective(landscape, global)
+        return if (p == l && isPreset(p)) PRESETS.indexOf(p) else -1
+    }
+
+    /**
+     * TalkBack's step from [rowDp] taller ([up]) or shorter: to the next preset's row height that lies within [range], or the
+     * range's end when no preset is left that way. Null at the end already.
+     */
+    fun step(layout: PcLayout, rowDp: Float, up: Boolean, range: ClosedFloatingPointRange<Float>): Float? {
+        val stops = (PRESETS.map { PcGeometry.rowDp(layout, it) }.filter { it in range } + range.start + range.endInclusive).distinct().sorted()
+        return if (up) stops.firstOrNull { it > rowDp + SAME_DP } else stops.lastOrNull { it < rowDp - SAME_DP }
+    }
+
+    /** The row height after the handle moved [dyDp] (down positive) from a drag that started at [startRowDp]: the top edge follows the finger. */
+    fun dragged(layout: PcLayout, startRowDp: Float, dyDp: Float): Float = startRowDp - dyDp / layout.rowCount
 }
