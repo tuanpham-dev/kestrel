@@ -3,6 +3,34 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
+## Unreleased
+
+### Fixed
+- After the screen size changes (a rotation, a resized DeX window), XFCE's panel and dock fill the new width at once, and windows that no longer fit are moved back onto the screen.
+- Linux programs see only the screen's current size; the list of display sizes no longer grows with every rotation.
+- With Samsung DeX on, Alt+Tab opens DeX's own app switcher instead of doing nothing.
+- GNOME on Debian (GNOME 48) follows a rotation: the desktop and its top bar fill the screen in both orientations, and open windows stay open.
+- Fedora's XFCE desktop shows its icons and opens its menu on a press and hold, also in DeX.
+- Chromium on Fedora XFCE has its title bar with minimise, maximise and close, from its very first start.
+- On GNOME (Ubuntu, Fedora, Arch), X11 programs started from Kestrel's app list open instead of failing with "Authorization required".
+- Typing with Android's keyboard stays in step with fields that change their own text, such as Chromium's address bar: a field the program clears or completes is no longer overwritten by earlier typing.
+- X11 dialogs and menus (XFCE's Keyboard and Mouse settings, menus of X11 GTK programs) are drawn whole, with the right icons, at first sight.
+- X11 dialogs get Kestrel's title bar with minimise, maximise and close, and X11 programs that ask for full screen at start get it.
+- XFCE's Applications menu on Debian shows its category icons.
+- An icon theme chosen in XFCE's Appearance settings reaches X11 programs started afterwards, without a restart.
+- A program's own window icon is shown in the window switcher and on its app window in Android's recents when its menu entry names an icon the theme lacks; X11 programs' icons too.
+- An icon a program changes while it runs reaches its app window and Kestrel's window switcher.
+- In app windows, a dialog (Thunar's Preferences) opens centred over its program at its own size, and a program's main window opens at its own size after a start-up question (Mousepad's restore question).
+- The desktop window's quick-menu handle stays in place when the PC keyboard lifts or zooms the picture.
+- In the Touch shell, a dialog that cannot be resized opens centred between the bars.
+- In DeX, a Linux program started while Kestrel is in the background opens its window, or, where Android does not allow that, shows a notification that opens it.
+- With the Touch shell, Samsung DeX gives each Linux app its own window, as the setup wizard and Settings → Windows say. The shell's window stays its Home, and a card in Apps brings that app's window to the front; out of DeX the apps fill the shell again.
+- Kestrel's window switcher shows the latest icon of an X11 program without a menu entry when the program changes it, also while the switcher is open.
+- The Touch shell no longer opens Android's keyboard on a tap on Home or Apps after its window changed size (Samsung DeX turned on or off).
+
+### Known limits
+- Samsung's recents keep the icon an app window first showed; a later icon change shows in Kestrel's window switcher only.
+
 ## 0.1.1 — 2026-11-29
 
 ### Added
