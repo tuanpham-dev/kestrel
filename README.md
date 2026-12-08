@@ -53,6 +53,11 @@ desktop in an Android window, and a Mesa build that uses the device's Adreno GPU
    and open it on the device (Android asks you to allow installing apps from that source).
 2. Open Kestrel, choose a distribution and a desktop, and wait for the download and installation.
 
+Updates: add this repository to [Obtainium](https://obtainium.imranr.dev/), or add Kestrel's own F-Droid repository in
+F-Droid, Neo Store or Droid-ify:
+`https://tuanpham-dev.github.io/kestrel-fdroid/repo?fingerprint=840731B75D359665CB74AE9731D973BAD917C0DB3EF81057849BEF344F7139A4`
+(`tools/publish-fdroid.sh vX.Y.Z` adds a release to it).
+
 **Android's process limit.** Android stops an app whose background processes exceed a limit, which a Linux desktop
 does. The app tells you what to do for the version it runs on, at the first start of a desktop and again in
 Settings → About → Android process limit:
