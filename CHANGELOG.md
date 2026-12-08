@@ -3,9 +3,20 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
-## Unreleased
+## 0.2.0 — 2026-12-08
+
+### Added
+- **Windows apps.** "Windows apps" in Install apps adds Wine to a Linux system (an ARM64 build, with FEX for x64
+  programs, Box64 for x86 programs and DXVK for Direct3D 8 to 11), downloaded once and kept up to date from Install
+  apps. Open an installer or a program (.exe, .msi) from the file manager to run it; installed programs appear in the
+  desktop's menu with "(Windows)" after their name. The Windows apps window lists programs and their options (size,
+  light or dark look), and shows the licences of what the bundle contains.
+- **PC keyboard height.** Drag the handle at the top of the PC keyboard to make its keys taller or shorter, kept
+  for portrait and landscape separately; a double tap on the handle brings back Medium. TalkBack offers Taller and
+  Shorter on it.
 
 ### Fixed
+- The runtime handles `openat2()` with `RESOLVE_BENEATH` (used by newer versions of tar) instead of refusing it.
 - After the screen size changes (a rotation, a resized DeX window), XFCE's panel and dock fill the new width at once, and windows that no longer fit are moved back onto the screen.
 - Linux programs see only the screen's current size; the list of display sizes no longer grows with every rotation.
 - With Samsung DeX on, Alt+Tab opens DeX's own app switcher instead of doing nothing.
@@ -32,6 +43,11 @@ All notable changes to Kestrel are listed here, newest first. Releases and their
 
 ### Known limits
 - Samsung's recents keep the icon an app window first showed; a later icon change shows in Kestrel's window switcher only.
+- Windows programs count towards Android's process limit like the rest of the desktop; lift it as the README's
+  Install section describes, or the whole session may be stopped.
+- A game set to full resolution draws lower resolutions in the top-left corner; a program's menu in a small app
+  window is drawn scaled down to fit; the very first app window after installing Windows apps may once open below
+  the screen edge.
 
 ## 0.1.1 — 2026-11-29
 
