@@ -1,6 +1,7 @@
 package app.kestrel.linux.ui.settings
 
 import android.widget.Switch
+import app.kestrel.linux.session.RootText
 import app.kestrel.linux.session.RootMode
 import app.kestrel.linux.session.Maintenance
 import kotlin.concurrent.thread
@@ -17,7 +18,7 @@ class RootPage(c: SettingsCtx) : Page(c) {
         val id = c.systemId
         val sec = c.ui.section("Root mode of ${c.name}")
         if (!(RootMode.suPresent() || RootMode.enabled(c.host, id) || RootMode.converting(c.host, id))) {
-            c.ui.note(sec, "Root mode needs a rooted device (Magisk). This device has no root.")
+            c.ui.note(sec, RootText.NEEDS_ROOT)
             return
         }
         val note = c.ui.note("")
@@ -43,7 +44,7 @@ class RootPage(c: SettingsCtx) : Page(c) {
                 val result = try {
                     // asked first (Magisk's prompt), so Linux is not stopped for nothing
                     c.onUi { note.text = "Asking for root access…" }
-                    if (!RootMode.granted()) throw java.io.IOException("root access was not granted (Magisk)")
+                    if (!RootMode.granted()) throw java.io.IOException(RootText.NOT_GRANTED)
                     Maintenance.run(c.host, if (target) "Switching Linux to root mode…" else "Switching Linux back from root mode…") {
                         RootMode.switch(c.host, c.paths, id, target) { t -> c.onUi { note.text = t } }
                     }
@@ -63,7 +64,7 @@ class RootPage(c: SettingsCtx) : Page(c) {
             RootMode.converting(c.host, id) -> note.text = "A switch " + (if (RootMode.pendingToRoot(c.host, id)) "to" else "from") +
                 " root mode was interrupted. Linux cannot start until it is finished: tap the switch to finish it."
             RootMode.enabled(c.host, id) && !RootMode.suPresent() -> note.text =
-                "Root mode is on, but this device has no root (Magisk) now: Linux cannot start. Restore root to use it again or to switch back."
+                RootText.ROOT_GONE
         }
     }
 }

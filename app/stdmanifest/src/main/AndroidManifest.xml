@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <!-- MissingClass: the class named here is compiled in the app (src/main), which this library cannot see -->
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- the camera is optional: Linux apps use it when the device has one -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <application>
+        <!-- keyboard shortcuts Android keeps (Alt+Tab): only when the user turns it on in
+             Android's accessibility settings; keys go to Linux only while a Kestrel window is in front -->
+        <service
+            android:name="app.kestrel.linux.input.KeyCaptureService"
+            tools:ignore="MissingClass"
+            android:exported="true"
+            android:label="@string/key_capture_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/key_capture" />
+        </service>
+    </application>
+</manifest>

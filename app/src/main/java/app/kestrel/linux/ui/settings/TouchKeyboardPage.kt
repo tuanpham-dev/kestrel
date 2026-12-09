@@ -25,7 +25,7 @@ class TouchKeyboardPage(c: SettingsCtx) : Page(c) {
 
     /** The shortcut capture's state, again when coming back from Android's accessibility settings. */
     private fun showKeyCapture() {
-        val on = app.kestrel.linux.input.KeyCaptureService.enabled(c.host)
+        val on = app.kestrel.linux.input.KeyCapture.enabled(c.host)
         keyCaptureNote?.text = if (on) "On: with a physical keyboard, Alt+Tab and Android's other shortcuts go to Linux while Kestrel is in front (in Samsung DeX, Alt+Tab stays DeX's own switcher)."
             else "Off. Needed for Alt+Tab where Android still takes it (outside Samsung DeX, or on other devices), and in Samsung DeX for the Meta shortcuts (Meta+E and the like): open Accessibility, then Installed apps → Kestrel keyboard shortcuts, and turn it on."
     }
@@ -195,12 +195,14 @@ class TouchKeyboardPage(c: SettingsCtx) : Page(c) {
         val summary = if (maps.isEmpty()) "No mappings: every key reaches Linux as itself"
             else maps.take(2).joinToString(", ") { "${names.source(it.from)} → ${names.target(it.to)}" } + if (maps.size > 2) " and ${maps.size - 2} more" else ""
         ui.button(keyboard, "Key mappings", summary) { c.open("keys") }
-        // Alt+Tab and the rest of Android's own shortcuts: only through an accessibility service
-        keyCapture = ui.button(keyboard, "Alt+Tab and every other shortcut", null) {
-            c.host.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        // Alt+Tab and the rest of Android's own shortcuts: only through an accessibility service (the Google Play variant has none)
+        if (!app.kestrel.linux.BuildConfig.PLAY) {
+            keyCapture = ui.button(keyboard, "Alt+Tab and every other shortcut", null) {
+                c.host.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            keyCaptureNote = ui.note(keyboard, "")
+            showKeyCapture()
         }
-        keyCaptureNote = ui.note(keyboard, "")
-        showKeyCapture()
 
         // ── When the keyboard opens: per system ──────────────────────
         val opens = c.bare("When the keyboard opens")

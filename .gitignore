@@ -22,3 +22,11 @@ __pycache__/
 *.jks
 *.keystore
 release-signing.properties
+/app/build-play
+play-upload-signing.properties
+# Google Play packs: their contents are build output on the build disk (tools/play-packs.sh), and the list the Play wizard reads
+/app/packs/*/src/main/assets
+/app/packs/*/build/
+/app/src/play/assets/play-images.json
+/rootfs/out
+/compositor/target

@@ -1,5 +1,6 @@
 package app.kestrel.linux.create
 
+import app.kestrel.linux.BuildConfig
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
@@ -37,6 +38,7 @@ import app.kestrel.linux.create.ImageIndex.Image
 import app.kestrel.linux.home.Ui
 import app.kestrel.linux.session.Creating
 import app.kestrel.linux.session.Paths
+import app.kestrel.linux.session.RootText
 import app.kestrel.linux.session.RootMode
 import app.kestrel.linux.session.SystemInfo
 import app.kestrel.linux.session.Systems
@@ -82,6 +84,8 @@ class WizardActivity : Activity() {
     private var root = false
 
     private var images: List<Image>? = null
+    /** The Google Play variant: the complete XFCE image (a pack of its own); the list's one image is the base image. */
+    private var packXfce: Image? = null
     private var loadFailed = false
     private var loading = false
     private var base = ""
@@ -117,7 +121,8 @@ class WizardActivity : Activity() {
         super.onCreate(savedInstanceState)
         paths = Paths(this)
         step = androidStep
-        base = extra("index_url")?.let { if (it.endsWith("/")) it else "$it/" } ?: ImageIndex.source(this)
+        // (the Google Play variant has one image source and ignores the extra)
+        base = extra("index_url")?.takeIf { !BuildConfig.PLAY }?.let { if (it.endsWith("/")) it else "$it/" } ?: ImageIndex.source(this)
         Theme.listen(this) { build() }
         build()
         loadIndex()
@@ -135,7 +140,10 @@ class WizardActivity : Activity() {
         refreshDistro()
         val b = base
         thread(name = "kestrel-wizard-index") {
-            val found = try { ImageIndex.load(b).sortedBy { order(it) } } catch (_: Exception) { null }
+            val found = try {
+                if (BuildConfig.PLAY) fromPacks(app.kestrel.linux.packs.Packs.get(applicationContext)?.images().orEmpty())
+                else ImageIndex.load(b).sortedBy { order(it) }
+            } catch (_: Exception) { null }
             ui.post {
                 if (isFinishing || isDestroyed) return@post
                 loading = false
@@ -146,6 +154,24 @@ class WizardActivity : Activity() {
             }
         }
     }
+
+    /**
+     * The Play variant's one Debian entry from its two packs: the base image (the desktops Plasma and GNOME install from
+     * Debian) with XFCE added at no download or install size, because the complete XFCE image holds it ([packXfce]).
+     */
+    private fun fromPacks(list: List<Image>): List<Image> {
+        val base = list.firstOrNull { it.url == "pack:debian_base" } ?: return emptyList()
+        packXfce = list.firstOrNull { it.url == "pack:debian_xfce" }
+        if (packXfce == null) return listOf(base)
+        val none = mapOf("minimal" to ImageIndex.DesktopSize(0, 0), "full" to ImageIndex.DesktopSize(0, 0))
+        return listOf(base.copy(desktopSets = base.desktopSets + ("xfce" to none)))
+    }
+
+    /** The image to install for [d]: the complete XFCE image for XFCE in the Play variant, else [i]. */
+    private fun pick(i: Image, d: String): Image = if (BuildConfig.PLAY && d == "xfce") packXfce ?: i else i
+
+    /** XFCE comes ready-made: its image holds the desktop and the app set (Play variant). */
+    private fun readyMade(d: String = desktop) = BuildConfig.PLAY && d == "xfce" && packXfce != null
 
     /** The display order: Debian, Ubuntu, Fedora, Arch Linux ARM; anything else after them. */
     private fun order(i: Image) = listOf("debian", "ubuntu", "fedora", "arch").indexOfFirst { i.distro.lowercase().startsWith(it) }.let { if (it < 0) 9 else it }
@@ -181,7 +207,8 @@ class WizardActivity : Activity() {
     private fun need(i: Image, d: String, a: String, withShell: Boolean): Long {
         val s = setSize(i, d, a)
         val sh = if (withShell) i.desktops["touch"] else null
-        return i.size + i.unpacked + ((s?.download ?: 0) + (s?.installed ?: 0) + (sh?.download ?: 0) + (sh?.installed ?: 0)) * 1_000_000
+        val p = pick(i, d)
+        return p.size + p.unpacked + ((s?.download ?: 0) + (s?.installed ?: 0) + (sh?.download ?: 0) + (sh?.installed ?: 0)) * 1_000_000
     }
 
     /** Why [d] with the app set [a] does not fit in the free space; null when it fits. */
@@ -201,7 +228,7 @@ class WizardActivity : Activity() {
         val i = image() ?: return null
         val d = setSize(i, desktop, apps)?.download ?: 0L
         val s = if (shell) i.desktops["touch"]?.download ?: 0L else 0L
-        return i.size / 1_000_000 + d + s
+        return pick(i, desktop).size / 1_000_000 + d + s
     }
 
     private fun distroName(i: Image) = when (family(i)) { "debian" -> "Debian"; "ubuntu" -> "Ubuntu"; "fedora" -> "Fedora"; "arch" -> "Arch Linux"; else -> i.label }
@@ -344,12 +371,13 @@ class WizardActivity : Activity() {
         }
         gfxBox = gfx
         rootBox = col()
-        if (w) section(LinearLayout(this).apply {
+        // the Google Play variant has no Root mode: Graphics alone
+        if (w && !BuildConfig.PLAY) section(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             weightSum = 2f
             addView(gfx, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = k.dp(8) })
             addView(rootBox, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = k.dp(8) })
-        }) else { section(gfx); section(rootBox) }
+        }) else { section(gfx); if (!BuildConfig.PLAY) section(rootBox) }
         refreshOptions()
 
         scroll = ScrollView(this).apply {
@@ -481,12 +509,13 @@ class WizardActivity : Activity() {
         gfxBox.addView(k.radioCard("GPU", if (wide) "Adreno through Turnip and Zink: games, WebGL, video" else "Games, WebGL and video", null, gpu) { gpu = true; refreshOptions() }, lp(-1, -2).apply { topMargin = k.dp(12) })
         gfxBox.addView(k.radioCard("Software", if (wide) "Slower; for troubleshooting a driver problem" else "Slower; for troubleshooting", null, !gpu) { gpu = false; refreshOptions() }, lp(-1, -2).apply { topMargin = k.dp(12) })
         rootBox.removeAllViews()
+        if (BuildConfig.PLAY) { refreshSummary(); return }
         rootBox.addView(label("Root mode", null))
         val ok = rootAvailable()
         val row = k.switchRow(
             "Run Linux as real root",
-            if (wide) "For rooted devices (Magisk). Faster file access and real system services; Android asks for root first. Normal mode needs no root and still gives you sudo."
-            else "For rooted devices (Magisk). Normal mode needs no root and still gives you sudo.",
+            if (wide) RootText.WIZARD_NOTE_WIDE
+            else RootText.WIZARD_NOTE,
             root && ok,
         ) { root = it; refreshSummary() }
         if (ok) rootBox.addView(col().apply { background = k.shape(t.surface, 14, t.line); addView(row) }, lp(-1, -2).apply { topMargin = k.dp(12) })
@@ -518,7 +547,10 @@ class WizardActivity : Activity() {
             else -> {
                 fun card(i: Int): View {
                     val im = list[i]
-                    val size = if (im.size > 0) " · ${im.size / 1_000_000} MB" else ""
+                    // the Play variant's Debian is the base image or, with XFCE, the complete image: a range of what Google Play delivers
+                    val xfce = packXfce
+                    val size = if (BuildConfig.PLAY && xfce != null && im.url == "pack:debian_base") " · ${bytesText(im.size)} to ${bytesText(xfce.size)} depending on the desktop"
+                        else if (im.size > 0) " · ${im.size / 1_000_000} MB" else ""
                     return k.radioCard(im.label, (describe(im) + size).trimStart(' ', '·'), im.label.firstOrNull()?.uppercase(), i == distro) {
                         distro = i
                         if (desktop !in offered(list[i])) desktop = offered(list[i]).first()
@@ -615,6 +647,10 @@ class WizardActivity : Activity() {
         val dn = desktopName(desktop)
         val note = if (shell) {
             "$dn’s apps and look with the Touch shell: big icons, Home, Apps and Close." + (if (wide) " In DeX each app gets its own window." else "")
+        } else if (BuildConfig.PLAY && im != null) {
+            // the Play variant says where the system comes from: a ready-made image, or the base with the desktop's packages from Debian
+            if (readyMade()) "Ready-made: the desktop and its apps come complete, about ${bytesText(pick(im, "xfce").size)} from Google Play and nothing from Debian."
+            else "${dn} is installed from Debian's packages (about ${mbText(setSize(im, desktop, apps)?.download ?: 0)} from Debian) on top of the base image (${bytesText(im.size)} from Google Play)."
         } else when (desktop) {
             "plasma" -> (if (wide) "The full KDE desktop in one window." else "The full KDE desktop.")
             "gnome" -> (if (wide) "The full GNOME desktop in one window." else "The full GNOME desktop.")
@@ -649,6 +685,11 @@ class WizardActivity : Activity() {
         appsBox.removeAllViews()
         val im = image()
         if (im != null && apps == "full" && lockReason(im, desktop, "full") != null) apps = "minimal"
+        if (readyMade()) {
+            // the complete image holds one set of apps: nothing to choose
+            appsBox.addView(text("The ready-made XFCE system comes with its full set of apps already installed.", 14f, t.muted).apply { setLineSpacing(0f, 1.15f) })
+            return
+        }
         fun card(a: String): View {
             val what = if (a == "full") (if (wide) "Adds more apps: an image viewer, a media player and the desktop's own apps" else "Adds an image viewer, a media player and the desktop's apps")
             else (if (wide) "The desktop and its basic apps" else "The desktop and its basic apps")
@@ -778,12 +819,12 @@ class WizardActivity : Activity() {
         return listOf(
             "System" to (i?.label ?: "—"),
             "Desktop" to desktopName(desktop) + if (shell) " · Touch shell" else "",
-            "Apps" to appsName(apps),
+            "Apps" to if (readyMade()) "Full (ready-made)" else appsName(apps),
             "Display" to if (custom) "${pct(step)}%" else "Follows Android (${pct(androidStep)}%)",
             "Mode" to if (root && rootAvailable()) "Root" else "Normal (no root)",
             "Download" to (dl?.let { "About ${mbText(it)}" } ?: "—"),
             "Free space" to bytesText(free()),
-        )
+        ).filterNot { BuildConfig.PLAY && it.first == "Mode" }
     }
 
     private fun refreshSummary() {
@@ -885,7 +926,7 @@ class WizardActivity : Activity() {
                         id = id, name = n, distro = im.distro, scale = if (custom) pct(step) / 100f else null, gpu = gpu,
                         shell = shell, created = System.currentTimeMillis(), rootRefused = wantRoot && !granted, touchFriendly = true,
                         create = Creating(
-                            stage = "manifest", base = base, entry = im.ref, desktop = desktop, shell = shell, apps = apps,
+                            stage = "manifest", base = base, entry = pick(im, desktop).ref, desktop = desktop, shell = shell, apps = if (readyMade()) "full" else apps,
                             root = granted, user = user, passwordSet = pass.isNotEmpty(),
                         ),
                     ))

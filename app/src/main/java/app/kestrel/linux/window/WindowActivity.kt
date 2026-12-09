@@ -431,8 +431,8 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
         super.onWindowFocusChanged(hasFocus)
         if (::input.isInitialized) {
             // only the live window (one restored for a toplevel gone is not)
-            if (hasFocus && current) { val dex = app.kestrel.linux.Compositor.isDex(this); app.kestrel.linux.input.SystemKeys.apply(this, dex); app.kestrel.linux.input.KeyCaptureService.focus(input, dex) }
-            else app.kestrel.linux.input.KeyCaptureService.unfocus(input)
+            if (hasFocus && current) { val dex = app.kestrel.linux.Compositor.isDex(this); app.kestrel.linux.input.SystemKeys.apply(this, dex); app.kestrel.linux.input.KeyCapture.focus(input, dex) }
+            else app.kestrel.linux.input.KeyCapture.unfocus(input)
         }
         if (::input.isInitialized) uiChanged()
         if (hasFocus) app.kestrel.linux.input.PcKeyboard.of(view)?.windowFocused()
@@ -468,7 +468,7 @@ class WindowActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         back.release()
         fingers.release()
-        if (::input.isInitialized) app.kestrel.linux.input.KeyCaptureService.unfocus(input)
+        if (::input.isInitialized) app.kestrel.linux.input.KeyCapture.unfocus(input)
         if (id != 0) app.kestrel.linux.input.StickyMods.releaseFor(id)
         if (current) {
             // the user closed the window (or removed the task): ask the Linux app to close

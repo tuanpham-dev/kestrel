@@ -1,5 +1,6 @@
 package app.kestrel.linux.create
 
+import app.kestrel.linux.BuildConfig
 import android.app.Activity
 import android.app.Dialog
 import android.content.Intent
@@ -144,7 +145,8 @@ class CreatingActivity : Activity() {
         val detail = arrayOfNulls<String>(5)
         val e = v.error
         val install = v.stage == "install"
-        val net = !install && e != null && CreateService.reason(e).startsWith("The download stopped")
+        // (a failure of the pack request belongs to the Download step too)
+        val net = !install && e != null && (CreateService.reason(e).startsWith("The download stopped") || CreateService.isPackError(e))
         val ready = v.mode == Mode.Ready
         val at = when (v.stage) { "manifest" -> 1; "download" -> 0; "unpack" -> 2; "setup" -> 3; "install" -> 4; else -> if (ready) 5 else 0 }
         for (i in 0..4) state[i] = when {
@@ -165,7 +167,8 @@ class CreatingActivity : Activity() {
             // the reason (for step 5 the package manager's own message) is shown once, in the card below the steps: the step only says where it stopped
             detail[f] = "Stopped here"
         }
-        if (state[0] == 1 && v.mode != Mode.Failed) detail[0] = if (v.total > 0) "${mb(v.done)} of ${mb(v.total)}${left(v.total, v.done, v.perSec)}" else "Starting"
+        // a pack request's own words (waiting for Wi-Fi, Open Kestrel to continue) take the place of the byte count
+        if (state[0] == 1 && v.mode != Mode.Failed) detail[0] = if (v.note.isNotEmpty() && v.stage == "download") v.note else if (v.total > 0) "${mb(v.done)} of ${mb(v.total)}${left(v.total, v.done, v.perSec)}" else "Starting"
         if (state[0] == 2) detail[0] = if (ready) null else "Downloaded"
         if (state[1] == 1 && v.mode != Mode.Failed) detail[1] = "Checking the image's signed manifest"
         if (state[1] == 2 && !ready) detail[1] = "The signature matches Kestrel's key"
@@ -289,7 +292,7 @@ class CreatingActivity : Activity() {
                     background = k.shape(if (failed) t.surface else t.warnbg, 20, if (failed) t.dangerline else t.warnline)
                     addView(text(if (failed) CreateService.reason(v.error ?: "") else "Interrupted: Kestrel was ended while creating this system.", 15f, if (failed) t.danger else t.text, true).apply { setLineSpacing(0f, 1.15f) })
                     addView(text(
-                        (if (failed && CreateService.nameTaken(v.error)) "The download is kept: with another user name, Set up runs again without downloading anything. " else if (failed) (if (v.done > 0) "What was downloaded is kept, so trying again continues where it stopped. " else "Trying again starts the check again. ") else "Try again continues the download from the bytes kept and repeats any later step from its start. ") +
+                        (if (failed && CreateService.nameTaken(v.error)) "The download is kept: with another user name, Set up runs again without downloading anything. " else if (failed && CreateService.isPackError(v.error)) "Trying again asks Google Play for the pack again. " else if (failed) (if (v.done > 0) "What was downloaded is kept, so trying again continues where it stopped. " else "Trying again starts the check again. ") else "Try again continues the download from the bytes kept and repeats any later step from its start. ") +
                             "Nothing else on this device was changed: your other systems were not touched.",
                         14f, t.text2,
                     ).apply { setLineSpacing(0f, 1.2f) }, lp(-1, -2).apply { topMargin = k.dp(8) })
@@ -443,9 +446,9 @@ class CreatingActivity : Activity() {
     }
 
     private fun choices(i: SystemInfo): String {
-        val mode = if (i.create?.root == true) "Root mode" else "Normal mode"
+        val mode = if (BuildConfig.PLAY) "" else (if (i.create?.root == true) "Root mode" else "Normal mode") + " · "
         val display = i.scale?.let { "display ${Math.round(it * 100)} %" } ?: "display follows Android"
-        return "$mode · $display · " + if (i.gpu) "GPU" else "software graphics"
+        return "$mode$display · " + if (i.gpu) "GPU" else "software graphics"
     }
 
     // ---- actions

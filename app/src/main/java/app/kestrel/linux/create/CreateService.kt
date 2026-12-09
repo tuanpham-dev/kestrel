@@ -13,6 +13,8 @@ import android.os.PowerManager
 import android.util.Log
 import app.kestrel.linux.home.HomeActivity
 import app.kestrel.linux.install.Installer
+import app.kestrel.linux.packs.PackState
+import app.kestrel.linux.packs.Packs
 import app.kestrel.linux.session.CatalogStore
 import app.kestrel.linux.session.GuestTools
 import app.kestrel.linux.session.InstallFailure
@@ -258,6 +260,10 @@ class CreateService : Service() {
             ) { stop() }.show()
         }
 
+        /** The prefix of a failure that comes from a pack request: the rest is the sentence for the person. */
+        const val PACK_ERROR = "pack:"
+        fun isPackError(error: String?) = error?.startsWith(PACK_ERROR) == true
+
         /** A Set up failure of the user name (taken by another user or group of the system): the Creating screen offers another name. */
         const val NAME_TAKEN = "name-taken:"
         fun nameTaken(error: String?) = error?.startsWith(NAME_TAKEN) == true
@@ -279,6 +285,7 @@ class CreateService : Service() {
         fun reason(error: String): String {
             val e = error.lowercase()
             return when {
+                isPackError(error) -> error.removePrefix(PACK_ERROR)
                 nameTaken(error) -> "The user name “${error.removePrefix(NAME_TAKEN)}” is already used by this system. Choose another user name."
                 "unable to resolve" in e || "failed to connect" in e || "unreachable" in e || "timed out" in e || "timeout" in e ||
                     "connection" in e || "software caused" in e || "econn" in e || "enetunreach" in e || "no address associated" in e ->
@@ -292,9 +299,20 @@ class CreateService : Service() {
         }
 
         /** Renames every tree of [id] to `*.dead` (at once, so a kill never leaves a half-deleted system), forgets its metadata, deletes in the background. */
+        /** Whether a creation of a system other than [id] is on the pack [pack] (its image comes from it). */
+        fun packUsedByOther(systems: List<SystemInfo>, id: String, pack: String): Boolean =
+            systems.any { it.id != id && it.create?.entry?.let { e -> ImageIndex.packName(e) } == pack }
+
+        /** The free bytes a pack's image needs: the unpacked system, and the pack's own bytes too unless it is on the device already. */
+        fun spaceNeeded(size: Long, unpacked: Long, packOnDevice: Boolean): Long = if (packOnDevice) unpacked else size + unpacked
+
         fun removeAll(ctx: Context, id: String) {
             if (!Paths.validName(id)) return
             val paths = Paths(ctx)
+            // an image from a pack: the request ends and what Google Play holds of it goes
+            // (another creation that uses the same pack keeps its request)
+            Systems.of(ctx).load(id)?.create?.entry?.let { ImageIndex.packName(it) }
+                ?.takeIf { !packUsedByOther(Systems.of(ctx).list(), id, it) }?.let { Packs.get(ctx)?.cancel(it) }
             val trees = listOf(
                 paths.rootfsOf(id), File(paths.files, "$id-new"), File(paths.files, "$id-old"), paths.stateOf(id),
                 File(paths.files, "state-$id-new"), File(paths.files, "state-$id-old"), File(File(paths.files, "download"), id),
@@ -328,7 +346,7 @@ private class Creation(private val ctx: Context, private val id: String, private
         CreateService.live = CreateService.Companion.Live(id, stage, done, total, rate.coerceAtLeast(0.0), text)
         note(when (stage) {
             "manifest" -> "Checking Kestrel's signature"
-            "download", "verify" -> "Downloading ${done / 1_000_000} of ${total / 1_000_000} MB"
+            "download", "verify" -> text.ifEmpty { "Downloading ${done / 1_000_000} of ${total / 1_000_000} MB" }
             "unpack" -> "Unpacking ${done / 1_000_000} of ${total / 1_000_000} MB"
             else -> text.ifEmpty { "Setting up" }
         }, done, total)
@@ -345,6 +363,7 @@ private class Creation(private val ctx: Context, private val id: String, private
         // Set up is done (a Finish install, or Try again of one): only the desktop is left
         val cr = info.create ?: return if (systems.unfinished(info)) finishInstall() else true
         var failure: String? = null
+        var badFiles = false
         // a root mode conversion cut short on an earlier try is finished before the app touches the system's files
         if (Paths.isSystem(paths.rootfsOf(id)) && RootMode.converting(ctx, id)) {
             show("setup", 0, 0, "Finishing the root mode conversion")
@@ -362,26 +381,73 @@ private class Creation(private val ctx: Context, private val id: String, private
         // an install cut short between its steps: the swap is finished or undone before anything else
         Installer.recover(paths, id)
         if (!Paths.isSystem(paths.rootfsOf(id))) {
-            val image = ImageIndex.Image(dir = cr.entry, distro = info.distro, label = info.name, size = 0, unpacked = 0, url = if (cr.entry.startsWith("https://")) cr.entry else "")
+            val pack = ImageIndex.packName(cr.entry)
+            if (pack != null) {
+                if (!fetchPack(pack, cr.entry)) { if (cancelled()) CreateService.removeAll(ctx, id); return false }
+            }
+            val isUrl = cr.entry.startsWith("https://") || pack != null
+            val image = ImageIndex.Image(dir = cr.entry, distro = info.distro, label = info.name, size = 0, unpacked = 0, url = if (isUrl) cr.entry else "")
             Installer(ctx, paths, cancelled = ::cancelled) { p ->
                 when (p.stage) {
-                    Installer.Stage.FAILED -> if (p.message != "cancelled") failure = p.message
+                    Installer.Stage.FAILED -> if (p.message != "cancelled") { failure = p.message; badFiles = p.badFiles }
                     Installer.Stage.DONE -> {}
                     else -> show(p.stage.name.lowercase(), p.done, p.total)
                 }
             }.install(cr.base, image, id, finish = false)
+            // the image is unpacked (or refused as damaged): the pack's job is done, and a pack that failed its checks goes
+            // so that Try again asks Google Play for a fresh one
+            if (pack != null) {
+                if (failure == null || badFiles) Packs.get(ctx)?.remove(pack)
+            }
             if (cancelled()) { CreateService.removeAll(ctx, id); return false }
             failure?.let { return false } // the installer wrote the reason into the metadata
         } else {
             systems.update(id) { it.copy(create = it.create?.copy(stage = "setup", done = 0, total = 0, error = null)) }
         }
         if (cancelled()) { CreateService.removeAll(ctx, id); return false }
+        // Set up ends the creation's record: whether the image said it is complete is read first
+        val complete = (systems.get(id)?.create ?: cr).complete
         val ok = setup(systems.get(id)?.create ?: cr)
         if (cancelled()) { CreateService.removeAll(ctx, id); return false }
         if (!ok) return false
         // step 5, straight after Set up when no other system runs; otherwise the system waits, unfinished, for Finish install
-        return if (SessionService.sessionActive) true else finishInstall()
+        // an image whose signed manifest says it holds its desktop and apps (and the Touch shell's libraries when the shell is on) has nothing to install
+        val now = systems.get(id)
+        val nothingLeft = complete && now != null && !systems.unfinished(now) && !(now.shell && !app.kestrel.linux.Compositor.desktopInstalled(ctx, id, "touch"))
+        return if (SessionService.sessionActive || nothingLeft) true else finishInstall()
     }
+
+    /**
+     * Gets the pack [pack] (the image [entry] is in it) from Google Play and waits for it: the free space first, then the
+     * request, its progress in the creation's progress and notification. False when it did not arrive: a failure is on
+     * record (the Creating screen's Try again asks again), or the person cancelled.
+     */
+    private fun fetchPack(pack: String, entry: String): Boolean {
+        val packs = Packs.get(ctx) ?: return failPack(PackState.PlayUnavailable)
+        // the space the pack and the unpacked system need, before anything is requested (the sizes are the list's)
+        packs.images().firstOrNull { it.ref == entry }?.let { im ->
+            val needed = CreateService.spaceNeeded(im.size, im.unpacked, packs.folder(pack) != null)
+            val free = android.os.StatFs(paths.files.path).availableBytes
+            if (free < needed) return failPack(PackState.NotEnoughSpace(needed, free))
+        }
+        show("download", 0, 0, "Asking Google Play")
+        val states = java.util.concurrent.LinkedBlockingQueue<PackState>()
+        packs.fetch(pack) { states.put(it) }
+        while (true) {
+            if (cancelled()) { packs.cancel(pack); return false }
+            val s = states.poll(300, TimeUnit.MILLISECONDS) ?: continue
+            when (s) {
+                is PackState.Progress -> show("download", s.done, s.total)
+                PackState.WaitingForWifi, PackState.NeedsForeground -> show("download", 0, 0, s.text())
+                is PackState.Ready -> return true
+                // not the person's cancel (that one ends in the loop's check above): a failure with a way on
+                PackState.Cancelled -> return if (cancelled()) false else failPack(PackState.NoConnection("The download was cancelled. Try again."))
+                else -> return failPack(s)
+            }
+        }
+    }
+
+    private fun failPack(s: PackState): Boolean = fail(CreateService.PACK_ERROR + s.text())
 
     /** Fails step 5: the reason stays on the system (Creating's Try again, the card's Finish install), the system stays unfinished. */
     private fun failInstall(why: String, desktop: String? = null, done: Long = 0): Boolean {

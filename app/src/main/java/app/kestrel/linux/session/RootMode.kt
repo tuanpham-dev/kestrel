@@ -2,10 +2,13 @@ package app.kestrel.linux.session
 
 import android.content.Context
 import android.util.Log
+import app.kestrel.linux.BuildConfig
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
+ * Not available in the Google Play variant (BuildConfig.PLAY): every question here answers "no", and nothing reaches `su`.
+ *
  * Root mode, on rooted devices with Magisk: Linux runs as real root in a chroot with
  * private mount and UTS namespaces, nothing trapped (kestrel-run --backend root). Its programs
  * run unconfined as root, in the SELinux domain kestrel_guest that Kestrel's Magisk module adds.
@@ -26,16 +29,16 @@ object RootMode {
     private fun marker(paths: Paths, id: String) = try { File(paths.rootfsOf(id), ".kestrel-backend").readText().trim() } catch (_: Exception) { "trap" }
 
     /** System [id] is in root mode (converted for it). */
-    fun enabled(ctx: Context, id: String) = marker(Paths(ctx), id) == "root"
+    fun enabled(ctx: Context, id: String) = !BuildConfig.PLAY && marker(Paths(ctx), id) == "root"
 
     /** A conversion of system [id] was interrupted (the app killed, an error): it needs it finished. */
-    fun converting(ctx: Context, id: String) = marker(Paths(ctx), id).startsWith("converting")
+    fun converting(ctx: Context, id: String) = !BuildConfig.PLAY && marker(Paths(ctx), id).startsWith("converting")
 
     /** The direction of an interrupted conversion of system [id] (true: to root mode). */
-    fun pendingToRoot(ctx: Context, id: String) = marker(Paths(ctx), id) == "converting-to-root"
+    fun pendingToRoot(ctx: Context, id: String) = !BuildConfig.PLAY && marker(Paths(ctx), id) == "converting-to-root"
 
     /** A `su` binary is there (Magisk); whether the user grants it is asked when switching. */
-    fun suPresent() = listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su").any { File(it).exists() }
+    fun suPresent() = !BuildConfig.PLAY && listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su").any { File(it).exists() }
 
     /** The app's own SELinux context, "u:r:DOMAIN:LEVEL". */
     private fun appContext(): String = try { File("/proc/self/attr/current").readText().trim().trimEnd('\u0000') } catch (_: Exception) { "" }
@@ -47,7 +50,7 @@ object RootMode {
      */
     fun su(script: String, timeoutS: Long = 600, atAppLevel: Boolean = false, onLine: ((String) -> Unit)? = null): Pair<Int, String> {
         val level = appContext().split(":").drop(3).joinToString(":")
-        val cmd = if (atAppLevel && level.isNotEmpty()) listOf("su", "-Z", "u:r:magisk:$level", "-c", script) else listOf("su", "-c", script)
+        val cmd = if (atAppLevel && level.isNotEmpty()) listOf("su", "-Z", "${RootText.SU_DOMAIN}$level", "-c", script) else listOf("su", "-c", script)
         val p = ProcessBuilder(cmd).redirectErrorStream(true).apply {
             environment()["PATH"] = "/system/bin:/system/xbin:/sbin:/debug_ramdisk"
         }.start()
@@ -65,7 +68,7 @@ object RootMode {
     }
 
     /** Whether root is granted now (the Magisk prompt appears on the first call). */
-    fun granted(): Boolean = try { su("id -u", 60).let { it.first == 0 && it.second.trim().endsWith("0") } } catch (e: Exception) { false }
+    fun granted(): Boolean = !BuildConfig.PLAY && try { su("id -u", 60).let { it.first == 0 && it.second.trim().endsWith("0") } } catch (e: Exception) { false }
 
     private fun q(s: String) = "'" + s.replace("'", "'\\''") + "'"
 
@@ -73,12 +76,12 @@ object RootMode {
     private const val LOADED = "{ echo -n u:r:kestrel_guest:s0 > /sys/fs/selinux/context && echo -n u:object_r:kestrel_guest_tmpfs:s0 > /sys/fs/selinux/context; } 2>/dev/null"
 
     /** Shell: loads the module's rules; "already exists" is not a failure, a failed kernel load (ENOMEM) is retried after freeing memory. */
-    private const val APPLY = "n=0; while :; do magiskpolicy --live --apply $MODULE/sepolicy.rule && break; n=\$((n+1)); [ \$n -ge 4 ] && exit 1; sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; sleep 1; done"
+    private const val APPLY = "n=0; while :; do ${RootText.POLICY_TOOL} --live --apply $MODULE/sepolicy.rule && break; n=\$((n+1)); [ \$n -ge 4 ] && exit 1; sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; sleep 1; done"
 
     /** The module's rules for this app's own domain (untrusted_app on current Android). */
     private fun policy(ctx: Context): String {
         val domain = appContext().split(":").getOrNull(2)?.takeIf { it.matches(Regex("[a-z0-9_]+")) } ?: "untrusted_app"
-        return ctx.assets.open("magisk/sepolicy.rule").bufferedReader().readText().replace("untrusted_app", domain)
+        return ctx.assets.open("${RootText.MODULE_DIR}/sepolicy.rule").bufferedReader().readText().replace("untrusted_app", domain)
     }
 
     /**
@@ -86,8 +89,8 @@ object RootMode {
      * the running policy now.
      */
     fun installPolicy(ctx: Context) {
-        val dir = File(ctx.filesDir, "magisk").apply { mkdirs() }
-        ctx.assets.open("magisk/module.prop").use { i -> File(dir, "module.prop").outputStream().use { o -> i.copyTo(o) } }
+        val dir = File(ctx.filesDir, RootText.MODULE_DIR).apply { mkdirs() }
+        ctx.assets.open("${RootText.MODULE_DIR}/module.prop").use { i -> File(dir, "module.prop").outputStream().use { o -> i.copyTo(o) } }
         File(dir, "sepolicy.rule").writeText(policy(ctx))
         // the rules already in the running policy (Magisk loaded the module's at boot, or an earlier switch did) are
         // not loaded again: the second load of a type fails with "already exists", and the kernel's allocation for

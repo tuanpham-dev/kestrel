@@ -16,5 +16,6 @@ class KestrelApp : Application() {
         try { Systems.migrate(this) } catch (e: Exception) { Log.e("kestrel", "systems migration failed", e) }
         // hardware key mappings: one listener for every window, so a change applies at once
         app.kestrel.linux.input.KeyMappings.init(this)
+        Foreground.init(this)
     }
 }

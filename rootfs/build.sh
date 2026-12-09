@@ -3,23 +3,35 @@
 # session base and Kestrel packages, no desktop and no display manager) into rootfs/out/<name>/:
 #   chunk-000.tar.zst.part, chunk-001..., manifest.json, manifest.sig (Ed25519, tools/keys.sh)
 # The chunks concatenated are one zstd-compressed tar (numeric owners, hard links resolved).
-#   rootfs/build.sh [--distro debian|ubuntu] [--name NAME]
-# Every desktop, XFCE included, and the app set are installed by Finish install (kestrel-desktopd).
+#   rootfs/build.sh [--distro debian|ubuntu] [--name NAME] [--desktop xfce [--set minimal|full]] [--play]
+# Without --desktop, every desktop and the app set are installed by Finish install (kestrel-desktopd).
+# --desktop xfce (Debian only) installs at build time what Finish install installs for XFCE: that row's packages
+# of guest/session/share/desktop-sets.tsv (--set full adds the Full row), the "all" row and the Touch shell's row.
+# The manifest then says "desktop": "xfce", "apps": "minimal" or "full" and "touch": true.
+# --play (the images of the Google Play build) removes the Kestrel apt source from the image and fails when the
+# image server's address is left anywhere in the tree; the manifest says "play": true, and tools/image-index.py
+# lists such images only with --play. The build and output folders can be moved to a larger disk:
+# KESTREL_BUILD_DIR (default build) holds the work folder; rootfs/out may be a link.
 # Ubuntu uses the same Kestrel packages (built on Debian 13; Ubuntu 26.04's libraries are newer) and
 # Ubuntu's archive key from Debian's ubuntu-keyring package (downloaded, not installed).
 # The image's Kestrel apt source is kestrel-session's own (the flat repository published by
 # tools/publish-apt.sh); the build itself takes the packages from repo/out on a local port.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-DISTRO=debian; NAME=
-while [ $# -gt 0 ]; do case "$1" in --distro) DISTRO=$2; shift;; --name) NAME=$2; shift;; esac; shift; done
+DISTRO=debian; NAME=; DESKTOP=none; SET=full; PLAY=0
+while [ $# -gt 0 ]; do case "$1" in --distro) DISTRO=$2; shift;; --name) NAME=$2; shift;; --desktop) DESKTOP=$2; shift;; --set) SET=$2; shift;; --play) PLAY=1;; esac; shift; done
+case "$DESKTOP" in none|xfce) ;; *) echo "--desktop takes xfce" >&2; exit 2 ;; esac
+case "$SET" in minimal|full) ;; *) echo "--set takes minimal or full" >&2; exit 2 ;; esac
+[ "$DESKTOP" = none ] || [ "$DISTRO" = debian ] || { echo "--desktop is for Debian only" >&2; exit 2; }
+KIND=base; [ "$DESKTOP" = none ] || KIND=$DESKTOP; [ "$PLAY" = 0 ] || KIND=$KIND-play
+IMAGE_SERVER_ID=kestrel-images
 case "$DISTRO" in
   debian)
-    SUITE=trixie; DISTRO_ID=debian-13-trixie; NAME=${NAME:-debian13-base-$(date +%Y%m%d)}
+    SUITE=trixie; DISTRO_ID=debian-13-trixie; NAME=${NAME:-debian13-$KIND-$(date +%Y%m%d)}
     MIRRORS=("deb http://deb.debian.org/debian trixie main" "deb http://deb.debian.org/debian trixie-updates main" "deb http://deb.debian.org/debian-security trixie-security main")
     KEYRING_OPT=() ;;
   ubuntu)
-    SUITE=resolute; DISTRO_ID=ubuntu-26.04-resolute; NAME=${NAME:-ubuntu2604-base-$(date +%Y%m%d)}
+    SUITE=resolute; DISTRO_ID=ubuntu-26.04-resolute; NAME=${NAME:-ubuntu2604-$KIND-$(date +%Y%m%d)}
     U=http://ports.ubuntu.com/ubuntu-ports
     MIRRORS=("deb $U resolute main universe" "deb $U resolute-updates main universe" "deb $U resolute-security main universe")
     KR=build/ubuntu/kr/usr/share/keyrings/ubuntu-archive-keyring.gpg
@@ -29,7 +41,7 @@ case "$DISTRO" in
     KEYRING_OPT=(--keyring=KR) ;;   # copied below where the build user can read it
   *) echo "unknown distro $DISTRO" >&2; exit 2 ;;
 esac
-OUT=rootfs/out/$NAME; WORK=build/rootfs-$NAME
+OUT=rootfs/out/$NAME; WORK=${KESTREL_BUILD_DIR:-build}/rootfs-$NAME
 rm -rf "$OUT"; [ -d "$WORK" ] && unshare --map-auto --map-root-user rm -rf "$WORK"   # owned by subordinate ids
 mkdir -p "$OUT" "$WORK"
 # mmdebstrap builds in $TMPDIR as a subordinate user, which cannot enter a 0700 home directory,
@@ -67,6 +79,20 @@ PKGS=(
   # Kestrel
   kestrel-mesa kestrel-session
 )
+# the desktop's packages, as Finish install would install them (kestrel-desktopd `packages`): the desktop's minimal
+# row, its full row with --set full, the "all" rows and the Touch shell's row; "@ID" is an app of Kestrel's list
+# (its Debian packages), a name ending in "-" is a removal and has no place in an image
+if [ "$DESKTOP" != none ]; then
+  ROWS="$DESKTOP minimal|all minimal|touch minimal"; [ "$SET" != full ] || ROWS="$ROWS|$DESKTOP full|all full"
+  while IFS= read -r t; do
+    case $t in
+      @*) a=$(awk -F '\t' '$1 == "pkgs.debian" { print $2 }' "guest/tools/share/apps/${t#@}.app"); [ -n "$a" ] || { echo "no Debian packages for $t" >&2; exit 1; }
+          PKGS+=($a) ;;
+      *-) ;;
+      *) PKGS+=("$t") ;;
+    esac
+  done < <(IFS='|' read -ra RR <<< "$ROWS"; for r in "${RR[@]}"; do set -- $r; awk -F '\t' -v d="$DISTRO" -v k="$1" -v s="$2" '$1 == d && $2 == k && $3 == s { print $4 }' guest/session/share/desktop-sets.tsv; done | tr ' ' '\n' | awk 'NF && !s[$0]++')
+fi
 # no recommended packages: kestrel-session recommends XFCE's panel, desktop and settings, which are not part of this image
 mmdebstrap --mode=unshare --arch=arm64 --variant=apt "${KEYRING_OPT[@]}" \
   --aptopt='APT::Sandbox::User "root"' --aptopt='APT::Install-Recommends "false"' \
@@ -80,6 +106,7 @@ mmdebstrap --mode=unshare --arch=arm64 --variant=apt "${KEYRING_OPT[@]}" \
   --customize-hook=': > "$1/etc/machine-id"' \
   --customize-hook='echo "LANG=C.UTF-8" > "$1/etc/default/locale"' \
   --customize-hook='rm -f "$1"/etc/apt/sources.list.d/0*kestrel-build.sources' \
+  --customize-hook='[ "'$PLAY'" = 0 ] || rm -f "$1/etc/apt/sources.list.d/kestrel.sources"' \
   --customize-hook='chroot "$1" apt-get clean' \
   "$SUITE" "$BUILD_TMP/rootfs.tar" \
   "${MIRRORS[@]}" \
@@ -92,12 +119,13 @@ unshare --map-auto --map-root-user sh -ec "tar -C '$WORK/root' --exclude='./dev/
   sed -i '/127.0.0.1:$PORT/d' '$WORK/root/etc/apt/sources.list' 2>/dev/null || true; \
   rm -f '$WORK/root/etc/apt/sources.list.d/'0*kestrel-build.sources '$WORK/root/etc/apt/apt.conf.d/99mmdebstrap'; \
   if grep -rqs '127.0.0.1:$PORT' '$WORK/root/etc/apt' || [ -e '$WORK/root/etc/apt/apt.conf.d/99mmdebstrap' ]; then echo 'build-time apt settings left in the image' >&2; exit 1; fi; \
+  if [ '$PLAY' = 1 ] && { [ -e '$WORK/root/etc/apt/sources.list.d/kestrel.sources' ] || grep -rl -a -F '$IMAGE_SERVER_ID' '$WORK/root' | head -3 | grep .; }; then echo 'the image server is named in the Play image (files above)' >&2; exit 1; fi; \
   tar -C '$WORK/root' --hard-dereference --numeric-owner --sort=name -cf - . | zstd -T0 -19 -q -o '$WORK/rootfs.tar.zst'"
 rm -f "$WORK/rootfs.tar"; unshare --map-auto --map-root-user rm -rf "$WORK/root"   # the tree is in the archive now
 split -b 64M -d -a 3 --additional-suffix=.tar.zst.part "$WORK/rootfs.tar.zst" "$OUT/chunk-"
 
 UNPACKED=$(zstd -dc "$WORK/rootfs.tar.zst" | wc -c)
-DISTRO_ID=$DISTRO_ID python3 -I - "$OUT" "$NAME" "$WORK/rootfs.tar.zst" "$UNPACKED" <<'EOF'
+DISTRO_ID=$DISTRO_ID DESKTOP=$DESKTOP SET=$SET PLAY=$PLAY python3 -I - "$OUT" "$NAME" "$WORK/rootfs.tar.zst" "$UNPACKED" <<'EOF'
 import hashlib, json, os, sys, time
 out, name, whole, unpacked = sys.argv[1:5]
 def sha(p):
@@ -107,9 +135,11 @@ def sha(p):
     return h.hexdigest()
 chunks = [{"file": f, "size": os.path.getsize(os.path.join(out, f)), "sha256": sha(os.path.join(out, f))}
           for f in sorted(os.listdir(out)) if f.endswith(".part")]
-m = {"format": 1, "name": name, "distro": os.environ["DISTRO_ID"], "arch": "arm64", "desktop": "none",
+m = {"format": 1, "name": name, "distro": os.environ["DISTRO_ID"], "arch": "arm64", "desktop": os.environ["DESKTOP"],
      "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "compression": "zstd", "archive": "tar",
      "size": os.path.getsize(whole), "sha256": sha(whole), "unpacked_size": int(unpacked), "chunks": chunks}
+if os.environ["DESKTOP"] != "none": m.update({"apps": os.environ["SET"], "touch": True})
+if os.environ["PLAY"] == "1": m["play"] = True
 with open(os.path.join(out, "manifest.json"), "w") as f: json.dump(m, f, indent=1); f.write("\n")
 print(f"{len(chunks)} chunks, {m['size'] / 1e6:.0f} MB compressed")
 EOF

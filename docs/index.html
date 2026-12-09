@@ -159,6 +159,12 @@ figcaption{font-size:14px;color:var(--mute);margin-top:10px}
 .gpugrid .big img{height:100%;object-fit:cover}
 .cap{position:absolute;left:10px;bottom:10px;margin:0;background:color-mix(in srgb,#05080A 82%,transparent);color:var(--ink);font-size:13px;padding:6px 10px;border-radius:8px}
 
+.play .touch{margin-top:0}
+.play ol{margin:12px 0 0;padding-left:22px;color:var(--mute)}
+.play li{margin-bottom:8px}
+.play li b{color:var(--ink);font-weight:600}
+.play .card ul{margin:10px 0 0;padding-left:20px;color:var(--mute)}
+.play .card li{margin-bottom:6px}
 .req{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:clamp(24px,4vw,64px)}
 .req dl{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:12px 22px}
 .req dt{font-weight:600}
@@ -195,6 +201,7 @@ footer a{color:var(--mute)}
     <a class="l" href="#speed">Speed</a>
     <a class="l" href="#gpu">GPU</a>
     <a class="l" href="#install">Install</a>
+    <a class="l" href="#play">Google Play</a>
     <a class="btn p" href="https://github.com/tuanpham-dev/kestrel/releases/latest"><svg class="ic" aria-hidden="true"><use href="#i-dl"/></svg>Download</a>
   </div>
 </nav>
@@ -493,6 +500,48 @@ footer a{color:var(--mute)}
   </div>
 </section>
 
+<section class="band play" id="play" aria-labelledby="plh">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="plh">Kestrel on Google Play</h2>
+      <p class="lead">A separate app for Google Play, with Debian only. It installs next to the Kestrel from GitHub, F-Droid or Obtainium and does not replace it.</p>
+    </div>
+    <div class="touch">
+      <div class="card">
+        <h3>What it has</h3>
+        <ul>
+          <li>Debian with XFCE, KDE Plasma or GNOME, with the touch shell, the GPU acceleration and Install apps.</li>
+          <li>Windows programs, through the same Windows apps support.</li>
+          <li>The Linux systems, the Windows support and the app list arrive with the app from Google Play, and app updates refresh them.</li>
+          <li>Linux programs are still installed by the system's package manager from their publishers' servers.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>What it leaves out</h3>
+        <ul>
+          <li>Keyboard shortcut capture (Alt+Tab and the like).</li>
+          <li>Android's files in Linux. A shared folder replaces them: files saved in <code>~/Shared</code> appear in Downloads/Kestrel Shared.</li>
+          <li>The camera.</li>
+          <li>Root mode.</li>
+          <li>Ubuntu, Fedora and Arch Linux. Use the other build for those.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="card" style="margin-top:22px">
+      <h3>Move a system between the two apps</h3>
+      <p>The two apps are separate: each keeps its own Linux systems. Back up and Restore carries one across.</p>
+      <ol>
+        <li><b>Back up.</b> In the app that holds the system, open Settings → Systems and tap "Back up Linux". Linux stops while it runs. The archive is saved in Downloads/Kestrel.</li>
+        <li><b>Restore.</b> Open the other app, go to Settings → Systems, tap "Restore from a backup…" and choose that archive.</li>
+        <li><b>Start it.</b> The restored system appears on Home as a new system and nothing is replaced. Start it from there.</li>
+        <li><b>Clean up.</b> When it works as you expect, remove the old system in the first app to free its space.</li>
+      </ol>
+      <p class="dl" style="margin-top:12px">The Google Play app runs Debian systems. A Ubuntu, Fedora or Arch system stays in the other build.</p>
+    </div>
+    <p class="dl" style="margin-top:18px">What the Google Play build sends and receives is on the <a href="privacy.html">privacy page</a>.</p>
+  </div>
+</section>
+
 <section class="band" id="install" aria-labelledby="insth">
   <div class="wrap req">
     <div>
@@ -532,11 +581,12 @@ adb shell settings put global settings_enable_monitor_phantom_procs false</code>
 
 <footer>
   <div class="wrap">
-    <span>Kestrel is free software under GPL-3.0-or-later. Linux distribution and desktop names and logos belong to their owners.</span>
+    <span>Kestrel is free software under GPL-3.0-or-later, with an <a href="https://github.com/tuanpham-dev/kestrel/blob/main/LICENSE-EXCEPTION.md">additional permission</a> for Google's Play libraries. Linux distribution and desktop names and logos belong to their owners.</span>
     <nav aria-label="Footer">
       <a href="https://github.com/tuanpham-dev/kestrel">Source</a>
       <a href="https://github.com/tuanpham-dev/kestrel/blob/main/CHANGELOG.md">Changelog</a>
       <a href="https://github.com/tuanpham-dev/kestrel/issues">Report a problem</a>
+      <a href="privacy.html">Privacy</a>
       <a href="https://github.com/tuanpham-dev/kestrel-burrow">Runtime</a>
     </nav>
   </div>

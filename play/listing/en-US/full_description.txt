@@ -1,0 +1,35 @@
+Kestrel runs a full Linux desktop on your Android phone or tablet, with no root needed and no separate computer. Pick a desktop, and Kestrel sets up Debian for you.
+
+<b>Linux systems</b>
+• Debian with XFCE, KDE Plasma or GNOME
+• The Linux system, the Windows support and the app list arrive with the app from Google Play, and app updates refresh them
+• Keep several systems; each has its own files, apps and desktop
+• Linux programs are installed by the system's package manager from their publishers' servers
+• Back up a system to Downloads and restore it
+• A shared folder: files saved in ~/Shared in Linux appear in Downloads/Kestrel Shared on Android
+
+<b>Fast, on the real GPU</b>
+• Kestrel's own Wayland compositor shows Linux windows straight on Android's display, with no VNC and no copy of the frame
+• Mesa with Turnip (Vulkan) and Zink (OpenGL) on Adreno GPUs: WebGL, games and 3D programs run accelerated
+• A runtime that handles system calls inside each program instead of stopping it, as proot does
+
+<b>Windows apps</b>
+• Open an .exe or .msi from the file manager to install and run Windows programs
+• Wine for ARM64 with FEX, Box64 and DXVK (Direct3D 8 to 11), delivered with the app
+
+<b>Made for touch</b>
+• Direct touch or trackpad mode, gestures, S Pen support and a quick panel
+• Android's keyboard opens for Linux text fields, with a key row for Esc, Tab, Ctrl, Alt and F-keys
+• A full PC keyboard you can resize, and on-screen gamepad layouts
+• A Touch shell with big app icons for phones, on any desktop
+• Hardware keyboards and mice work in Linux windows
+
+<b>Part of Android</b>
+• Install apps: one-tap installs of browsers, office and creative programs and code editors
+• Samsung DeX and pop-up view: each Linux program in its own Android window
+• Shared clipboard, Linux notifications on Android, links opening in your Android apps, sound and an optional microphone
+
+<b>Requirements</b>
+Android 12 or later on a 64-bit ARM device. GPU acceleration needs a Qualcomm Adreno GPU; other GPUs draw in software. The device must allow Android's child process limit to be lifted, because a desktop runs many processes and Android stops apps that run too many. On Android 14 and later this is a switch in Developer options ("Disable child process restrictions"); Android 12 and 13 need a one-time command from a computer. Kestrel shows the steps for your device.
+
+Kestrel is free software under the GPL-3.0-or-later. Website and source: https://tuanpham-dev.github.io/kestrel/

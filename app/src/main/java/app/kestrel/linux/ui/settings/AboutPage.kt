@@ -3,6 +3,8 @@ package app.kestrel.linux.ui.settings
 import android.content.Intent
 import android.widget.LinearLayout
 import android.widget.Toast
+import app.kestrel.linux.BuildConfig
+import app.kestrel.linux.Sources
 import app.kestrel.linux.create.ImageIndex
 import app.kestrel.linux.desktop.Warnings
 import app.kestrel.linux.ui.LogExport
@@ -31,7 +33,7 @@ class AboutPage(c: SettingsCtx) : Page(c) {
             minimumHeight = c.dp(56)
             isClickable = true; isFocusable = true
             setOnClickListener {
-                if (shown) return@setOnClickListener
+                if (shown || BuildConfig.PLAY) return@setOnClickListener
                 if (++taps >= 7) {
                     shown = true
                     dev.visibility = android.view.View.VISIBLE
@@ -60,25 +62,27 @@ class AboutPage(c: SettingsCtx) : Page(c) {
         }
         c.ui.button(about, "Open-source licences", "Kestrel is free software (GPL-3.0-or-later)") { c.open("licenses") }
 
-        // the developer image source: the address the wizard lists images from
-        val field = c.kit.field("Image source", ImageIndex.DEFAULT_URL)
-        val input = c.kit.fieldInput(field).apply {
-            setText(ImageIndex.source(c.host).takeIf { it != ImageIndex.DEFAULT_URL } ?: "")
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+        // the developer image source: the address the wizard lists images from (the Google Play variant has no image source)
+        if (!BuildConfig.PLAY) {
+            val field = c.kit.field("Image source", Sources.IMAGES)
+            val input = c.kit.fieldInput(field).apply {
+                setText(ImageIndex.source(c.host).takeIf { it != Sources.IMAGES } ?: "")
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            }
+            val prefs = c.host.getSharedPreferences("install", android.content.Context.MODE_PRIVATE)
+            dev.addView(c.kit.sectionTitle("Developer"))
+            dev.addView(field, LinearLayout.LayoutParams(-1, -2).apply { setMargins(c.dp(4), 0, c.dp(4), 0) })
+            dev.addView(LinearLayout(c.host).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(c.kit.primaryButton("Save") {
+                    val v = input.text.toString().trim()
+                    if (v.isEmpty()) prefs.edit().remove("url").apply() else prefs.edit().putString("url", v).apply()
+                    Toast.makeText(c.host, "Saved", Toast.LENGTH_SHORT).show()
+                })
+                addView(c.kit.textButton("Use the default") { input.setText(""); prefs.edit().remove("url").apply() },
+                    LinearLayout.LayoutParams(-2, -2).apply { leftMargin = c.dp(8) })
+            }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(c.dp(4), c.dp(10), 0, 0) })
         }
-        val prefs = c.host.getSharedPreferences("install", android.content.Context.MODE_PRIVATE)
-        dev.addView(c.kit.sectionTitle("Developer"))
-        dev.addView(field, LinearLayout.LayoutParams(-1, -2).apply { setMargins(c.dp(4), 0, c.dp(4), 0) })
-        dev.addView(LinearLayout(c.host).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(c.kit.primaryButton("Save") {
-                val v = input.text.toString().trim()
-                if (v.isEmpty()) prefs.edit().remove("url").apply() else prefs.edit().putString("url", v).apply()
-                Toast.makeText(c.host, "Saved", Toast.LENGTH_SHORT).show()
-            })
-            addView(c.kit.textButton("Use the default") { input.setText(""); prefs.edit().remove("url").apply() },
-                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = c.dp(8) })
-        }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(c.dp(4), c.dp(10), 0, 0) })
         c.ui.page.addView(dev)
     }
 }

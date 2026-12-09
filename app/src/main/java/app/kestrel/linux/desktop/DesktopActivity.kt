@@ -403,7 +403,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         if (redirectedToExtension) { super.onDestroy(); return }
         if (current?.get() === this) current = null
         diag?.detach(); diag = null
-        app.kestrel.linux.input.KeyCaptureService.unfocus(input)
+        app.kestrel.linux.input.KeyCapture.unfocus(input)
         app.kestrel.linux.input.StickyMods.releaseFor(0)
         // a desktop window on another display may already have taken it
         if (Compositor.cursorListener === cursorListener) Compositor.cursorListener = null
@@ -874,8 +874,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         diag?.focus(hasFocus)
-        if (hasFocus) { val dex = app.kestrel.linux.Compositor.isDex(this); app.kestrel.linux.input.SystemKeys.apply(this, dex); app.kestrel.linux.input.KeyCaptureService.focus(input, dex) }
-        else app.kestrel.linux.input.KeyCaptureService.unfocus(input)
+        if (hasFocus) { val dex = app.kestrel.linux.Compositor.isDex(this); app.kestrel.linux.input.SystemKeys.apply(this, dex); app.kestrel.linux.input.KeyCapture.focus(input, dex) }
+        else app.kestrel.linux.input.KeyCapture.unfocus(input)
         if (!hasFocus) {
             if (::bubble.isInitialized) bubble.hide()
             if (::panel.isInitialized) panel.hide()

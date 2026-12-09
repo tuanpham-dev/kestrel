@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The app catalog's serial, content check and bundle.
 #   tools/catalog.sh bump  [--dir DIR]     serial + 1 and the content hash, written to DIR/SERIAL
-#   tools/catalog.sh check [--dir DIR]     exit 1 with the reason when the content differs from the hash in SERIAL
+#   tools/catalog.sh rehash [--dir DIR]    the content hash written to DIR/SERIAL again, the serial kept (a staged copy changed for the
+#                                          Google Play variant: tools/build-guest-tools.sh)
+#   tools/catalog.sh check [--play] [--dir DIR]  exit 1 with the reason when the content differs from the hash in SERIAL
 #   tools/catalog.sh apphash ID [--dir DIR]  sha256 over the files of one app (its definition, the script holding its
 #                                          vendor repository steps, its own script, their key files, flags.sh)
 #   tools/catalog.sh build [--test] [--overlay DIR]... [--serial N] [--fault KIND] [--bundle-file FILE [--bundle-version V]] [--out DIR]
@@ -73,6 +75,7 @@ bundle_check() { # DIR [test]
         [[ $v =~ ^[1-9][0-9]*$ ]] && [ "$v" -ge 2 ] || die "$id.app: a bundle entry needs \"needs 2\" or higher, not '$v'"
         v=$(app_value "$f" bundle-url)
         if [[ $v =~ ^https://[^/]+ ]]; then :
+        elif [ "${2:-}" = play ] && [[ $v =~ ^pack:[A-Za-z0-9_]+$ ]]; then :
         elif [ "${2:-}" = test ] && [[ $v =~ ^http://127\.0\.0\.1(:[0-9]+)?(/|$) ]]; then :
         else die "$id.app: bundle-url '$v' must start with https://"; fi
         v=$(app_value "$f" installed)
@@ -152,7 +155,19 @@ cmd_bump() {
     echo "serial $n, content $(hash_of "$DIR" | cut -c1-12)"
 }
 
+cmd_rehash() {
+    parse_dir "$@"
+    [ -f "$DIR/SERIAL" ] || die "$DIR/SERIAL is missing"
+    local n
+    n=$(serial_of "$DIR")
+    case $n in ''|*[!0-9]*) die "SERIAL line 1 is not a number" ;; esac
+    printf '%s\n%s\n' "$n" "$(content_hash "$DIR")" > "$DIR/SERIAL"
+    echo "serial $n, content $(hash_of "$DIR" | cut -c1-12)"
+}
+
 cmd_check() {
+    local kind=
+    if [ "${1:-}" = --play ]; then kind=play; shift; fi
     parse_dir "$@"
     no_cr "$DIR"
     [ -f "$DIR/SERIAL" ] || die "$DIR/SERIAL is missing: run tools/catalog.sh bump"
@@ -160,7 +175,7 @@ cmd_check() {
     n=$(serial_of "$DIR"); h=$(hash_of "$DIR")
     case $n in ''|*[!0-9]*) die "SERIAL line 1 is not a number" ;; esac
     [ "$h" = "$(content_hash "$DIR")" ] || die "the catalog changed since serial $n: run tools/catalog.sh bump"
-    bundle_check "$DIR"
+    bundle_check "$DIR" $kind
     echo "serial $n, content matches"
 }
 
@@ -380,10 +395,11 @@ cmd_check_now() {
 # --- end device commands
 
 main() {
-    [ $# -ge 1 ] || die "usage: catalog.sh bump|check|apphash|build|log|check-now ..."
+    [ $# -ge 1 ] || die "usage: catalog.sh bump|rehash|check|apphash|build|log|check-now ..."
     local c=$1; shift
     case $c in
         bump) cmd_bump "$@" ;;
+        rehash) cmd_rehash "$@" ;;
         check) cmd_check "$@" ;;
         apphash) cmd_apphash "$@" ;;
         build) cmd_build "$@" ;;

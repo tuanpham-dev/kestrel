@@ -1,9 +1,11 @@
 package app.kestrel.linux.ui.settings
 
+import app.kestrel.linux.BuildConfig
 import android.content.Intent
 import android.widget.TextView
 import app.kestrel.linux.session.Maintenance
 import app.kestrel.linux.session.RootMode
+import app.kestrel.linux.session.Supervisor
 import app.kestrel.linux.session.Systems
 import app.kestrel.linux.install.Installer
 import app.kestrel.linux.ui.DesktopInstall
@@ -62,16 +64,21 @@ class SystemsPage(c: SettingsCtx) : Page(c) {
 
         installingNote()?.let { n -> clear.isEnabled = false; ui.note(store, "Clearing the cache is off: $n") }
 
-        // Android's shared storage (Downloads, Pictures…) at /sdcard and ~/Android in Linux
-        filesAccess = ui.button(store, "Android files in Linux", null) {
-            try {
-                c.host.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, android.net.Uri.parse("package:${c.host.packageName}")))
-            } catch (_: android.content.ActivityNotFoundException) {
-                c.host.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+        // Android's shared storage (Downloads, Pictures…) at /sdcard and ~/Android in Linux (not in the Google Play variant)
+        if (!BuildConfig.PLAY) {
+            filesAccess = ui.button(store, "Android files in Linux", null) {
+                try {
+                    c.host.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, android.net.Uri.parse("package:${c.host.packageName}")))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    c.host.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
             }
+            filesNote = ui.note(store, "")
+            updateFilesAccess()
+        } else {
+            filesNote = ui.note(store, "")
+            updateFilesAccess()
         }
-        filesNote = ui.note(store, "")
-        updateFilesAccess()
 
         val backup = ui.section("Backup of ${c.name}")
         backupStatus = ui.note(backup, "One archive in Downloads/Kestrel with the whole Linux system. Linux stops while it runs.")
@@ -90,6 +97,7 @@ class SystemsPage(c: SettingsCtx) : Page(c) {
 
     /** Shows whether Linux sees Android's shared storage (all-files access, bound at /sdcard). */
     private fun updateFilesAccess() {
+        if (BuildConfig.PLAY) { filesNote?.text = sharedNote(); return }
         val b = filesAccess ?: return
         val on = android.os.Environment.isExternalStorageManager()
         // turning the access off makes Android stop the app, and Linux with it
@@ -97,6 +105,18 @@ class SystemsPage(c: SettingsCtx) : Page(c) {
             else "Off: tap to let Linux apps open and save files in Downloads, Pictures and the rest (~/Android). Applies when Linux next starts."
         b.contentDescription = "Android files in Linux. $summary"
         filesNote?.text = summary
+    }
+
+    /** The Google Play variant's shared folder note: where it is, and when it is not available. */
+    private fun sharedNote(): String {
+        val dir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), Supervisor.SHARED_NAME)
+        val ready = dir.isDirectory && dir.canWrite()
+        val fixed = "A folder named Shared that you made yourself is left alone: use ${Supervisor.SHARED_MOUNT}."
+        return if (ready) "Shared folder: files saved in ~/Shared (${Supervisor.SHARED_MOUNT}) appear in Downloads/${Supervisor.SHARED_NAME}. $fixed\n" +
+            "To bring a file from Android, copy it into the Linux home in the Files app. " +
+            "No links or file modes; names that differ only in capitals are the same. " +
+            "A file left there by an earlier install cannot be saved over: use another name."
+        else "Shared folder: not available now. Downloads/${Supervisor.SHARED_NAME} is made when Linux starts; until then ~/Shared does not work. $fixed"
     }
 
     /** Stops Linux, writes the backup, reports where. */

@@ -3,6 +3,7 @@ package app.kestrel.linux.session
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import app.kestrel.linux.BuildConfig
 import app.kestrel.linux.crypto.Ed25519
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -30,6 +31,8 @@ class CatalogStore(
     private val root: File,
     private val state: CatalogState,
     private val keys: () -> List<ByteArray>,
+    /** True in the Google Play variant: it has no catalog server, so a link to a downloaded catalog is never honoured (the built-in one is always chosen). */
+    private val builtinOnly: Boolean = false,
 ) {
     private val lock = Any()
     private val store get() = File(root, "store")
@@ -59,6 +62,7 @@ class CatalogStore(
     private fun chosenLocked(): Chosen? {
         val text = try { Files.readSymbolicLink(current.toPath()).toString() } catch (_: Exception) { return null }
         if (text == BUILTIN_TARGET) return Chosen.Builtin
+        if (builtinOnly) return null
         val m = STORE_LINK.matchEntire(text) ?: return null
         return Chosen.Download(m.groupValues[1].toLongOrNull() ?: return null)
     }
@@ -352,9 +356,12 @@ class CatalogStore(
 
         @Volatile private var instance: CatalogStore? = null
 
+        /** Whether this variant has only the built-in catalog (the Google Play one). */
+        const val BUILTIN_ONLY = BuildConfig.PLAY
+
         /** The store of this app (one lock for all of it). */
         fun of(ctx: Context, paths: Paths): CatalogStore = instance ?: synchronized(this) {
-            instance ?: CatalogStore(File(paths.files, "catalog"), PrefsState(ctx.applicationContext.getSharedPreferences("catalog", Context.MODE_PRIVATE)), { assetKeys(ctx.applicationContext) }).also {
+            instance ?: CatalogStore(File(paths.files, "catalog"), PrefsState(ctx.applicationContext.getSharedPreferences("catalog", Context.MODE_PRIVATE)), { assetKeys(ctx.applicationContext) }, BUILTIN_ONLY).also {
                 instance = it
                 logger = fileLogger(File(paths.logs, "catalog.log"))
             }

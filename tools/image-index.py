@@ -4,12 +4,15 @@
     tools/image-index.py rootfs/out > rootfs/out/index.json            # served by tools/serve.sh
     tools/image-index.py rootfs/out --v2 > rootfs/out/index-2.json     # the images without a desktop
     tools/image-index.py rootfs/out --url 'https://github.com/OWNER/REPO/releases/download/{name}/'
+    tools/image-index.py rootfs/out --play [--v2]       # the Google Play images instead (manifest "play": true)
 
 index.json lists the newest XFCE image of each distribution (manifest "desktop": "xfce"), Debian
 first: released apps read it and keep working, so it never lists an image without a desktop.
 index-2.json (--v2) lists the newest image without a desktop (manifest "desktop": "none") of each
 distribution; only the app build that installs desktops itself reads it. Each entry names the
 image's directory under the source, or with --url an absolute address ({name} is the image's name).
+Images built with rootfs/build.sh --play (manifest "play": true, no Kestrel apt source) are left out of
+every list unless --play is given, which lists those images and no others.
 The list is not signed: it is only a menu; every image's manifest is checked against Kestrel's key.
 """
 import json, os, sys
@@ -84,6 +87,7 @@ def label(distro):
 def main():
     out = sys.argv[1]
     v2 = "--v2" in sys.argv
+    play = "--play" in sys.argv
     url = sys.argv[sys.argv.index("--url") + 1] if "--url" in sys.argv else None
     newest = {}
     for d in sorted(os.listdir(out)):
@@ -91,6 +95,8 @@ def main():
         if os.path.islink(p) or not os.path.isfile(os.path.join(p, "manifest.json")):
             continue
         m = json.load(open(os.path.join(p, "manifest.json")))
+        if bool(m.get("play")) != play:
+            continue
         # an image without a desktop belongs to index-2.json only
         if (m.get("desktop") == "none") != v2:
             continue

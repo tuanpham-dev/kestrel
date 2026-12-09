@@ -25,6 +25,9 @@
 #     VERSION, MANIFEST                the version; sha256 of every other file (of a link: of its target text)
 #   app/src/main/assets/guest-tools.tar.zst   the bundle (reproducible tar, zstd)
 #   app/src/main/assets/guest-tools.id        the first 16 hex digits of sha256(MANIFEST): the bundle's name
+#   (the Google Play variant, KESTREL_PLAY=1, writes both to app/build-play/generated/guest-assets/ and stages its layout in
+#   app/build-play/generated/guest-tools-staging/: the standard build's files are never touched, and the Play variant is
+#   never made with the full edition)
 #
 # The full edition (tools/edition.sh) adds the files of private/guest/overlay on top of this layout (libexec/hooks/NAME
 # are what kestrel-launchd runs on "!hook NAME").
@@ -52,7 +55,15 @@ for f in runtime/out/kestrel-init runtime/out/libkestrel-root.so runtime/out/kes
     echo "guest tools: $f needs glibc $need, newer than Debian 13's $GLIBC_MAX (build it with an older cross glibc)" >&2; exit 1
   fi
 done
-B=build/guest-tools
+VARIANT=$(tools/variant.sh)
+if [ "$VARIANT" = play ]; then
+  [ "$(tools/edition.sh)" = public ] || { echo "guest tools: the Google Play variant is never made with the full edition (KESTREL_PRIVATE=0)" >&2; exit 1; }
+  B=app/build-play/generated/guest-tools-staging
+  A=app/build-play/generated/guest-assets
+else
+  B=build/guest-tools
+  A=app/src/main/assets
+fi
 rm -rf "$B"
 VERSION=$(tr -d ' \n' < guest/tools/VERSION)
 install -D -m 755 runtime/out/kestrel-init "$B/sbin/kestrel-init"
@@ -132,13 +143,24 @@ install -D -m 644 guest/session/themes/Greybird-dark/gtk-4.0/gtk.css "$B/share/t
 EDITION=$(tools/edition.sh)
 echo "guest tools: $EDITION edition (KESTREL_PRIVATE=${KESTREL_PRIVATE-unset})"
 if [ "$EDITION" = full ] && [ -d private/guest/overlay ]; then cp -a private/guest/overlay/. "$B"/; fi
+# the Google Play variant (tools/variant.sh): the Windows bundle comes with the app as a pack, so the built-in catalog names it
+# as pack:windows instead of the https address (the tracked file keeps its address), with the content hash recorded
+# again for that content (the serial stays); share/play is the marker kestrel-app accepts a pack address by
+echo "guest tools: $VARIANT variant (KESTREL_PLAY=${KESTREL_PLAY-unset})"
+if [ "$VARIANT" = play ]; then
+  sed -i 's#^bundle-url\t.*#bundle-url\tpack:windows#' "$B/share/apps-builtin/windows-apps.app"
+  grep -q '^bundle-url	pack:windows$' "$B/share/apps-builtin/windows-apps.app" || { echo "guest tools: the Windows entry's bundle-url was not rewritten" >&2; exit 1; }
+  tools/catalog.sh rehash --dir "$B/share/apps-builtin" >/dev/null
+  tools/catalog.sh check --play --dir "$B/share/apps-builtin" >/dev/null
+  install -D -m 644 /dev/null "$B/share/play"
+  if grep -rl 'kestrel-images' "$B" >/dev/null 2>&1; then echo "guest tools: the Play archive still names the image server: $(grep -rl 'kestrel-images' "$B" | head -3 | tr '\n' ' ')" >&2; exit 1; fi
+fi
 echo "$VERSION" > "$B/VERSION"
 # a link's line is the sha256 of its target text (GuestBundle.hashOf); sha256sum would follow it, and fail on a dangling one
 (cd "$B" && find . \( -type f -o -type l \) ! -name MANIFEST | LC_ALL=C sort | while IFS= read -r f; do
     if [ -L "$f" ]; then printf '%s  %s\n' "$(printf %s "$(readlink "$f")" | sha256sum | cut -d' ' -f1)" "$f"; else sha256sum "$f"; fi
 done > MANIFEST)
 ID=$(sha256sum "$B/MANIFEST" | cut -c1-16)
-A=app/src/main/assets
 mkdir -p "$A"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT

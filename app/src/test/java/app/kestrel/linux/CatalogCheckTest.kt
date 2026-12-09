@@ -154,12 +154,11 @@ class CatalogCheckTest {
     }
 
     @Test fun addressOverrideOnlyInDebugBuilds() {
-        assertEquals(CatalogCheck.DEFAULT_URL, CatalogCheck.address(false, "http://x/"))
+        assertEquals(Sources.CATALOG, CatalogCheck.address(false, "http://x/"))
         assertEquals("http://x/", CatalogCheck.address(true, "http://x/"))
         assertEquals("http://x/", CatalogCheck.address(true, "http://x"))
-        assertEquals(CatalogCheck.DEFAULT_URL, CatalogCheck.address(true, ""))
-        assertEquals(CatalogCheck.DEFAULT_URL, CatalogCheck.address(true, null))
-        assertTrue(CatalogCheck.DEFAULT_URL.startsWith("https://github.com/tuanpham-dev/kestrel-images/releases/download/catalog/"))
+        assertEquals(Sources.CATALOG, CatalogCheck.address(true, ""))
+        assertEquals(Sources.CATALOG, CatalogCheck.address(true, null))
     }
 
     // ---- idle ----

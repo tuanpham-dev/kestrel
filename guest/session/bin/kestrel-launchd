@@ -33,6 +33,16 @@
 if [ -d /sdcard ] && [ -n "$HOME" ] && [ ! -e "$HOME/Android" ] && [ ! -L "$HOME/Android" ]; then
     ln -s /sdcard "$HOME/Android"
 fi
+# The Google Play variant's shared folder (Downloads/Kestrel Shared), when bound at /media/kestrel-shared, also as ~/Shared
+if [ -n "$HOME" ] && [ ! -e "$HOME/Shared" ] && [ ! -L "$HOME/Shared" ] \
+        && grep -q ' /media/kestrel-shared ' /proc/self/mountinfo 2>/dev/null; then
+    ln -s /media/kestrel-shared "$HOME/Shared"
+fi
+# the link, when the folder is not bound at this start: a save into it must fail, not land in the system's own files
+if [ -L "$HOME/Shared" ] && [ "$(readlink "$HOME/Shared")" = /media/kestrel-shared ] \
+        && ! grep -q ' /media/kestrel-shared ' /proc/self/mountinfo 2>/dev/null; then
+    rm -f "$HOME/Shared"
+fi
 fifo="$XDG_RUNTIME_DIR/launch"
 rm -f "$fifo"
 mkfifo -m 600 "$fifo" || exit 1

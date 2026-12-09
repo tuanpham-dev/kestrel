@@ -1629,6 +1629,85 @@ check bundle-fetch-bad-part-deleted '' 'ls -A "$ROOT/var/cache/kestrel/windows-a
 app __bundle-fetch windows-apps >/dev/null 2>&1
 bcat b1 11.16-k1 "bundle-url=file://$B/none"
 checkrc bundle-fetch-reuse 0 'app __bundle-fetch windows-apps'
+# a pack:windows bundle (the Google Play variant: its tools carry share/play): asked of the app on the to-host pipe, its progress
+# in the status file (shown as the part file's size), the file handed over in run/packs (read-only to the guest: the app is told
+# with packdone when the file is copied or the request ended, and empties it), checked against the catalog
+PK=$T/pk
+rm -rf "$PK"; mkdir -p "$PK/bin" "$PK/share"
+cp "$APP" "$PK/bin/kestrel-app"; cp "$repo/guest/tools/CATALOG_ENGINE" "$PK/" 2>/dev/null || true
+cp "$repo/guest/session/share/desktop-sets.tsv" "$PK/share/" 2>/dev/null || true
+app_pk() { KESTREL_APP_TEST=1 KESTREL_APP_CAT=${APPCAT:-$CAT} KESTREL_APP_ROOT=$ROOT KESTREL_APP_IDLE=${PKIDLE:-20} sh "$PK/bin/kestrel-app" "$@"; }
+# the app's side, played here: waits for the request, then writes the status lines of the script $2 (lines of: sleep, status text, or "file")
+fakeapp() { # SCRIPT-FILE
+    (
+        i=0
+        while ! grep -q "^pack	windows$" "$ROOT/run/kestrel/to-host" 2>/dev/null; do i=$((i + 1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done
+        mkdir -p "$ROOT/run/kestrel/packs"
+        while IFS= read -r l; do
+            case $l in
+                file) cp "$B/srv/b1" "$ROOT/run/kestrel/packs/b1" ;;
+                sleep*) sleep "${l#sleep }" ;;
+                *) printf '%s\n' "$l" > "$ROOT/run/kestrel/packs/windows.status" ;;
+            esac
+        done < "$1"
+    ) &
+    fakepid=$!
+}
+bcat b1 11.16-k1 'bundle-url=pack:windows'
+newroot pk1 debian
+mkdir -p "$ROOT/var/log/kestrel" "$ROOT/run/kestrel"
+checkrc pack-refused-without-marker 1 'app __bundle-fetch windows-apps'
+check pack-refused-without-marker-text 'kestrel-app: windows-apps: bundle-url must start with https://' 'app __bundle-fetch windows-apps'
+: > "$PK/share/play"
+bsz=$(stat -c %s "$B/srv/b1")
+printf 'progress 10 %s\nsleep 1\nwaiting Waiting for Wi-Fi\nsleep 1\nneeds-foreground\nsleep 1\nprogress %s %s\nfile\nready b1\n' "$bsz" "$bsz" "$bsz" > "$T/pk.script"
+fakeapp "$T/pk.script"
+checkrc pack-fetch 0 'app_pk __bundle-fetch windows-apps'
+wait "$fakepid" 2>/dev/null || true
+check pack-fetch-file "$(sha256sum < "$B/srv/b1")" 'sha256sum < "$ROOT/var/cache/kestrel/windows-apps/b1"'
+# (the test's stand-in for the pipe is a file each line replaces: what is left is the last line)
+check pack-done-line 'packdone	windows' 'cat "$ROOT/run/kestrel/to-host"'
+# the app says it failed: that sentence is the error, nothing is kept
+newroot pk2 debian
+mkdir -p "$ROOT/var/log/kestrel" "$ROOT/run/kestrel"
+printf 'progress 5 %s\nerror No connection to Google Play. Check the network and try again.\n' "$bsz" > "$T/pk.script"
+fakeapp "$T/pk.script"
+check pack-error-text 'No connection to Google Play. Check the network and try again.' 'app_pk __bundle-fetch windows-apps'
+wait "$fakepid" 2>/dev/null || true
+check pack-error-nothing-left '' 'ls -A "$ROOT/var/cache/kestrel/windows-apps"'
+check pack-error-done-line 'packdone	windows' 'cat "$ROOT/run/kestrel/to-host"'
+# another file than the catalog's, or one that does not match its hash, is refused
+newroot pk3 debian
+mkdir -p "$ROOT/var/log/kestrel" "$ROOT/run/kestrel"
+printf 'file\nready other\n' > "$T/pk.script"
+fakeapp "$T/pk.script"
+check pack-other-file 'The app handed over another file than Kestrel'"'"'s list names.' 'app_pk __bundle-fetch windows-apps'
+wait "$fakepid" 2>/dev/null || true
+bcat b1 11.16-k1 'bundle-url=pack:windows' "bundle-sha256=$(printf '%064d' 1)"
+newroot pk4 debian
+mkdir -p "$ROOT/var/log/kestrel" "$ROOT/run/kestrel"
+printf 'file\nready b1\n' > "$T/pk.script"
+fakeapp "$T/pk.script"
+check pack-wrong-hash "The download did not match Kestrel's list." 'app_pk __bundle-fetch windows-apps'
+wait "$fakepid" 2>/dev/null || true
+# a link where the file should be is not followed
+bcat b1 11.16-k1 'bundle-url=pack:windows'
+newroot pk5 debian
+mkdir -p "$ROOT/var/log/kestrel" "$ROOT/run/kestrel/packs"
+printf 'secret' > "$T/outside"
+( i=0; while ! grep -q "^pack	windows$" "$ROOT/run/kestrel/to-host" 2>/dev/null; do i=$((i + 1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done
+  ln -s "$T/outside" "$ROOT/run/kestrel/packs/b1"; echo 'ready b1' > "$ROOT/run/kestrel/packs/windows.status" ) &
+fakepid=$!
+check pack-link-refused 'The bundle was not handed over.' 'app_pk __bundle-fetch windows-apps'
+wait "$fakepid" 2>/dev/null || true
+# silence ends the wait
+newroot pk6 debian
+mkdir -p "$ROOT/var/log/kestrel" "$ROOT/run/kestrel"
+check pack-silence 'The app did not hand over the bundle in time.' 'PKIDLE=2 app_pk __bundle-fetch windows-apps'
+# only the windows pack
+bcat b1 11.16-k1 'bundle-url=pack:debian_xfce'
+checkrc pack-other-name-refused 1 'app_pk __bundle-fetch windows-apps'
+bcat b1 11.16-k1
 # unpack: the folder, the share files the bundle has (the absent ones are skipped with a log line), the MIME defaults
 bcat b1 11.16-k1
 mkb b1 11.16-k1 kestrel-windows-open.desktop app.kestrel.WindowsApps.desktop

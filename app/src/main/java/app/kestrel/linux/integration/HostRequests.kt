@@ -14,7 +14,10 @@ import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
 import android.util.Log
+import app.kestrel.linux.BuildConfig
 import app.kestrel.linux.desktop.DesktopActivity
+import app.kestrel.linux.packs.PackState
+import app.kestrel.linux.packs.Packs
 import app.kestrel.linux.session.Paths
 import java.io.File
 import kotlin.concurrent.thread
@@ -28,6 +31,7 @@ import kotlin.concurrent.thread
  *   open<TAB>url                                                        an http(s) or mailto link
  *   xim<TAB>in|out                                                      an X11 app's text area gained or lost focus (kestrel-xim)
  *   xim<TAB>spot<TAB>x<TAB>y                                            its cursor, X root coordinates
+ *   pack<TAB>windows                                                    (Google Play variant) hand over the Windows bundle's pack, see [PackRequests]
  *
  * Notification taps and dismissals go back as "action ID KEY" / "closed ID" lines on
  * `run/notify-in`, read by kestrel-notifyd. The guest is the user's own system, but everything
@@ -51,6 +55,9 @@ class HostRequests(private val ctx: Context, private val paths: Paths) {
         running = true
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Linux notifications", NotificationManager.IMPORTANCE_DEFAULT))
         thread(name = "kestrel-settings") { writeSettings() }
+        // nothing of an earlier session's hand-over is left (and no folder of the earlier place in the run folder)
+        PackRequests.removeNoFollow(File(paths.run, "packs"))
+        pack.stop()
         ctx.registerReceiver(settingsReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_TIMEZONE_CHANGED)
             addAction(Intent.ACTION_LOCALE_CHANGED)
@@ -65,6 +72,8 @@ class HostRequests(private val ctx: Context, private val paths: Paths) {
         // Linux's notifications end with it
         for (n in nm.activeNotifications) if (n.tag == TAG) nm.cancel(TAG, n.id)
         try { ctx.unregisterReceiver(settingsReceiver) } catch (e: Exception) {}
+        // a request still running ends with the session, and a hand-over nobody collected goes
+        pack.stop()
         sessionEnded()
     }
 
@@ -113,6 +122,9 @@ class HostRequests(private val ctx: Context, private val paths: Paths) {
             "close" -> f.getOrNull(1)?.toIntOrNull()?.let { nm.cancel(TAG, it) }
             "open" -> f.getOrNull(1)?.let { open(it) }
             "browser" -> openBrowser()
+            "pack" -> PackRequests.parse(line, BuildConfig.PLAY)?.let { pack.request(it) } ?: Log.w(TAG, "pack request refused: ${line.take(100)}")
+            "packdone" -> PackRequests.parseDone(line, BuildConfig.PLAY)?.let { pack.done() }
+                ?: Log.w(TAG, "pack request refused: ${line.take(100)}")
             "xim" -> when (f.getOrNull(1)) {
                 "in" -> app.kestrel.linux.input.ImeBridge.x11Focus(true)
                 "out" -> app.kestrel.linux.input.ImeBridge.x11Focus(false)
@@ -149,6 +161,9 @@ class HostRequests(private val ctx: Context, private val paths: Paths) {
         }
         nm.notify(TAG, id, b.build())
     }
+
+    private val pack = PackRequests.Runner(
+        PackRequests.Handover(paths.handover), { Packs.get(ctx) }, { paths.files.usableSpace }, { name, body -> thread(name = name, block = body) })
 
     private var lastOpen = 0L
 

@@ -26,7 +26,7 @@ class InputForwarder(private val root: Int) {
 
     /**
      * Set by the window: a key that would go on to Linux is offered here first (the layout name card types it). True
-     * takes it, null leaves it to Android, false lets it go on. The window's key dispatch and [KeyCaptureService]'s shortcuts (Meta,
+     * takes it, null leaves it to Android, false lets it go on. The window's key dispatch and the key capture service's shortcuts (Meta,
      * Alt+Tab) both come through [key], so neither gets past it.
      */
     var keyHook: ((KeyEvent) -> Boolean?)? = null

@@ -1,9 +1,11 @@
 package app.kestrel.linux.session
 
+import app.kestrel.linux.BuildConfig
 import android.os.Process
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import app.kestrel.linux.Sources
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -80,14 +82,81 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
      * image has no key for it.
      */
     private fun moveAptSource(rootfs: File) {
+        if (Sources.APT_SOURCE.isEmpty()) return // the Google Play variant has no source of its own
         try {
             val f = File(rootfs, "etc/apt/sources.list.d/kestrel.sources")
             if (!f.isFile || !f.readText().contains("127.0.0.1:8090")) return
-            if (File(rootfs, "usr/share/keyrings/kestrel-archive.asc").isFile) f.writeText(APT_SOURCE)
+            if (File(rootfs, "usr/share/keyrings/kestrel-archive.asc").isFile) f.writeText(Sources.APT_SOURCE)
             else f.delete()
             Log.i(TAG, "apt: moved the old local Kestrel source")
         } catch (e: Exception) {
             Log.w(TAG, "apt: old Kestrel source not moved: $e") // root mode's root-owned file: apt only warns
+        }
+    }
+
+    /**
+     * The Google Play variant has no package source of its own: a system that came from the other build
+     * (a restored backup) loses its Kestrel source file, so apt has nothing from Kestrel's servers to fetch.
+     */
+    private fun dropKestrelSource(rootfs: File) {
+        if (!BuildConfig.PLAY) return
+        try {
+            val f = File(rootfs, "etc/apt/sources.list.d/kestrel.sources")
+            if (!f.exists()) return
+            if (f.delete()) Log.i(TAG, "apt: removed the Kestrel package source (this build has none)")
+            else Log.w(TAG, "apt: the Kestrel package source could not be removed")
+        } catch (e: Exception) {
+            Log.w(TAG, "apt: the Kestrel package source was not removed: $e")
+        }
+    }
+
+    /** A system restored before the unpack folder was retargeted has hard-link records naming `<id>-new`: repaired once. */
+    private fun repairLinkRecords(rootfs: File) {
+        try {
+            val n = app.kestrel.linux.install.LinkRecords.repair(rootfs)
+            if (n > 0) Log.i(TAG, "hard links: $n records pointed at the unpack folder repaired")
+        } catch (e: Exception) { Log.w(TAG, "hard links: records not repaired: $e") }
+    }
+
+    /** Walks [guest] (a guest path) below [root] without following links; null when a component is a link or not a folder. */
+    private fun walkTarget(root: File, guest: String, make: Boolean): File? {
+        var cur = root
+        for (part in guest.split('/').filter { it.isNotEmpty() }) {
+            cur = File(cur, part)
+            val st = try { Os.lstat(cur.path) } catch (e: android.system.ErrnoException) {
+                if (e.errno != OsConstants.ENOENT || !make) return null
+                try { Os.mkdir(cur.path, 493 /* 0755 */) } catch (e2: android.system.ErrnoException) { if (e2.errno != OsConstants.EEXIST) return null }
+                try { Os.lstat(cur.path) } catch (_: android.system.ErrnoException) { return null }
+            }
+            if (!OsConstants.S_ISDIR(st.st_mode)) return null
+        }
+        return cur
+    }
+
+    /** The mount point [guest] below [root], made when absent without following links (and writable again); false when a link or file is in the way. */
+    private fun makeTarget(root: File, guest: String): Boolean {
+        val d = walkTarget(root, guest, true) ?: return false
+        try { Os.chmod(d.path, 493) } catch (_: android.system.ErrnoException) {}
+        return true
+    }
+
+    /** An unbound mount point: an empty folder is removed, a folder with files is made unwritable; a link or file is left alone. */
+    private fun closeTarget(root: File, guest: String) {
+        val d = walkTarget(root, guest, false) ?: return
+        if (d.delete()) { Log.i(TAG, "shared folder: the empty mount point of an earlier start was removed"); return }
+        try { Os.chmod(d.path, 365 /* 0555 */) } catch (e: android.system.ErrnoException) { Log.w(TAG, "shared folder: mount point not made read-only: $e") }
+    }
+
+    /** Download/Kestrel Shared, made if absent; null (with the reason logged) when it cannot be had. */
+    private fun playSharedFolder(): File? {
+        return try {
+            val dir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), SHARED_NAME)
+            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) { Log.w(TAG, "shared folder: ${dir.path} could not be made: not bound"); null }
+            else if (!dir.canWrite()) { Log.w(TAG, "shared folder: ${dir.path} is not writable: not bound"); null }
+            else dir
+        } catch (e: Exception) {
+            Log.w(TAG, "shared folder: not bound: $e")
+            null
         }
     }
 
@@ -121,6 +190,8 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         gpuEnabled = wantGpu && File("/dev/kgsl-3d0").exists()
         if (!gpuEnabled) Log.w(TAG, "GPU off (setting: $wantGpu): software rendering")
         moveAptSource(runRoot)
+        dropKestrelSource(runRoot)
+        repairLinkRecords(runRoot)
         recovering = marker.exists()
         marker.writeText("${System.currentTimeMillis()}\n")
         // after an unclean stop (app killed during apt/dpkg), finish interrupted package work first
@@ -173,17 +244,33 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         if (recovering) Log.w(TAG, "previous session did not stop cleanly: repairing packages first")
         // Android's shared storage at /sdcard, when the user gave Kestrel all-files access
         val shared = android.os.Environment.getExternalStorageDirectory()
-        val bindShared = android.os.Environment.isExternalStorageManager() && shared.isDirectory
+        var bindShared = !BuildConfig.PLAY && android.os.Environment.isExternalStorageManager() && shared.isDirectory
         // (root mode: the root stage makes binding targets itself; the app cannot write there)
-        if (bindShared && !root) File(runRoot, "sdcard").mkdirs()
+        // The mount point is made one folder at a time without following links: a link the guest left in its
+        // own tree (`/media` -> somewhere) must not make the app create folders outside it. Such a start has no bind.
+        if (bindShared && !root && !makeTarget(runRoot, "sdcard")) { Log.w(TAG, "sdcard: a link or file is in the way of the mount point: not bound"); bindShared = false }
+        // The Google Play variant has no all-files access: Download/Kestrel Shared, which an app may make and
+        // write without a permission, is bound at /media/kestrel-shared (~/Shared in Linux)
+        var sharedFolder = if (BuildConfig.PLAY) playSharedFolder() else null
+        if (sharedFolder != null && !root && !makeTarget(runRoot, SHARED_MOUNT.removePrefix("/"))) {
+            Log.w(TAG, "shared folder: a link or file is in the way of $SHARED_MOUNT: not bound")
+            sharedFolder = null
+        }
+        // Not bound: nothing may be left at the mount point for a save into ~/Shared to land in (the rootfs would keep it
+        // silently). An empty folder from an earlier bound start goes; one with files in it is made read-only.
+        if (BuildConfig.PLAY && sharedFolder == null && !root) closeTarget(runRoot, SHARED_MOUNT.removePrefix("/"))
+        val handoverBound = BuildConfig.PLAY && !root && (paths.handover.isDirectory || paths.handover.mkdirs())
         val cmd = listOf(
             paths.launcher.path, "--backend", if (root) "root" else "trap",
             "--rootfs", runRoot.path, "--state", runState.path,
             "--run", paths.run.path, "--dns", dnsPort.toString(),
         ) + (if (bindShared) listOf("--bind", "${shared.path}:/sdcard") else emptyList()) +
+            (if (sharedFolder != null) listOf("--bind", "${sharedFolder.path}:$SHARED_MOUNT") else emptyList()) +
             (if (toolsDir != null) listOf("--bind-ro-guest", "${toolsDir.path}:$TOOLS_MOUNT") else emptyList()) +
             (if (bindCatalog) listOf("--bind-ro-guest", "${catalogDir.path}:$CATALOG_MOUNT") else emptyList()) +
             (if (mesaDir != null) listOf("--bind-ro", "${mesaDir.path}:$MESA_MOUNT") else emptyList()) +
+            // the Windows bundle's hand-over (Play): the app's own folder, which the guest can read but never change
+            (if (handoverBound) listOf("--bind-ro", "${paths.handover.path}:$PACKS_MOUNT") else emptyList()) +
             (if (gpuEnabled) listOf("--gpu") else emptyList()) + listOf(
             "--",
             "/usr/bin/env", "-i", "HOME=/root", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -391,13 +478,16 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         const val CATALOG_MOUNT = "/opt/kestrel/catalog"
         /** Where Kestrel's Mesa is mounted in every system (read-only). */
         const val MESA_MOUNT = "/opt/kestrel/mesa"
+        /** Where the guest finds the Windows bundle's hand-over folder (the Play variant). */
+        const val PACKS_MOUNT = "/run/kestrel/packs"
+        /** The Google Play variant's shared folder: its name in Downloads and where Linux sees it. */
+        const val SHARED_NAME = "Kestrel Shared"
+        const val SHARED_MOUNT = "/media/kestrel-shared"
         const val STOP_TIMEOUT_S = 10L
         /** How long a Stop waits for a start under way to end by itself before giving up on it. */
         const val START_ABORT_MS = 3000L
         const val ROOT_STOP_TIMEOUT_S = 30L
         private const val TRACK_MS = 2000L
-        /** guest/session/apt/kestrel.sources, as kestrel-session installs it */
-        const val APT_SOURCE = "Types: deb\nURIs: https://github.com/tuanpham-dev/kestrel-images/releases/download/apt/\nSuites: ./\nSigned-By: /usr/share/keyrings/kestrel-archive.asc\n"
 
         /**
          * A command for the launcher in a system that is not running (account Set up, desktop checks):

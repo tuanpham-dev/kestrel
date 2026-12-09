@@ -4,6 +4,7 @@
     tools/gen-notices.py            # writes THIRD-PARTY-NOTICES.md and licenses/generated/
     tools/gen-notices.py --check    # regenerates into a temporary folder; fails when the committed files differ
     tools/gen-notices.py --extra private/licenses/components.tsv --cargo private/share --out private/licenses/generated
+    tools/gen-notices.py --play     # only the Google Play variant's extra components: licenses/play/generated/
 
 Input: licenses/components.tsv (the hand-kept components no lock file shows) and every Rust crate used to build the
 compositor's library, from `cargo metadata --locked --all-features --filter-platform aarch64-linux-android` of
@@ -27,6 +28,11 @@ mismatch. They also read app/gradle.lockfile (Gradle dependency locking of relea
 APK packs) and fail when an artifact there has no row with id group:name and that version, or when a dependency of
 app/build.gradle.kts (implementation, api, runtimeOnly with "group:name:version") is not in the lockfile.
 
+--play: the Google Play variant's own libraries: licenses/play/components.tsv's rows, which must cover every artifact of
+app/gradle-play.lockfile that licenses/components.tsv does not (and nothing the lock file lacks), into
+licenses/play/generated/ (index.tsv and texts/; the Play build packs them as assets/licenses-extra/). The plain run and
+--check cover it as well as the standard files; the standard files are not changed by it.
+
 --extra TSV --cargo DIR --out DIR: the private build's own components: TSV's rows and the crates of DIR that the
 compositor does not link, into DIR's index and texts only (no notices file). Python 3 standard library only.
 """
@@ -41,6 +47,9 @@ LICENCE_TEXTS = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE")
 # folders one level down that hold a crate's licence files
 LICENCE_DIRS = ("LICENSES", "LICENSE", "LICENCES", "LICENCE")
 LOCKFILE = os.path.join("app", "gradle.lockfile")
+PLAY_LOCKFILE = os.path.join("app", "gradle-play.lockfile")
+PLAY_TSV = os.path.join(ROOT, "licenses", "play", "components.tsv")
+PLAY_OUT = os.path.join(ROOT, "licenses", "play", "generated")
 LOCKED_CONF = "releaseRuntimeClasspath"
 GRADLE_DEP = re.compile(r'^\s*(?:implementation|api|runtimeOnly)\("([^":]+):([^":]+):([^":"]+)"\)')
 
@@ -242,13 +251,11 @@ def notices(hand, crate_list, hand_names, texts, fallback):
     return "\n".join(L) + "\n"
 
 
-def check_gradle(hand):
-    """Every artifact of the locked releaseRuntimeClasspath (app/gradle.lockfile) has a row of that version, and every
-    dependency of app/build.gradle.kts is in the lockfile (a dependency added without --write-locks fails here too)."""
-    rows = {(r["id"], r["version"]) for r in hand}
+def read_lock(lockfile):
+    """The (group:name, version) pairs of the locked releaseRuntimeClasspath in [lockfile]."""
     locked = set()
     try:
-        with open(os.path.join(ROOT, LOCKFILE), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, lockfile), encoding="utf-8") as f:
             for n, line in enumerate(f, 1):
                 line = line.strip()
                 if not line or line.startswith("#") or line.startswith("empty="):
@@ -256,13 +263,21 @@ def check_gradle(hand):
                 coord, _, confs = line.partition("=")
                 parts = coord.split(":")
                 if len(parts) != 3:
-                    raise Fail(f"{LOCKFILE}:{n}: not group:name:version=configurations")
+                    raise Fail(f"{lockfile}:{n}: not group:name:version=configurations")
                 if LOCKED_CONF in confs.split(","):
                     locked.add((f"{parts[0]}:{parts[1]}", parts[2]))
     except FileNotFoundError:
-        raise Fail(f"{LOCKFILE} is missing (cd app && gradle dependencies --configuration {LOCKED_CONF} --write-locks)")
+        raise Fail(f"{lockfile} is missing (cd app && gradle dependencies --configuration {LOCKED_CONF} --write-locks)")
     if not locked:
-        raise Fail(f"{LOCKFILE} locks nothing for {LOCKED_CONF}")
+        raise Fail(f"{lockfile} locks nothing for {LOCKED_CONF}")
+    return locked
+
+
+def check_gradle(hand):
+    """Every artifact of the locked releaseRuntimeClasspath (app/gradle.lockfile) has a row of that version, and every
+    dependency of app/build.gradle.kts is in the lockfile (a dependency added without --write-locks fails here too)."""
+    rows = {(r["id"], r["version"]) for r in hand}
+    locked = read_lock(LOCKFILE)
     missing = sorted(f"{i}:{v}" for i, v in locked - rows)
     if missing:
         raise Fail(f"{LOCKFILE}: artifacts the APK packs without a row in licenses/components.tsv (id group:name, that "
@@ -401,6 +416,32 @@ def generate(dest_notices, dest_out, extra, cargo_dir):
     return s
 
 
+def generate_play(dest_out):
+    """licenses/play/generated/: the Play variant's own components. Fails when app/gradle-play.lockfile holds an artifact
+    that neither the main list nor the Play list has a row for, or the Play list has a row the lock file lacks."""
+    main = {(r["id"], r["version"]) for r in read_tsv(os.path.join(ROOT, "licenses", "components.tsv"))}
+    rows = read_tsv(PLAY_TSV)
+    have = {(r["id"], r["version"]) for r in rows}
+    locked = read_lock(PLAY_LOCKFILE)
+    missing = sorted(f"{i}:{v}" for i, v in locked - main - have)
+    if missing:
+        raise Fail(f"{PLAY_LOCKFILE}: artifacts the Play APK packs without a row in licenses/play/components.tsv or "
+                   "licenses/components.tsv (id group:name, that version): " + ", ".join(missing))
+    stale = sorted(f"{i}:{v}" for i, v in have - locked)
+    if stale:
+        raise Fail("licenses/play/components.tsv has rows that are not in " + PLAY_LOCKFILE + ": " + ", ".join(stale))
+    texts = Texts()
+    entries = []
+    for r in rows:
+        t = title(r["name"], r["version"])
+        names = [texts.add(p, t) for p in r["files"]]
+        entries.append({**r, "names": names})
+    if os.path.isdir(dest_out):
+        shutil.rmtree(dest_out)
+    write_out(dest_out, entries, texts, None)
+    return f"Play variant: {len(entries)} components, {len({n for e in entries for n in e['names']})} texts"
+
+
 def same_tree(a, b):
     def files(d):
         out = {}
@@ -415,12 +456,14 @@ def same_tree(a, b):
 
 
 def main(argv):
-    check, extra, cargo_dir, out = False, None, None, None
+    check, extra, cargo_dir, out, play = False, None, None, None, False
     args = list(argv)
     while args:
         a = args.pop(0)
         if a == "--check":
             check = True
+        elif a == "--play":
+            play = True
         elif a in ("--extra", "--cargo", "--out") and args:
             v = os.path.abspath(args.pop(0))
             if a == "--extra": extra = v
@@ -432,13 +475,39 @@ def main(argv):
     if extra and not (cargo_dir and out):
         print("gen-notices: --extra needs --cargo and --out", file=sys.stderr)
         return 2
+    if play and (extra or cargo_dir or out):
+        print("gen-notices: --play takes no --extra, --cargo or --out", file=sys.stderr)
+        return 2
     cargo_dir = cargo_dir or os.path.join(ROOT, "compositor")
     out = out or os.path.join(ROOT, "licenses", "generated")
     notices_file = None if extra else os.path.join(ROOT, "THIRD-PARTY-NOTICES.md")
     try:
+        # the Play variant's files come with the standard ones (not with the private edition's --extra run)
+        with_play = not extra
+        if play:
+            if not check:
+                print("gen-notices: " + generate_play(PLAY_OUT))
+                return 0
+            with tempfile.TemporaryDirectory() as tmp:
+                summary = generate_play(os.path.join(tmp, "out"))
+                diff = [f"{rel(PLAY_OUT)}/{p}" for p in same_tree(os.path.join(tmp, "out"), PLAY_OUT if os.path.isdir(PLAY_OUT) else tmp + "/none")]
+                if diff:
+                    print("gen-notices --check --play: out of date (run tools/gen-notices.py --play): " + ", ".join(diff[:10]), file=sys.stderr)
+                    return 1
+                print("gen-notices --check --play: up to date: " + summary)
+                return 0
         if not check:
             print("gen-notices: " + generate(notices_file, out, extra, cargo_dir))
+            if with_play:
+                print("gen-notices: " + generate_play(PLAY_OUT))
             return 0
+        if with_play:
+            with tempfile.TemporaryDirectory() as ptmp:
+                generate_play(os.path.join(ptmp, "out"))
+                pdiff = [f"{rel(PLAY_OUT)}/{p}" for p in same_tree(os.path.join(ptmp, "out"), PLAY_OUT if os.path.isdir(PLAY_OUT) else ptmp + "/none")]
+            if pdiff:
+                print("gen-notices --check: out of date (run tools/gen-notices.py --play): " + ", ".join(pdiff[:10]), file=sys.stderr)
+                return 1
         with tempfile.TemporaryDirectory() as tmp:
             tn = os.path.join(tmp, "notices.md") if notices_file else None
             summary = generate(tn, os.path.join(tmp, "out"), extra, cargo_dir)

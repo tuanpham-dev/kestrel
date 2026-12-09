@@ -27,6 +27,8 @@ class Paths(ctx: Context) {
     val state: File get() = stateOf(system)
     /** Shared runtime directory: Wayland socket, allocator socket; /run/kestrel in the guest. */
     val run = File(files, "run")
+    /** Where the Play variant hands the Windows bundle over: the app's own folder, bound read-only at /run/kestrel/packs. */
+    val handover = File(files, "pack-handover")
     val logs = File(files, "logs")
     val launcher = File(lib, "libkestrel_run.so")
 

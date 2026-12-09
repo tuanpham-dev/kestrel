@@ -1,5 +1,6 @@
 package app.kestrel.linux.session
 
+import app.kestrel.linux.BuildConfig
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
@@ -450,12 +451,12 @@ class SessionService : Service() {
             if (sessionActive) ctx.startService(Intent(ctx, SessionService::class.java).setAction(ACTION_REFRESH))
         }
 
-        /** specialUse always; microphone and camera only once granted (startForeground throws otherwise). */
+        /** specialUse always; microphone and camera only once granted (startForeground throws otherwise); the Google Play variant has no camera type. */
         fun serviceTypes(ctx: Context): Int {
             var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
                 t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            if (ctx.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+            if (!BuildConfig.PLAY && ctx.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
                 t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             return t
         }

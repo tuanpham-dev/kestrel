@@ -1,5 +1,6 @@
 package app.kestrel.linux.ui
 
+import app.kestrel.linux.BuildConfig
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
@@ -49,7 +50,8 @@ class SettingsActivity : Activity() {
         Section("root", "Root mode") { RootPage(it) },
         Section("about", "About") { AboutPage(it) },
         Section("licenses", "Open-source licences", parent = "about") { LicensesPage(it) },
-    )
+    // the Google Play variant has no Root mode
+    ).filterNot { BuildConfig.PLAY && it.key == "root" }
 
     private companion object {
         /** Line icons on the 24 grid (stroke 1.8, like Home's gear). */

@@ -19,7 +19,7 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import app.kestrel.linux.desktop.KeyMap
-import app.kestrel.linux.input.KeyCaptureService
+import app.kestrel.linux.input.KeyCapture
 import app.kestrel.linux.input.KeyMappings
 import app.kestrel.linux.input.KeyMappings.Mapping
 import app.kestrel.linux.input.KeyNames
@@ -27,7 +27,7 @@ import app.kestrel.linux.input.KeyNames
 /**
  * Settings → Touch and keyboard → Key mappings: the list of mappings, suggestions, and the two-step Add or Change dialog (a
  * bottom sheet under 600 dp). Step 1 captures the next hardware key, through the dialog's key
- * events and through [KeyCaptureService.capture] for keys Android keeps; step 2 picks the Linux key.
+ * events and through [KeyCapture.capture] for keys Android keeps; step 2 picks the Linux key.
  * Every change is saved at once; [KeyMappings] applies it to the next key press.
  */
 class KeyMappingsPage(c: SettingsCtx) : Page(c) {
@@ -233,7 +233,7 @@ class KeyMappingsPage(c: SettingsCtx) : Page(c) {
         val body = LinearLayout(c.host).apply { orientation = LinearLayout.VERTICAL }
         lateinit var dlg: Dialog
 
-        fun stopCapture() { KeyCaptureService.capture = null }
+        fun stopCapture() { KeyCapture.capture = null }
         var renderRef: () -> Unit = {}
         /** The dialog's own window has the focus: the hook below must not outlive it (Accessibility settings, a Linux window). */
         fun focused() = dlg.isShowing && dlg.window?.decorView?.hasWindowFocus() == true
@@ -247,7 +247,7 @@ class KeyMappingsPage(c: SettingsCtx) : Page(c) {
             if (!focused()) { stopCapture(); return }
             // keys Android keeps reach only the accessibility service; the service offers
             // physical keys only (the shared predicate), the press is the answer, its release goes with it
-            KeyCaptureService.capture = { e ->
+            KeyCapture.capture = { e ->
                 if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
                     val code = KeyMap.evdev(e)
                     if (code != 0) c.onUi { chosen(code) }
@@ -285,7 +285,7 @@ class KeyMappingsPage(c: SettingsCtx) : Page(c) {
         // only as a back-invoked callback, no source is given to tell it from the navigation bar's Back,
         // so that Back closes the dialog (an OnBackInvokedCallback could not tell them apart either).
         dlg.setOnKeyListener { _, _, e ->
-            if (step != 1 || !KeyCaptureService.capturable(e)) return@setOnKeyListener false
+            if (step != 1 || !KeyCapture.capturable(e)) return@setOnKeyListener false
             if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
                 val code = KeyMap.evdev(e)
                 if (code != 0) chosen(code)
@@ -311,8 +311,8 @@ class KeyMappingsPage(c: SettingsCtx) : Page(c) {
         box.addView(text("Press the key on your keyboard", 17f, t.text, 500).apply { gravity = Gravity.CENTER; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE })
         box.addView(text("Any key of a hardware keyboard: Caps Lock, Right Alt, a function key… Kestrel shows its name here.", 14f, t.muted).apply { gravity = Gravity.CENTER; setLineSpacing(0f, 1.15f) }, lp(-2, -2, 10))
         body.addView(box, lp(-1, -2, 18))
-        // Android keeps some keys unless the shortcuts service is on
-        if (!KeyCaptureService.enabled(c.host)) {
+        // Android keeps some keys unless the shortcuts service is on (the Google Play variant has none: no notice, no way to Accessibility)
+        if (!app.kestrel.linux.BuildConfig.PLAY && !KeyCapture.enabled(c.host)) {
             body.addView(LinearLayout(c.host).apply {
                 orientation = LinearLayout.VERTICAL
                 background = kit.shape(t.warnbg, 12, t.warnline)
@@ -382,6 +382,6 @@ class KeyMappingsPage(c: SettingsCtx) : Page(c) {
 
     override fun onDestroy() {
         dialog?.dismiss()
-        KeyCaptureService.capture = null
+        KeyCapture.capture = null
     }
 }

@@ -3,6 +3,7 @@ package app.kestrel.linux.session
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import app.kestrel.linux.Sources
 import app.kestrel.linux.session.CatalogStore.Companion.Description
 import app.kestrel.linux.session.CatalogStore.Companion.Refused
 import java.io.File
@@ -20,8 +21,6 @@ import kotlin.concurrent.thread
 object CatalogCheck {
     private const val TAG = "kestrel-catalog"
 
-    /** The published catalog (release `catalog` of the images repository); a debug build may override it (see [address]). */
-    const val DEFAULT_URL = "https://github.com/tuanpham-dev/kestrel-images/releases/download/catalog/"
     const val DESCRIPTION = "catalog-1.txt"
     const val CONNECT_MS = 10_000
     const val READ_MS = 20_000
@@ -34,12 +33,15 @@ object CatalogCheck {
     const val OK_EVERY_MS = 24 * 60 * 60 * 1000L
     const val FAIL_EVERY_MS = 60 * 60 * 1000L
 
-    /** The address the catalog is fetched from: the default, or [override] in a debuggable build only (a release build ignores it). */
+    /** The address the catalog is fetched from: [Sources.CATALOG], or [override] in a debuggable build only (a release build ignores it). */
     fun address(debuggable: Boolean, override: String?): String {
         val o = override?.trim().orEmpty()
-        if (!debuggable || o.isEmpty()) return DEFAULT_URL
+        if (!debuggable || o.isEmpty()) return Sources.CATALOG
         return if (o.endsWith("/")) o else "$o/"
     }
+
+    /** Whether checks happen at all: not in the Google Play variant, which has no catalog server (its catalog is the built-in one). */
+    fun enabled(source: String = Sources.CATALOG): Boolean = source.isNotEmpty()
 
     /** A check is due 24 h after the last success and 1 h after the last failure (a time of 0 is "never"). */
     fun due(now: Long, lastOk: Long, lastFail: Long): Boolean =
@@ -135,12 +137,13 @@ object CatalogCheck {
     private val running = AtomicBoolean(false)
 
     /**
-     * Checks in the background when [due] (or [force]d), one at a time; never waits, never throws. A success or failure is
+     * Checks in the background when [due] (or [force]d), one at a time; never waits, never throws. Does nothing when checks are not [enabled]. A success or failure is
      * recorded in [state] and logged with its reason; an accepted catalog is applied by [tryApply] when the app is idle.
      */
     fun maybeCheck(ctx: Context, force: Boolean = false) {
         val app = ctx.applicationContext
         init(app)
+        if (!enabled()) return
         val paths = Paths(app)
         val state = state(app)
         if (!force && !due(System.currentTimeMillis(), state.lastOk, state.lastFail)) return

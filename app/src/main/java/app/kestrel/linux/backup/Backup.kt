@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import app.kestrel.linux.BuildConfig
 import app.kestrel.linux.install.Installer
 import app.kestrel.linux.session.Paths
 import java.io.File
@@ -70,7 +71,7 @@ class Backup(private val ctx: Context, private val paths: Paths) {
                 // runtime's own files, shared storage and caches. (--exclude applies to the names after it.)
                 "-C", "/$MOUNTS_DIR", "--no-recursion", "./proc", "./sys", "./dev", "./run", "./tmp", "--recursion", "-C", "/",
                 "--exclude=./proc", "--exclude=./sys", "--exclude=./dev", "--exclude=./run", "--exclude=./tmp", "--exclude=./$MOUNTS_DIR",
-                "--exclude=./sdcard", "--exclude=./.l2s", "--exclude=./.kestrel-*",
+                "--exclude=./sdcard", *playExcludes(), "--exclude=./.l2s", "--exclude=./.kestrel-*",
                 // the metadata is carried, the list of recently started apps (and its temporary file) is not
                 "--exclude=./$META_DIR/recent-apps*",
                 "--exclude=./var/cache/apt/archives/*.deb", "--exclude=./var/cache/apt/*.bin",
@@ -119,6 +120,9 @@ class Backup(private val ctx: Context, private val paths: Paths) {
             Installer.removeTree(mounts)
         }
     }
+
+    /** The Google Play variant's shared folder is Android's, bound from outside: never in a backup. The standard build's arguments are unchanged. */
+    private fun playExcludes(): Array<String> = if (BuildConfig.PLAY) arrayOf("--exclude=./media/kestrel-shared") else emptyArray()
 
     companion object {
         const val TAG = "kestrel-backup"

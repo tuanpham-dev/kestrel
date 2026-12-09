@@ -23,6 +23,9 @@ import kotlin.concurrent.thread
  * `files/download/<id>/`, so a stopped install resumes where it was, and its progress is written
  * into the system's metadata (`create`), where an interrupted creation is found again.
  *
+ * An image whose address is a pack address (`pack:NAME`, the Google Play variant) is read from the pack's folder in place of
+ * being downloaded; its signature, sizes and checksums are checked by the same code.
+ *
  * The unpack runs `kestrel-untar` (static) as guest root under Burrow inside the new root
  * filesystem, so owners and hard links in the archive land in Burrow's owner store and link
  * chains exactly as they would at run time. Nothing is moved into place until every chunk
@@ -35,13 +38,22 @@ class Installer(
     private val freeBytes: () -> Long = { android.os.StatFs(paths.files.path).availableBytes },
     /** Asked while downloading: true ends the install early ([Cancelled]; the caller removes what is left). */
     private val cancelled: () -> Boolean = { false },
+    /** The folder of the pack named (the Google Play variant: the image's files are there, not on a server); null: not on the device. */
+    private val packFolder: (String) -> File? = { name -> app.kestrel.linux.packs.Packs.get(ctx)?.folder(name) },
+    /** The PEM text of the image-signing key (the APK's asset; tests give their own). */
+    private val signingKeyPem: () -> String = { ctx.assets.open("image-signing.pub").bufferedReader().use { it.readText() } },
+    /** Unpacks what [feed] writes (tests replace the unpack, which needs the runtime's launcher). */
+    private val unpack: ((system: String, expected: Long, feed: (java.io.OutputStream) -> Unit) -> Unit)? = null,
     private val progress: (Progress) -> Unit,
 ) {
     /** [system]: the directory the image went into (with [Stage.DONE]). */
-    data class Progress(val stage: Stage, val done: Long, val total: Long, val message: String = "", val system: String = "")
+    data class Progress(val stage: Stage, val done: Long, val total: Long, val message: String = "", val system: String = "",
+        /** With [Stage.FAILED]: the image's files themselves did not pass (a pack's files are then removed for a fresh one). */
+        val badFiles: Boolean = false)
     enum class Stage { MANIFEST, DOWNLOAD, VERIFY, UNPACK, DONE, FAILED }
 
-    class VerificationFailed(msg: String) : Exception(msg)
+    /** The image did not pass its checks; [badFiles] false: the checks could not be made at all (nothing is wrong with the files). */
+    class VerificationFailed(msg: String, val badFiles: Boolean = true) : Exception(msg)
 
     /** A build without a usable signing-key asset cannot check any image: said as that, not as a signature that does not match. */
     private val KEY_UNAVAILABLE = "this build of Kestrel has no usable image-signing key, so images cannot be checked"
@@ -73,20 +85,32 @@ class Installer(
             begin(id, base, entry)
             progress(Progress(Stage.MANIFEST, 0, 0))
             val imageUrl = ImageIndex.imageUrl(base, entry)
-            val manifestBytes = fetch(imageUrl + "manifest.json")
-            val sig = fetch(imageUrl + "manifest.sig")
+            // a pack address reads the image from the pack's folder; one that is not a valid pack address reads nothing
+            val local: File? = if (entry.ref.startsWith(ImageIndex.PACK_PREFIX)) {
+                val pack = ImageIndex.packName(entry.ref) ?: throw VerificationFailed("not a valid image address: ${entry.ref}")
+                packFolder(pack) ?: throw java.io.IOException("the pack $pack is not on this device")
+            } else null
+            fun read(name: String): ByteArray {
+                if (local == null) return fetch(imageUrl + name)
+                // a pack that lacks the manifest or its signature (or holds an empty one) is a bad pack, not an I/O failure
+                val f = File(local, safeName(name))
+                if (!f.isFile || f.length() == 0L) throw VerificationFailed("the pack's $name is missing or empty (damaged)")
+                return f.readBytes()
+            }
+            val manifestBytes = read("manifest.json")
+            val sig = read("manifest.sig")
             if (!verifySignature(manifestBytes, sig)) throw VerificationFailed("the image's signature does not match Kestrel's key")
             val m = JSONObject(String(manifestBytes))
             val name = m.getString("name")
             if (m.optString("arch") != "arm64") throw VerificationFailed("image is for ${m.optString("arch")}, not arm64")
-            val dir = File(downloads, id).apply { mkdirs() }
+            val dir = File(downloads, id).apply { if (local == null) mkdirs() }
             // downloads of the previous release were kept under the image's name, not an ID: not resumable here
             downloads.listFiles()?.filter { !Paths.validName(it.name) }?.forEach { it.deleteRecursively() }
             val chunks = m.getJSONArray("chunks")
             val total = (0 until chunks.length()).sumOf { chunks.getJSONObject(it).getLong("size") }
             // the signed manifest's sizes decide, not the index's: before anything is downloaded
             val have = (0 until chunks.length()).sumOf { i ->
-                chunks.getJSONObject(i).let { c -> File(dir, c.getString("file").also { require(!it.contains('/')) }).length().coerceAtMost(c.getLong("size")) }
+                chunks.getJSONObject(i).let { c -> File(local ?: dir, safeName(c.getString("file"))).length().coerceAtMost(c.getLong("size")) }
             }
             val needed = spaceNeeded(total, have, m.optLong("unpacked_size", 0))
             val free = freeBytes()
@@ -96,21 +120,32 @@ class Installer(
             for (i in 0 until chunks.length()) {
                 val c = chunks.getJSONObject(i)
                 if (cancelled()) throw Cancelled()
-                val f = File(dir, c.getString("file").also { require(!it.contains('/')) })
-                download(imageUrl + f.name, f, c.getLong("size")) { n -> report(id, Progress(Stage.DOWNLOAD, done + n, total, f.name)) }
+                val f = File(local ?: dir, safeName(c.getString("file")))
+                if (local == null) download(imageUrl + f.name, f, c.getLong("size")) { n -> report(id, Progress(Stage.DOWNLOAD, done + n, total, f.name)) }
                 report(id, Progress(Stage.VERIFY, done + c.getLong("size"), total, f.name))
-                if (sha256(f) != c.getString("sha256")) {
-                    f.delete()
-                    throw VerificationFailed("${f.name} is damaged (checksum mismatch); it was deleted, try again")
+                if (f.length() != c.getLong("size") || sha256(f) != c.getString("sha256")) {
+                    // a downloaded chunk goes; a pack's file is the pack's, which the caller removes
+                    if (local == null) { f.delete(); throw VerificationFailed("${f.name} is damaged (checksum mismatch); it was deleted, try again") }
+                    throw VerificationFailed("${f.name} is damaged (checksum mismatch)")
                 }
                 done += c.getLong("size")
                 files.add(f)
             }
             val expected = m.optLong("unpacked_size", 0)
             report(id, Progress(Stage.UNPACK, 0, expected), force = true)
-            unpackFrom(id, expected, { p -> report(id, p) }) { o -> for (c in files) c.inputStream().use { it.copyTo(o, 1 shl 20) } }
+            val feed = { o: java.io.OutputStream -> for (c in files) c.inputStream().use { it.copyTo(o, 1 shl 20) } }
+            if (unpack != null) unpack.invoke(id, expected, feed) else unpackFrom(id, expected, { p -> report(id, p) }, feed)
             dir.deleteRecursively()
-            systems.update(id) { it.copy(distro = m.optString("distro", it.distro), create = if (finish) null else it.create?.copy(stage = "setup", done = 0, total = 0, error = null)) }
+            // an image that already holds its desktop (manifest "desktop" is not "none": the complete images of the Google Play
+            // build) fixes the desktop and the app set; the wizard's choice of them does not apply to it
+            val holds = m.optString("desktop", "none").let { it.isNotEmpty() && it != "none" }
+            val appsHeld = m.optString("apps").takeIf { it == "minimal" || it == "full" }
+            // complete: the signed manifest says both the desktop and the app set are in the image, so no install step is left
+            val complete = holds && appsHeld != null
+            systems.update(id) {
+                it.copy(distro = m.optString("distro", it.distro), create = if (finish) null else it.create?.copy(stage = "setup", done = 0, total = 0, error = null)
+                    .let { c -> if (holds && c != null) c.copy(desktop = m.optString("desktop"), apps = appsHeld ?: c.apps, complete = complete) else c })
+            }
             progress(Progress(Stage.DONE, 1, 1, name, id))
         } catch (e: Cancelled) {
             progress(Progress(Stage.FAILED, 0, 0, "cancelled"))
@@ -118,9 +153,12 @@ class Installer(
             Log.e(TAG, "install failed", e)
             val why = e.message ?: e.toString()
             try { systems.update(id) { it.copy(create = it.create?.copy(error = why)) } } catch (_: Exception) {}
-            progress(Progress(Stage.FAILED, 0, 0, why))
+            progress(Progress(Stage.FAILED, 0, 0, why, badFiles = e is VerificationFailed && e.badFiles))
         }
     }
+
+    /** [name] as a file name in an image's folder: no '/' and not `..`. */
+    private fun safeName(name: String): String = name.also { require(!it.contains('/') && it != ".." && it != ".") { "bad file name in the manifest: $it" } }
 
     /** The system's metadata for this install: kept when the wizard made it, else made from the entry. */
     private fun begin(id: String, base: String, entry: ImageIndex.Image) {
@@ -192,10 +230,10 @@ class Installer(
     /** Ed25519 over the manifest bytes; the public key ships in the APK (assets/image-signing.pub). */
     private fun verifySignature(data: ByteArray, sig: ByteArray): Boolean {
         val t0 = android.os.SystemClock.elapsedRealtime()
-        val pem = try { ctx.assets.open("image-signing.pub").bufferedReader().use { it.readText() } }
-            catch (e: java.io.IOException) { Log.w(TAG, "signature: the image-signing key asset can't be read: ${e.message}"); throw VerificationFailed(KEY_UNAVAILABLE) }
+        val pem = try { signingKeyPem() }
+            catch (e: java.io.IOException) { Log.w(TAG, "signature: the image-signing key asset can't be read: ${e.message}"); throw VerificationFailed(KEY_UNAVAILABLE, false) }
         val key = app.kestrel.linux.crypto.Ed25519.publicKeyFromPem(pem)
-        if (key == null) { Log.w(TAG, "signature: the image-signing key asset is not a valid Ed25519 PEM"); throw VerificationFailed(KEY_UNAVAILABLE) }
+        if (key == null) { Log.w(TAG, "signature: the image-signing key asset is not a valid Ed25519 PEM"); throw VerificationFailed(KEY_UNAVAILABLE, false) }
         val ok = app.kestrel.linux.crypto.Ed25519.verify(key, data, sig)
         Log.i(TAG, "signature: checked with Kestrel's verifier in ${android.os.SystemClock.elapsedRealtime() - t0} ms")
         return ok
@@ -277,6 +315,9 @@ class Installer(
             throw java.io.IOException("unpacking failed (zstd $zc, untar $uc): ${errors.lines().take(3).joinToString("; ")}")
         }
         File(target, ".kestrel-untar").delete()
+        // the runtime's hard-link records name the unpack folder, which is renamed below: point them at the final one
+        try { Log.i(TAG, "unpack: ${LinkRecords.retarget(target, target.name, root)} hard-link records retargeted") }
+        catch (e: Exception) { Log.w(TAG, "hard-link records not retargeted: $e") }
         // only a Kestrel Linux system replaces the current one (not an unrelated archive, not an
         // empty one), by Paths.isSystem like everywhere else. The refused archive's folders go; the
         // current system and its metadata are untouched (a folder that fails this test is not

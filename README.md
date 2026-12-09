@@ -58,6 +58,15 @@ F-Droid, Neo Store or Droid-ify:
 `https://tuanpham-dev.github.io/kestrel-fdroid/repo?fingerprint=840731B75D359665CB74AE9731D973BAD917C0DB3EF81057849BEF344F7139A4`
 (`tools/publish-fdroid.sh vX.Y.Z` adds a release to it).
 
+**Kestrel on Google Play.** A separate app (`app.kestrel.linux.play`) for Google Play, with Debian only (XFCE, KDE Plasma
+or GNOME) and Windows programs. Its Linux systems, Windows support and app list arrive with the app from Google Play and
+are refreshed by app updates. It leaves out keyboard shortcut capture, Android's files in Linux (a shared folder,
+`~/Shared`, appears in Downloads/Kestrel Shared instead), the camera and Root mode. It installs next to this app and
+replaces nothing. To move a system between the two apps: in the app that holds it, Settings → Systems → "Back up Linux"
+(the archive is saved in Downloads/Kestrel); in the other app, Settings → Systems → "Restore from a backup…" and choose
+the archive; the system appears on Home as a new one. See the [privacy page](docs/privacy.html) for what each build
+contacts.
+
 **Android's process limit.** Android stops an app whose background processes exceed a limit, which a Linux desktop
 does. The app tells you what to do for the version it runs on, at the first start of a desktop and again in
 Settings → About → Android process limit:
@@ -130,6 +139,20 @@ adb install build/outputs/apk/debug/kestrel-debug.apk
 `~/.config/kestrel/release-signing.properties` that the build reads it from (outside the repository; keep a copy of
 both, since an update must be signed with the same key). Then `gradle assembleRelease` in `app/`. Without the key
 the release build stops and names what is missing.
+
+**The Google Play variant.** `KESTREL_PLAY=1 KESTREL_PRIVATE=0 gradle assembleDebug` builds the Play app from the same tree:
+application ID `app.kestrel.linux.play`, its own version code (`app/play-version.properties`), its own lock file
+(`app/gradle-play.lockfile`) and its own build folder (`app/build-play`, a link to a build disk). It is the public
+edition only (with the private folder in the tree the build stops unless `KESTREL_PRIVATE=0`), and the standard build is
+unchanged by it. Its release tasks sign with an upload key (`~/.config/kestrel/play-upload-signing.properties` or the
+`KESTREL_PLAY_UPLOAD_*` variables), never with the release key. `tools/variant.sh` prints `play` or `standard`.
+
+The Play bundle: `tools/play-upload-key.sh` (once) asks for a password and makes the upload key and its settings file in
+`~/.config/kestrel` (keep a copy of that folder; it is a different key from the release key). Then
+`tools/build-play-bundle.sh` runs the checks, fills the packs (`tools/play-packs.sh`), builds `bundleRelease`, copies the
+bundle to `/srv/vm/kestrel-build/play/kestrel-play-<versionName>-<versionCode>.aab`, runs
+`tools/check-play-bundle.sh --play` on it and prints how to install it on a device with bundletool's local testing.
+Raise `versionCode` in `app/play-version.properties` before each upload.
 
 ### Mesa from source
 
@@ -219,6 +242,8 @@ Copyright (C) 2026 Tuan Pham.
 Kestrel is free software under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later). The
 full text is in [`LICENSE`](LICENSE). Third-party components and their licences are listed in
 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) and in the app under Settings → About → Open-source licences.
+[`LICENSE-EXCEPTION.md`](LICENSE-EXCEPTION.md) adds a GPL section 7 permission for Kestrel's own code to be combined with
+Google's Play libraries in the Google Play build.
 The runtime is a fork of Burrow (GPL-3.0) at
 [github.com/tuanpham-dev/kestrel-burrow](https://github.com/tuanpham-dev/kestrel-burrow); Kestrel's Mesa patches are
 under Mesa's MIT licence. The Windows apps bundle is not part of the APK; its components (Wine under

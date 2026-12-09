@@ -1,5 +1,6 @@
 package app.kestrel.linux.home
 
+import app.kestrel.linux.BuildConfig
 import app.kestrel.linux.session.GuestDesktop
 import android.app.Activity
 import android.app.Dialog
@@ -393,7 +394,7 @@ class HomeActivity : Activity() {
         setPadding(k.dp(24), k.dp(22), k.dp(24), k.dp(22))
         background = RippleDrawable(ColorStateList.valueOf((t.text and 0xFFFFFF) or 0x22000000), k.shape(0, 20, t.line2, 2, dash = true), k.shape(-1, 20))
         isClickable = true; isFocusable = true
-        contentDescription = "Add another system. Debian, Ubuntu, Fedora or Arch Linux ARM, with the desktop you choose"
+        contentDescription = "Add another system. " + HomeText.ADD_ANOTHER
         setOnClickListener { newSystem() }
         addView(View(this@HomeActivity).apply {
             background = LayerIcon(k.shape(t.surface2, 22), Ui.Icon(Ui.Icon.Kind.PLUS, t.accent, k.dp(20)))
@@ -401,7 +402,7 @@ class HomeActivity : Activity() {
         addView(LinearLayout(this@HomeActivity).apply {
             orientation = LinearLayout.VERTICAL
             addView(text("Add another system", 15f, t.text, true))
-            addView(text("Debian, Ubuntu, Fedora or Arch Linux ARM, with the desktop you choose", 13f, t.muted), lp(-2, -2).apply { topMargin = k.dp(2) })
+            addView(text(HomeText.ADD_ANOTHER, 13f, t.muted), lp(-2, -2).apply { topMargin = k.dp(2) })
         })
     }
 
@@ -523,10 +524,13 @@ class HomeActivity : Activity() {
                     android.widget.GridLayout.spec(r), android.widget.GridLayout.spec(cIdx, 1f),
                 ).apply { width = 0; setMargins(0, if (r == 0) 0 else k.dp(10), if (cIdx == 0) k.dp(16) else 0, 0) })
                 val f = facts[i.id]
-                add(detail("Mode", if (f?.root == true) "Root" else "Normal (no root)"), 0, 0)
-                add(detail("Graphics", if (i.gpu) "GPU" else "Software"), 1, 0)
-                add(detail("Other desktops", f?.others ?: "None"), 0, 1)
-                add(detail("User", f?.user ?: "kestrel"), 1, 1)
+                // no root mode in the Google Play variant: no Mode detail there
+                var n = 0
+                fun slot(v: View) { add(v, n % 2, n / 2); n++ }
+                if (!BuildConfig.PLAY) slot(detail("Mode", if (f?.root == true) "Root" else "Normal (no root)"))
+                slot(detail("Graphics", if (i.gpu) "GPU" else "Software"))
+                slot(detail("Other desktops", f?.others ?: "None"))
+                slot(detail("User", f?.user ?: "kestrel"))
             }, lp(-1, -2).apply { topMargin = k.dp(18) })
             val note = when {
                 c.state == S.Failed -> listOfNotNull(c.reason, c.log?.let { "Log: $it" }).joinToString("\n")

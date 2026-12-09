@@ -12,12 +12,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.CAMERA" />
-    <!-- the camera is optional: Linux apps use it when the device has one -->
-    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
         android:name=".KestrelApp"
@@ -64,7 +59,7 @@
         <!-- the Linux home folder in Android's Files app -->
         <provider
             android:name=".files.KestrelDocumentsProvider"
-            android:authorities="app.kestrel.linux.documents"
+            android:authorities="${applicationId}.documents"
             android:exported="true"
             android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">
@@ -117,7 +112,7 @@
             android:name=".ui.SettingsActivity"
             android:label="Kestrel settings"
             android:exported="false"
-            android:taskAffinity="app.kestrel.linux.settings"
+            android:taskAffinity="${applicationId}.settings"
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode"
@@ -126,24 +121,12 @@
         <service
             android:name=".session.SessionService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|microphone|camera">
+            android:foregroundServiceType="${sessionFgsTypes}">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Runs a Linux desktop session (compositor and Linux processes) the user started" />
         </service>
 
-        <!-- keyboard shortcuts Android keeps (Alt+Tab): only when the user turns it on in
-             Android's accessibility settings; keys go to Linux only while a Kestrel window is in front -->
-        <service
-            android:name=".input.KeyCaptureService"
-            android:exported="true"
-            android:label="@string/key_capture_label"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data android:name="android.accessibilityservice" android:resource="@xml/key_capture" />
-        </service>
         <service
             android:name=".session.MaintenanceService"
             android:exported="false"

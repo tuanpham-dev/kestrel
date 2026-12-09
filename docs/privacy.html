@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Kestrel privacy policy</title>
+<meta name="description" content="What Kestrel collects (nothing), which permissions it uses and why, which servers it contacts, and how to reach the developer.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Crect width='108' height='108' rx='24' fill='%230B0F13'/%3E%3Cg transform='translate(22.1 22.1) scale(.58)'%3E%3Cpath fill='%23F97316' d='M53 37 20 20l10 18 16 9zM57 37l33-17-10 18-16 9zM55 26c5.5 0 8 5.5 7.5 12L61 51l-6 6-6-6-1.5-13C47 31.5 49.5 26 55 26z'/%3E%3Cpath d='M24 68l14 9-14 9M48 86h32' fill='none' stroke='%23fff' stroke-width='8.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+/* Same ground, ink and orange as the landing page. No web fonts here: this page makes no request to anyone else's server. */
+:root{color-scheme:dark;--bg:#0B0F13;--s1:#121920;--s2:#1A232C;--line:#26323D;--ink:#EEF2F5;--mute:#9AA8B4;--or:#F97316;--or2:#FDBA74}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+a{color:var(--or2)}
+h1,h2,h3{font-family:Archivo,Inter,system-ui,sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
+h1{font-size:clamp(34px,4.3vw,54px);font-weight:850}
+h2{font-size:clamp(24px,2.6vw,32px);font-weight:800;margin-top:52px;margin-bottom:14px}
+h3{font-size:19px;font-weight:750;margin-top:26px;margin-bottom:8px}
+p{margin:0 0 14px}
+ul{margin:0 0 14px;padding-left:22px}
+li{margin-bottom:6px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;color:var(--ink)}
+.top{border-bottom:1px solid var(--line);padding:12px max(5vw,16px,env(safe-area-inset-right,0px)) 12px max(5vw,16px,env(safe-area-inset-left,0px))}
+.top .wrap{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.top a.brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font:800 20px Archivo,Inter,system-ui,sans-serif}
+.top a.brand span{width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:linear-gradient(135deg,#22303C,#0B0F13);display:grid;place-items:center;color:var(--or);font-size:18px}
+.top a.l{color:var(--mute);text-decoration:none;font-size:15px}
+.top a.l:hover{color:var(--ink)}
+main{padding:clamp(36px,6vw,80px) max(5vw,16px,env(safe-area-inset-right,0px)) clamp(40px,6vw,80px) max(5vw,16px,env(safe-area-inset-left,0px))}
+.wrap{max-width:820px;margin-inline:auto}
+.lead{font-size:18px;color:var(--mute);margin-top:16px}
+.date{color:var(--mute);font-size:14px;margin-top:10px}
+.key{background:var(--s1);border:1px solid var(--line);border-left:4px solid var(--or);border-radius:14px;padding:18px 22px;margin:28px 0 0}
+.key p:last-child{margin-bottom:0}
+dl{margin:0 0 14px;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:14px 24px}
+dt{font-weight:600}
+dd{margin:0;color:var(--mute)}
+dd b{color:var(--ink);font-weight:600}
+.contact{background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px 22px}
+.contact p:last-child{margin-bottom:0}
+.addr{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:16px;color:var(--ink);user-select:all;-webkit-user-select:all;overflow-wrap:anywhere}
+footer{border-top:1px solid var(--line);padding:28px max(5vw,16px,env(safe-area-inset-right,0px)) calc(28px + env(safe-area-inset-bottom,0px)) max(5vw,16px,env(safe-area-inset-left,0px));color:var(--mute);font-size:14px}
+footer a{color:var(--mute)}
+@media(max-width:560px){dl{grid-template-columns:minmax(0,1fr)}dt{margin-top:6px}dd{margin-bottom:6px}}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap" style="max-width:1240px">
+    <a class="brand" href="index.html"><span aria-hidden="true">&gt;_</span>Kestrel</a>
+    <a class="l" href="index.html">Back to the Kestrel website</a>
+  </div>
+</header>
+
+<main>
+<div class="wrap">
+  <h1>Kestrel privacy policy</h1>
+  <p class="date">Last updated 8 December 2026. Applies to Kestrel (<code>app.kestrel.linux</code>) and to Kestrel on Google Play (<code>app.kestrel.linux.play</code>).</p>
+  <p class="lead">Kestrel runs a Linux desktop on your Android device. This page says what the app does with your data, which permissions it asks for and why, and which servers it talks to.</p>
+
+  <div class="key">
+    <p><b>Kestrel itself collects nothing and sends nothing to the developer.</b> There is no developer server that receives data from the app, no account, no analytics, no advertising and no crash reporting. Your Linux systems, your files and your settings stay on your device.</p>
+    <p><b>Google Play build only:</b> Google Play's download service, which delivers that build's Linux system, Windows bundle and app list, receives your device model and the app version. This is described under "What Google Play receives" below.</p>
+  </div>
+
+  <h2>What Kestrel collects</h2>
+  <p>Nothing. Kestrel has no analytics or advertising code and does not report crashes or usage anywhere. The Linux systems you create, the files in them and the app's settings are stored in the app's own storage on your device. Backups you make are written to Downloads/Kestrel on your device and go nowhere unless you copy them elsewhere.</p>
+  <p>Settings → About → Export logs writes a log file to your device. It leaves the device only if you attach it to a problem report yourself.</p>
+  <p>Programs you run inside Linux are separate software with their own behaviour. A browser, a mail client or a chat program in your Linux desktop talks to the servers you point it at, just as it would on any computer, and Kestrel does not see or store that traffic.</p>
+
+  <h2>What Google Play receives</h2>
+  <p>This applies to the <b>Kestrel build on Google Play only</b>. That build does not download its Linux systems, its Windows bundle or its app list from the developer. They arrive from Google Play as part of the app, through Google's Play Asset Delivery. To choose and deliver the right files, Google Play's download service receives your <b>device model</b> and the <b>app version</b>. This is not shared with anyone by Kestrel, it is sent over an encrypted connection, and it is used for one purpose: delivering the app's files. The developer does not receive it from Google.</p>
+  <p>What Google does with data it receives through Google Play is covered by <a href="https://policies.google.com/privacy">Google's privacy policy</a>. The builds that do not come from Google Play do not use this service.</p>
+
+  <h2>Permissions and what they are for</h2>
+  <p>Kestrel asks for the permissions below. None of them is used to collect data for the developer.</p>
+  <h3>Both builds</h3>
+  <dl>
+    <dt>Internet</dt><dd>To download a Linux system (see the next section), and so that Linux programs you run, such as a browser or the system's package manager, can reach the network.</dd>
+    <dt>Network state, wake lock</dt><dd>To know whether a download can run, and to keep a running Linux session, a backup or a system set-up from being cut off when the screen turns off.</dd>
+    <dt>Notifications</dt><dd>To show that Linux is running, and the progress of a backup, a restore or the creation of a system. Android requires a notification for the services that keep these running while you leave the app.</dd>
+    <dt>Foreground services</dt><dd>Keep a Linux session, a backup or restore, and the creation of a system alive while you use other apps.</dd>
+    <dt>Microphone</dt><dd>Off until you turn it on in Settings → Sound. Then Linux programs that record, such as a call or a recorder, can use it. Kestrel passes the sound to that program on your device and does not store or send it.</dd>
+    <dt>Local network</dt><dd>On Android 17 and later, so that Linux programs can reach devices on your own network, such as a home server or a printer. The desktop starts whatever you answer.</dd>
+    <dt>Files app</dt><dd>Not a permission prompt: your Linux home folder is offered in Android's Files app, so you and the apps you choose can open its files.</dd>
+  </dl>
+  <h3>Builds outside Google Play only</h3>
+  <p>The Google Play build does not have these.</p>
+  <dl>
+    <dt>Camera</dt><dd>So Linux programs can use the device's camera when it has one. The picture goes to that program on your device and is not stored or sent by Kestrel.</dd>
+    <dt>All files access</dt><dd>So Linux programs can open and save files in Downloads, Pictures and the other shared folders (shown as <code>~/Android</code>). Optional: Linux works without it.</dd>
+    <dt>Accessibility service</dt><dd>Optional, and only if you turn it on in Android's accessibility settings. It lets Kestrel pass keyboard shortcuts that Android would otherwise keep (such as Alt+Tab) to Linux while a Kestrel window is in front. It reads hardware key events only and cannot read window content.</dd>
+  </dl>
+
+  <h2>Which servers each build contacts</h2>
+  <h3>Kestrel on Google Play</h3>
+  <ul>
+    <li><b>Google Play</b>, which delivers the app and its Linux system, Windows bundle and app list (see "What Google Play receives").</li>
+    <li><b>The package servers of the distribution and of the software vendors</b>, only when you install or update Linux programs inside your system. The system's own package manager contacts them, as it would on any Debian computer, and they see what any such server sees.</li>
+  </ul>
+  <p>Kestrel on Google Play contacts no server of the developer.</p>
+  <h3>Builds outside Google Play (GitHub releases, Obtainium, F-Droid repository)</h3>
+  <ul>
+    <li><b>GitHub</b> (<code>github.com</code>), from the developer's public image releases, for the image index, the Linux system images, the Windows bundle, the app catalog, the Kestrel package repository and the graphics driver package. These are static files on GitHub's servers. The developer runs no server of its own, and GitHub sees the requests as it does for any download from its site.</li>
+    <li><b>The package servers of the distribution and of the software vendors</b>, as above.</li>
+  </ul>
+  <p>Downloaded images and the catalog are checked against a signature before use. Nothing about you is sent to GitHub beyond what any download from it involves.</p>
+  <p>This website is hosted on GitHub Pages. This page loads no scripts, fonts or images from other servers.</p>
+
+  <h2>Children</h2>
+  <p>Kestrel is made for general use and is not aimed at children. It collects no data from anyone.</p>
+
+  <h2>Changes to this page</h2>
+  <p>If Kestrel ever changes in a way that touches this policy, this page is updated first and the date above changes. The history of the page is public in the <a href="https://github.com/tuanpham-dev/kestrel">source repository</a>.</p>
+
+  <h2>Contact</h2>
+  <div class="contact">
+    <p>Questions about this policy or about your data: write to <span class="addr">tuanpham.developer@gmail.com</span>.</p>
+    <p>Problems and questions about the app: <a href="https://github.com/tuanpham-dev/kestrel/issues">the issue tracker</a>. Do not put private data in a public issue.</p>
+  </div>
+</div>
+</main>
+
+<footer>
+  <div class="wrap" style="max-width:1240px">
+    <a href="index.html">Kestrel</a> is free software under GPL-3.0-or-later.
+    <a href="https://github.com/tuanpham-dev/kestrel">Source</a>
+  </div>
+</footer>
+</body>
+</html>

@@ -247,6 +247,11 @@ bundle_vals() { # ID
     case $B_URL in
         # (this computer, as a test catalog names it through adb reverse: the catalog's sha256 is checked all the same)
         https://?*|http://127.0.0.1:*|http://127.0.0.1/*) ;;
+        # (the Google Play variant's tools carry the marker share/play: its bundle comes with the app as a pack of that name)
+        pack:?*) case ${B_URL#pack:} in *[!A-Za-z0-9_]*) bundle_fail "$1: bundle-url '$B_URL' is not a pack name" ;; esac
+            [ -f "$here/../share/play" ] || bundle_fail "$1: bundle-url must start with https://"
+            # (only the app's Windows pack: the app hands that one over)
+            [ "${B_URL#pack:}" = windows ] || bundle_fail "$1: bundle-url '$B_URL' is not a pack the app has" ;;
         file:///*) [ -n "$TEST" ] || bundle_fail "$1: bundle-url must start with https://" ;;
         *) bundle_fail "$1: bundle-url must start with https://" ;;
     esac
@@ -905,6 +910,46 @@ bundle_download() { # URL PART HAVE
     elif command -v curl >/dev/null 2>&1; then curl -fsS -C - --connect-timeout 20 --speed-limit 1024 --speed-time 30 -o "$2" "$1"
     else echo "kestrel-app: neither wget nor curl is installed" >&2; return 1; fi
 }
+# The pack NAME from the app: asks on the to-host pipe and follows /run/kestrel/packs/NAME.status (progress DONE TOTAL, waiting TEXT,
+# needs-foreground, error TEXT, ready FILE). The part file ($bf_part) is made as long as the pack's bytes so far, which is what the
+# installer measures a download by; at "ready" it is replaced by the file, checked against the catalog (size and sha256: done
+# by the caller). The folder is read-only here: when the file is copied (or the wait ended) the app is told on the to-host pipe
+# (packdone) and empties it. The wait ends when the status does not change for KESTREL_APP_IDLE seconds.
+bundle_pack_get() { # NAME (bf_part, B_FILE, B_SIZE, B_SHA are set)
+    pk_send() { # LINE: one line to the app
+        if command -v timeout >/dev/null 2>&1; then timeout 5 sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$R/run/kestrel/to-host"
+        else printf '%s\n' "$1" > "$R/run/kestrel/to-host"; fi
+    }
+    pk_fail() { rm -f "$bf_part"; pk_send "$(printf 'packdone\t%s' "$pk_name")" || true; bundle_say "$@"; } # nothing partly handed over is kept
+    pk_name=$1 pk_dir=$R/run/kestrel/packs pk_st=$R/run/kestrel/packs/$1.status
+    rm -f "$bf_part"; : > "$bf_part"
+    pk_send "$(printf 'pack\t%s' "$1")" || pk_fail "The app did not take the request for the bundle."
+    pk_last= pk_idle=0 pk_max=${KESTREL_APP_IDLE:-600}
+    while :; do
+        pk_now=$(cat "$pk_st" 2>/dev/null || true)
+        if [ "$pk_now" != "$pk_last" ]; then pk_last=$pk_now; pk_idle=0; else pk_idle=$((pk_idle + 1)); fi
+        case $pk_now in
+            "progress "*)
+                pk_n=${pk_now#progress }; pk_d=${pk_n%% *}
+                case $pk_d in ''|*[!0-9]*) ;; *) [ "$pk_d" -le "$B_SIZE" ] && truncate -s "$pk_d" "$bf_part" 2>/dev/null || true ;; esac ;;
+            "waiting "*) [ "$pk_idle" != 0 ] || klog "$1: ${pk_now#waiting }" ;;
+            needs-foreground) [ "$pk_idle" != 0 ] || { klog "$1: the app is behind: Open Kestrel to continue"; echo "Open Kestrel to continue" >&2; } ;;
+            "error "*) pk_fail "${pk_now#error }" ;;
+            "ready "*)
+                pk_f=${pk_now#ready }
+                [ "$pk_f" = "$B_FILE" ] || pk_fail "The app handed over another file than Kestrel's list names."
+                pk_src=$pk_dir/$pk_f
+                # never through a link or into anything but a plain file
+                [ -f "$pk_src" ] && [ ! -L "$pk_src" ] || pk_fail "The bundle was not handed over."
+                cp -- "$pk_src" "$bf_part" || { pk_fail "The bundle could not be copied."; }
+                pk_send "$(printf 'packdone\t%s' "$pk_name")" || true
+                klog "$1: the pack came from the app"
+                return 0 ;;
+        esac
+        [ "$pk_idle" -lt $((pk_max * 2)) ] || pk_fail "The app did not hand over the bundle in time."
+        sleep 0.5
+    done
+}
 bundle_fetch() { # ID
     bundle_vals "$1"
     mkdir -p "$R$BCACHE/$1"
@@ -922,7 +967,10 @@ bundle_fetch() { # ID
     bf_have=0
     [ ! -f "$bf_part" ] || bf_have=$(size_of "$bf_part")
     if [ "$bf_have" -gt "$B_SIZE" ]; then rm -f "$bf_part"; bf_have=0; fi
-    if [ "$bf_have" -lt "$B_SIZE" ]; then
+    if [ "$bf_have" -lt "$B_SIZE" ] && [ "${B_URL#pack:}" != "$B_URL" ]; then
+        # the app's pack (Google Play variant): it comes whole, its progress shows as the size of the part file
+        bundle_pack_get "${B_URL#pack:}"
+    elif [ "$bf_have" -lt "$B_SIZE" ]; then
         klog "$1: downloading $B_URL/$B_FILE (from byte $bf_have)"
         if ! bundle_download "$B_URL/$B_FILE" "$bf_part" "$bf_have"; then
             # a resumed download that failed without a byte more (a server that ignores the range: wget and curl then refuse to

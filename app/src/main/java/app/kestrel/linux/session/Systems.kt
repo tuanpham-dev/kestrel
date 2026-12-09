@@ -73,6 +73,8 @@ data class Creating(
     val passwordSet: Boolean = false,
     /** The app set chosen in the wizard, `minimal` or `full`. */
     val apps: String = "minimal",
+    /** The image's signed manifest says its desktop and apps are in it (the Play images): Finish install has nothing to do. */
+    val complete: Boolean = false,
 )
 
 /** The values the app kept for all systems before systems had their own (migration). */
@@ -380,7 +382,7 @@ class Systems(private val files: File, private val isSystem: (File) -> Boolean =
             "create" to i.create?.let { c -> linkedMapOf<String, Any?>(
                 "stage" to c.stage, "done" to c.done, "total" to c.total, "base" to c.base, "entry" to c.entry,
                 "desktop" to c.desktop, "shell" to c.shell, "apps" to c.apps, "root" to c.root, "user" to c.user,
-                "setupDone" to c.setupDone, "passwordSet" to c.passwordSet, "error" to c.error,
+                "setupDone" to c.setupDone, "passwordSet" to c.passwordSet, "error" to c.error, "complete" to c.complete,
             ) },
         )
 
@@ -406,7 +408,7 @@ class Systems(private val files: File, private val isSystem: (File) -> Boolean =
                 create = c?.let { Creating(
                     stage = s(it, "stage"), done = n(it, "done"), total = n(it, "total"), base = s(it, "base"), entry = s(it, "entry"),
                     desktop = s(it, "desktop", "xfce"), shell = b(it, "shell", false), apps = s(it, "apps", "minimal").let { a -> if (a == "full") a else "minimal" }, root = b(it, "root", false), user = s(it, "user"),
-                    setupDone = b(it, "setupDone", false), passwordSet = b(it, "passwordSet", false), error = it["error"] as? String,
+                    setupDone = b(it, "setupDone", false), passwordSet = b(it, "passwordSet", false), error = it["error"] as? String, complete = b(it, "complete", false),
                 ) },
             )
         }
