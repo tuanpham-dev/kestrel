@@ -67,6 +67,12 @@ replaces nothing. To move a system between the two apps: in the app that holds i
 the archive; the system appears on Home as a new one. See the [privacy page](docs/privacy.html) for what each build
 contacts.
 
+**Help test Kestrel for Google Play.** Google asks for at least 12 testers over 14 days before the app can be released
+to everyone. Join the [Kestrel testers group](https://groups.google.com/g/kestrel-testers), then open
+<https://play.google.com/apps/testing/app.kestrel.linux.play> with the same Google account, tap "Become a tester" and
+install it from Google Play (it installs next to this app). Please stay opted in for at least 14 days, and report
+problems on the [issue tracker](https://github.com/tuanpham-dev/kestrel/issues) with the label `play`.
+
 **Android's process limit.** Android stops an app whose background processes exceed a limit, which a Linux desktop
 does. The app tells you what to do for the version it runs on, at the first start of a desktop and again in
 Settings → About → Android process limit:
