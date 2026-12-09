@@ -1,6 +1,7 @@
 package app.kestrel.linux.ui.settings
 
 import android.content.Intent
+import android.net.Uri
 import android.widget.LinearLayout
 import android.widget.Toast
 import app.kestrel.linux.BuildConfig
@@ -12,7 +13,7 @@ import java.io.File
 import kotlin.concurrent.thread
 
 /**
- * Settings → About: the version, the log export, the open-source licences, and the developer image source, which stays
+ * Settings → About: the version, the log export, the privacy policy link, the open-source licences, and the developer image source, which stays
  * hidden until the version row is tapped seven times. No other screen shows the address.
  */
 class AboutPage(c: SettingsCtx) : Page(c) {
@@ -60,6 +61,9 @@ class AboutPage(c: SettingsCtx) : Page(c) {
         c.ui.button(about, "Android process limit", Warnings.aboutSubtitle(c.host)) {
             Warnings.processLimitSheet(c.host).show()
         }
+        c.ui.button(about, "Privacy policy", "Opens the policy in the browser") {
+            try { c.host.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_URL))) } catch (e: Exception) {}
+        }
         c.ui.button(about, "Open-source licences", "Kestrel is free software (GPL-3.0-or-later)") { c.open("licenses") }
 
         // the developer image source: the address the wizard lists images from (the Google Play variant has no image source)
@@ -84,5 +88,9 @@ class AboutPage(c: SettingsCtx) : Page(c) {
             }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(c.dp(4), c.dp(10), 0, 0) })
         }
         c.ui.page.addView(dev)
+    }
+
+    private companion object {
+        const val PRIVACY_URL = "https://tuanpham-dev.github.io/kestrel/privacy.html"
     }
 }
