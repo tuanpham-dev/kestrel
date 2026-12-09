@@ -3,6 +3,21 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
+## 0.2.2 — 2026-12-09
+
+### Added
+- **Kestrel on Google Play** (closed test): a separate app, `app.kestrel.linux.play`, with Debian (XFCE, KDE Plasma or
+  GNOME) and Windows programs, its systems and Windows support delivered by Google Play. It installs next to this app.
+  See the website for how to join the test.
+- Settings → About has a link to the privacy policy.
+
+### Fixed
+- Tapping a browser's address bar (Firefox, Chromium) on XFCE no longer lifts the desktop past the field when the
+  keyboard opens; the field you tapped stays in view until the browser says where its cursor is.
+- In trackpad mode the keyboard lift follows the pointer, not where the finger landed.
+- A Linux system restored from a backup can be backed up again (the restore no longer leaves hard-link records pointing
+  at a temporary folder); systems restored earlier are repaired when they start.
+
 ## 0.2.1 — 2026-12-08
 
 ### Changed

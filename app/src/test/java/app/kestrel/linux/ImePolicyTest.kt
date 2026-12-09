@@ -73,4 +73,17 @@ class ImePolicyTest {
         assertFalse(ImePolicy.caretFromPress(null))
         assertFalse(ImePolicy.caretFromPress(-5))
     }
+
+    @Test fun aTrackpadFingersPressIsNoCaretAsItClicksWhereThePointerIs() {
+        assertTrue(ImePolicy.caretFromPress(100, trackpadFinger = false))
+        assertFalse(ImePolicy.caretFromPress(100, trackpadFinger = true))
+        assertFalse(ImePolicy.caretFromPress(null, trackpadFinger = true))
+    }
+
+    @Test fun aBrowsersEmptyCaretLeavesThePressStandingIn() {
+        assertTrue(ImePolicy.caretReported(32))
+        assertTrue(ImePolicy.caretReported(1))
+        assertFalse(ImePolicy.caretReported(0))
+        assertFalse(ImePolicy.caretReported(-1))
+    }
 }

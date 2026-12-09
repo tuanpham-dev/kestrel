@@ -80,8 +80,8 @@ android {
         targetSdk = 37
         // both editions are built from this one tree, so they always share the version code (and name); the Play variant
         // counts its uploads on its own
-        versionCode = if (play) playVersionCode else 4
-        versionName = "0.2.1"
+        versionCode = if (play) playVersionCode else 5
+        versionName = "0.2.2"
         // the foreground service types of SessionService: the camera one only where the camera feature is
         manifestPlaceholders["sessionFgsTypes"] = if (play) "specialUse|microphone" else "specialUse|microphone|camera"
         buildConfigField("boolean", "PLAY", play.toString())

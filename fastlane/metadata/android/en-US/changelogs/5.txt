@@ -1,0 +1,1 @@
+A link to the privacy policy in Settings, About. Fixes: tapping a browser's address bar on XFCE no longer lifts the desktop past it; in trackpad mode the keyboard lift follows the pointer; a restored Linux system can be backed up again.

@@ -158,7 +158,9 @@ object ImeBridge {
                     // a nested KDE's caret (no text-input of Kestrel's own is active; kestrel-im's panel told it): kept like an X11 spot
                     if (!active) { x11Spot = cursorRect; nestedSpot = cursorRect }
                     connection?.cursorChanged()
-                    (viewFor(r) as? KestrelView)?.keepVisible(cursorRect)
+                    val v = viewFor(r) as? KestrelView
+                    // a caret with no height says nothing of where the field is: the press standing in for it stays
+                    if (v != null && (ImePolicy.caretReported(d) || !v.keepsCaret())) v.keepVisible(cursorRect)
                 }
             }
         }
@@ -181,6 +183,10 @@ object ImeBridge {
         lastPreedit = null; echoes.reset(); haveSurrounding = false
         old?.let { imm(ctx).restartInput(it); (it as? KestrelView)?.keepVisible(null) }
         val v = viewFor(r) ?: return
+        // a browser's field (Firefox's address bar says where its caret is after the first letter, Chromium's not at all)
+        // is lifted for the press that focused it until it tells: lifting by the whole keyboard's height for an unknown
+        // caret took a field at the top off the screen
+        if (tapped) (v as? KestrelView)?.let { k -> k.pressSpot()?.let { k.keepVisible(it) } }
         v.requestFocus()
         // the PC keyboard is chosen: Android's keyboard stays away; the field is tracked for the cursor, the PC keyboard opens
         if (pc()) {
@@ -999,6 +1005,7 @@ class KestrelView(ctx: Context, private val root: Int) : SurfaceView(ctx) {
     private var pressX = 0f
     private var pressY = 0f
     private var pressTime = -1L
+    private var pressFinger = false
 
     /**
      * The last press in this window as a caret (a text line around it, this window's pixels) when it is recent enough to
@@ -1006,14 +1013,19 @@ class KestrelView(ctx: Context, private val root: Int) : SurfaceView(ctx) {
      */
     fun pressSpot(): android.graphics.RectF? {
         val age = if (pressTime < 0) null else android.os.SystemClock.uptimeMillis() - pressTime
-        if (!ImePolicy.caretFromPress(age)) return null
+        val trackpad = pressFinger && context.getSharedPreferences("desktop", Context.MODE_PRIVATE)
+            .getString(app.kestrel.linux.desktop.QuickActions.PREF_TOUCH, "direct") == "trackpad"
+        if (!ImePolicy.caretFromPress(age, trackpad)) return null
         val half = 12 * resources.displayMetrics.density
         return android.graphics.RectF(pressX, pressY - half, pressX + 2, pressY + half)
     }
 
     private fun dispatchTouch(e: android.view.MotionEvent): Boolean {
         val a = e.actionMasked
-        if (a == android.view.MotionEvent.ACTION_DOWN) { pressX = e.x; pressY = e.y; pressTime = e.eventTime }
+        if (a == android.view.MotionEvent.ACTION_DOWN) {
+            pressX = e.x; pressY = e.y; pressTime = e.eventTime
+            pressFinger = e.getToolType(0) == android.view.MotionEvent.TOOL_TYPE_FINGER
+        }
         // a tap (one finger, lifted, not dropped) may bring the keyboard back for an X11 text area; a touch that grew
         // into a two- or three-finger gesture is none (Q1: a three-finger swipe down hid the keyboard, then its
         // first finger's landing opened it again)
@@ -1092,6 +1104,9 @@ class KestrelView(ctx: Context, private val root: Int) : SurfaceView(ctx) {
     private var caret: android.graphics.RectF? = null
 
     fun reslide() = keepVisible(caret)
+
+    /** A caret (or the press standing in for it) is kept in view. */
+    fun keepsCaret() = caret != null
 
     /** Where the picture stops being visible, in screen pixels: the window's bottom less the keyboard and the key row. */
     fun visibleBottomOnScreen(): Float {
@@ -1331,16 +1346,22 @@ object ImePolicy {
      */
     fun openForNestedField(frontApp: String?): Boolean = frontApp?.lowercase()?.endsWith(".exe") != true
 
-    /** A press this recent (ms) is what gave a nested field its focus. */
+    /** A press this recent (ms) is what gave a field its focus. */
     const val TAP_FOCUS_MS = 1500L
 
     /**
-     * Whether a nested desktop's newly focused field is placed at the press that focused it ([pressAgeMs] ago, null: none)
-     * until the desktop says where its caret is (KDE moves kestrel-im's panel there, GNOME Shell 50 tells it after the
-     * first edit). The caret of the field before may be anywhere: lifting for it lifted the new field out of view until
-     * the first letter brought its own caret.
+     * Whether a newly focused field is placed at the press that focused it ([pressAgeMs] ago, null: none) until its app
+     * or desktop says where its caret is: a nested desktop's (KDE moves kestrel-im's panel there, GNOME Shell 50 tells it
+     * after the first edit), and a browser's on Kestrel's own display (Firefox's empty address bar tells after the first
+     * letter, Chromium's never). Without it the lift went by the caret of the field before, or by the whole keyboard's
+     * height, and took a field at the top out of view. A finger in trackpad mode ([trackpadFinger]) clicks where the
+     * pointer is, not where it landed: no press stands in then.
      */
-    fun caretFromPress(pressAgeMs: Long?): Boolean = pressAgeMs != null && pressAgeMs in 0..TAP_FOCUS_MS
+    fun caretFromPress(pressAgeMs: Long?, trackpadFinger: Boolean = false): Boolean =
+        !trackpadFinger && pressAgeMs != null && pressAgeMs in 0..TAP_FOCUS_MS
+
+    /** A field's reported caret of height [heightPx] says where the field is (an empty one does not). */
+    fun caretReported(heightPx: Int): Boolean = heightPx > 0
 
     /** The PC keyboard opens by itself for a field the pop-up asked for, never while a hardware keyboard is in use. */
     fun openOnFieldPc(auto: Boolean, hardwareKeyboard: Boolean, tapped: Boolean = true): Boolean = auto && tapped && !hardwareKeyboard
