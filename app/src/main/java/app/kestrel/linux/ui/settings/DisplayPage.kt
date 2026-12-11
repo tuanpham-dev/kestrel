@@ -67,11 +67,35 @@ class DisplayPage(c: SettingsCtx) : Page(c) {
         }
 
         val graphics = c.ui.section("Graphics")
+        val hasAdreno = java.io.File("/dev/kgsl-3d0").exists()
+        lateinit var flatpakRow: android.view.ViewGroup
+        lateinit var flatpakSwitch: android.widget.Switch
+        lateinit var flatpakSummary: android.widget.TextView
+        fun applyFlatpakRow(gpuSetting: Boolean) {
+            val st = FlatpakGpuRow.state(gpuSetting, hasAdreno)
+            flatpakRow.isEnabled = st.enabled
+            flatpakRow.isClickable = st.enabled
+            flatpakRow.isFocusable = st.enabled
+            flatpakSwitch.isEnabled = st.enabled
+            flatpakRow.alpha = if (st.enabled) 1f else 0.5f
+            flatpakSummary.text = st.summary
+            flatpakRow.contentDescription = "GPU for Flatpak apps. " + st.summary
+        }
         c.ui.switch(graphics, "GPU rendering", "Off: software rendering, for troubleshooting. Applies the next time Linux starts", c.info()?.gpu ?: true) { on ->
             if (c.isActive) c.prefs.edit().putBoolean("gpu", on).apply()
             c.setSystem { it.copy(gpu = on) }
+            applyFlatpakRow(on)
             restart.show("GPU rendering ${if (on) "on" else "off"} applies after Restart Linux.")
         }
+        flatpakSwitch = c.ui.switch(graphics, "GPU for Flatpak apps",
+            FlatpakGpuRow.state(c.info()?.gpu ?: true, hasAdreno).summary, c.info()?.flatpakGpu ?: true) { on ->
+            c.setSystem { it.copy(flatpakGpu = on) }
+            if (c.isRunning) app.kestrel.linux.session.SessionMode.writeFlatpakGpu(c.paths.run, on)
+        }
+        flatpakRow = flatpakSwitch.parent as android.view.ViewGroup
+        flatpakSummary = flatpakRow.findViewWithTag<android.widget.TextView>("kit-summary")
+            ?: (flatpakRow.getChildAt(0) as android.view.ViewGroup).getChildAt(1) as android.widget.TextView
+        applyFlatpakRow(c.info()?.gpu ?: true)
         c.ui.page.addView(restart.view)
     }
 }

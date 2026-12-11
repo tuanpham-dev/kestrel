@@ -47,6 +47,13 @@ desktop in an Android window, and a Mesa build that uses the device's Adreno GPU
 - Not tested yet: Samsung DeX, hardware touchpads on Android 12, and Android 12L and 13 (their instructions below
   come from Android's documentation, not from a device).
 
+**Flatpak apps** draw on the GPU and decode video in hardware, like apps from the system's own packages, on the
+freedesktop.org runtimes 22.08, 23.08, 24.08, 25.08 and 26.08; nothing is downloaded for it. Settings → Display →
+Graphics has a "GPU for Flatpak apps" switch (on by default) for troubleshooting. One app can opt back to software
+drawing and decoding, and back again, with
+`flatpak override --user --env=KESTREL_FLATPAK_GPU=0 APP_ID` and
+`flatpak override --user --unset-env=KESTREL_FLATPAK_GPU APP_ID`.
+
 ## Install
 
 1. Download the APK from the [Releases](https://github.com/tuanpham-dev/kestrel/releases) page of this repository
@@ -96,7 +103,8 @@ later in Android's settings for Kestrel. Earlier Android versions do not ask.
 ## Build from source
 
 The build runs on an x86-64 Linux computer (tested on Debian 13). It downloads its third-party sources and the
-prebuilt Mesa package at pinned versions and checks each against a pinned hash.
+prebuilt Mesa packages (the current build and a compat build for older Flatpak runtimes) at pinned versions and
+checks each against a pinned hash.
 
 ### Tools
 
@@ -171,10 +179,18 @@ mesa/build-in-root.sh        # runs mesa/build-deb.sh inside that root through q
 cd app && KESTREL_MESA_LOCAL=1 gradle assembleDebug
 ```
 
-`KESTREL_MESA_LOCAL=1` lets the build take your own package from `build/out/` even though its hash differs from
+The compat build (for the Flatpak runtimes 22.08 and 23.08, built against a glibc 2.35 baseline) is a second flavor
+of the same scripts, from the same Mesa release and patches:
+
+```sh
+tools/make-builder.sh --compat        # build/mesa-compat-builder-arm64.tar.zst: an arm64 Ubuntu 22.04 build root
+KESTREL_MESA_FLAVOR=compat mesa/build-in-root.sh   # the package lands in build/out/ as kestrel-mesa-compat_<version>_arm64.deb
+```
+
+`KESTREL_MESA_LOCAL=1` lets the build take your own packages from `build/out/` even though their hashes differ from
 `mesa/package.lock`. The Mesa version and its source checksum are in `mesa/version.sh`, Kestrel's patches in
-`mesa/patches/`; `mesa/rebase.sh` moves the patches to a newer Mesa release. A new published package is uploaded
-with `tools/publish-mesa.sh`, and `mesa/package.lock` is then updated to its name and sha256.
+`mesa/patches/`; `mesa/rebase.sh` moves the patches to a newer Mesa release. New published packages are uploaded
+with `tools/publish-mesa.sh` (it uploads both), and `mesa/package.lock` is then updated to their names and sha256s.
 
 ### Windows apps
 
@@ -207,6 +223,7 @@ and 7-Zip File Manager were opened). Lift the limit as described under Install.
 (cd app && gradle testDebugUnitTest)   # the app's unit tests
 (cd compositor && cargo test)          # the compositor's tests (headless; after app/build-native.sh)
 tools/test-catalog.sh                  # the app catalog: format, repositories and install steps in a fake root
+tools/test-bwrap-gpu.sh                # the Flatpak launcher's GPU decisions (fake runtimes, no device)
 ```
 
 Scripts that drive a device (`tools/test-*.sh`, `tools/touch-inject.sh` and others) need `ANDROID_SERIAL` set to the

@@ -104,7 +104,7 @@ class Kit(val a: Activity, val t: Theme.Tokens) {
     fun titled(title: CharSequence, summary: CharSequence?): LinearLayout = LinearLayout(a).apply {
         orientation = LinearLayout.VERTICAL
         addView(text(title, 16f, t.text))
-        if (summary != null) addView(text(summary, 13f, t.muted).apply { setLineSpacing(0f, 1.1f) }, lp(-2, -2, 3))
+        if (summary != null) addView(text(summary, 13f, t.muted).apply { tag = "kit-summary"; setLineSpacing(0f, 1.1f) }, lp(-2, -2, 3))
     }
 
     // ---- buttons

@@ -4,3 +4,8 @@
 MESA_DEB=kestrel-mesa_26.2.7-k2_arm64.deb
 MESA_DEB_SHA256=3a06f5960554d854bb5ec1362465779cdd505ee6eb091bc6f3be0b83b8848313
 MESA_DEB_URLS="https://github.com/tuanpham-dev/kestrel-images/releases/download/mesa/$MESA_DEB https://github.com/tuanpham-dev/kestrel-images/releases/download/apt/$MESA_DEB"
+# The compat build (mesa/build-in-root.sh with KESTREL_MESA_FLAVOR=compat): same Mesa release and patches
+# against a glibc 2.35 baseline, for Flatpak runtimes 22.08/23.08. Same mesa release, no apt fallback.
+MESA_COMPAT_DEB=kestrel-mesa-compat_26.2.7-k2_arm64.deb
+MESA_COMPAT_DEB_SHA256=95f2ffe429e5eb37306344539819ce703874a931cc383bb6c4e92aaa7c782f58
+MESA_COMPAT_DEB_URLS="https://github.com/tuanpham-dev/kestrel-images/releases/download/mesa/$MESA_COMPAT_DEB"

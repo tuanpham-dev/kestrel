@@ -189,6 +189,11 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         if (log.exists()) log.renameTo(File(paths.logs, "session.log.1"))
         gpuEnabled = wantGpu && File("/dev/kgsl-3d0").exists()
         if (!gpuEnabled) Log.w(TAG, "GPU off (setting: $wantGpu): software rendering")
+        // the Flatpak launcher's per-start state (files/run is the guests' /run/kestrel); the switch
+        // value is read fresh here so a tap during the prepare joins above is not overwritten stale
+        val fgNow = Systems(paths.files).get(paths.system)?.flatpakGpu ?: true
+        if (!SessionMode.writeStart(paths.run, gpuEnabled, root, runRoot.path)) Log.w(TAG, "session-mode not written")
+        if (!SessionMode.writeFlatpakGpu(paths.run, fgNow)) Log.w(TAG, "flatpak-gpu not written")
         moveAptSource(runRoot)
         dropKestrelSource(runRoot)
         repairLinkRecords(runRoot)

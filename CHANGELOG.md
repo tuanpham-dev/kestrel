@@ -3,6 +3,19 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
+## Unreleased
+
+### Added
+- **GPU and hardware video for Flatpak apps.** Flatpak apps now draw on the Adreno GPU and decode video in
+  hardware, like apps from the system's own packages, on the freedesktop.org runtimes 22.08, 23.08, 24.08, 25.08
+  and 26.08. Settings → Display → Graphics has a "GPU for Flatpak apps" switch (on by default); one app can opt
+  out with `flatpak override --user --env=KESTREL_FLATPAK_GPU=0 APP_ID` (undo with
+  `flatpak override --user --unset-env=KESTREL_FLATPAK_GPU APP_ID`).
+
+### Changed
+- GNOME Software's packaging order is no longer set by Kestrel. Where Kestrel had set it and the value is still
+  exactly the list Kestrel wrote, it is reset to GNOME Software's default once.
+
 ## 0.2.2 — 2026-12-09
 
 ### Added

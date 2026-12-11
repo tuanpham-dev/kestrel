@@ -160,6 +160,28 @@ class SystemsTest {
         assertEquals(false, s.load(id)!!.touchFriendly)
     }
 
+    @Test fun flatpakGpuDefaultsOnAndRoundTrips() {
+        val s = systems()
+        val id = s.newId()
+        val info = SystemInfo(id, "F")
+        assertEquals(true, info.flatpakGpu)
+        s.save(info); assertEquals(true, s.load(id)!!.flatpakGpu)
+        s.save(info.copy(flatpakGpu = false)); assertEquals(false, s.load(id)!!.flatpakGpu)
+    }
+
+    @Test fun flatpakGpuMissingFromMetadataReadsOn() {
+        val s = systems()
+        val id = s.newId()
+        val f = s.metaFile(id)
+        f.parentFile!!.mkdirs()
+        // metadata written before the key existed
+        f.writeText("""{"v":1,"id":"$id","name":"Old","distro":"debian","version":"13","gpu":true}""")
+        assertEquals(true, s.load(id)!!.flatpakGpu)
+        // a wrong type reads as on too
+        f.writeText("""{"v":1,"id":"$id","name":"Old","flatpakGpu":"no"}""")
+        assertEquals(true, s.load(id)!!.flatpakGpu)
+    }
+
     @Test fun touchFriendlyOfACreatedSystemSurvivesTheCreation() {
         val s = systems()
         val id = s.newId()

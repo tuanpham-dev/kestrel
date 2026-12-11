@@ -278,23 +278,25 @@ print("unset" if Gio.Settings.new(sys.argv[1]).get_user_value(sys.argv[2]) is No
     fi
     return 0
 }
-# The system's own packages before Flatpak and Snap in GNOME Software (the source it picks on an app's page): Flatpak
-# apps get no GPU on Kestrel (their runtime's Mesa has no driver for it, kestrel-bwrap). Set once per user, only while
-# the person has no value of their own; the mark keeps a later change of theirs (also back to the default). GNOME
-# Software's schema not installed yet: tried again at the next start. Discover needs nothing: its default source is
+# Kestrel used to put the system's own packages before Flatpak in GNOME Software (the source it picks on an
+# app's page) because Flatpak apps got no GPU; Flatpak apps draw on the GPU now, so the preference is no
+# longer Kestrel's to set. For a user who still carries the mark of that one-time set and whose value is still
+# exactly the list Kestrel wrote, reset it to GNOME Software's default once; any other value is the person's
+# own and stays. Users Kestrel never touched are left alone. GNOME Software's schema not installed yet (or
+# its value cannot be read): tried again at the next start. Discover needs nothing: its default source is
 # already the system's (discoverrc [ResourcesModel] currentApplicationBackend=packagekit-backend).
-native_first() {
-    mark="${XDG_STATE_HOME:-$HOME/.local/state}/kestrel/native-first"
-    [ -e "$mark" ] && return 0
+native_first_reset() {
+    base="${XDG_STATE_HOME:-$HOME/.local/state}/kestrel"
+    [ -e "$base/native-first" ] || return 0
+    [ -e "$base/native-first-reset" ] && return 0
     command -v gsettings >/dev/null 2>&1 || return 0
     touch_has_key org.gnome.software packaging-format-preference || return 0
-    case $(touch_user_state org.gnome.software packaging-format-preference) in
-        unset) # 'deb' (Debian, Ubuntu) and 'rpm' (Fedora's "RPM": GNOME Software compares without case)
-            gsettings set org.gnome.software packaging-format-preference "['deb', 'rpm', 'flatpak', 'snap']" </dev/null 2>/dev/null || return 0 ;;
-        set) ;;          # the person's own value
-        *) return 0 ;;   # cannot be told: the next start tries again
-    esac
-    mkdir -p "${mark%/*}" && : > "$mark"
+    val=$(gsettings get org.gnome.software packaging-format-preference </dev/null 2>/dev/null) || return 0
+    [ -n "$val" ] || return 0
+    if [ "$val" = "['deb', 'rpm', 'flatpak', 'snap']" ]; then
+        gsettings reset org.gnome.software packaging-format-preference </dev/null 2>/dev/null || return 0
+    fi
+    mkdir -p "$base" && : > "$base/native-first-reset"
 }
 # State file, one line per key: "<schema> <key> unset|value <text>"; "# applied" after the first set (a
 # repeat of on sees a value that is not ours as the person's and leaves it: "<schema> <key> changed").
@@ -479,7 +481,7 @@ CURSOR_EOF
 )
 eval "$cursor_src"
 cursor_report
-native_first
+native_first_reset
 # the watcher does not keep the FIFO (3) open
 setsid sh -c "$cursor_src"'
 cursor_watch "$1"' sh $$ 3<&- &

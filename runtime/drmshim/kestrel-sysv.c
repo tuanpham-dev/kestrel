@@ -70,7 +70,14 @@ static int keyed(key_t key) {
     ssize_t n = readlink(k, t, sizeof t - 1);
     if (n <= 0) return -1;
     t[n] = 0;
-    int id = atoi(t + 3); // "id-N"
+    int id = 0; // "id-N": atoi by hand (atoi links __isoc23_strtol, glibc 2.38; this preload must load on 2.35)
+    {
+        const char *q = t + 3;
+        int neg = (*q == '-');
+        int v = 0, any = 0;
+        for (q += neg; *q >= '0' && *q <= '9'; q++) { v = v * 10 + (*q - '0'); any = 1; }
+        id = any ? (neg ? -v : v) : 0;
+    }
     char p[64];
     id_path(id, p, sizeof p);
     if (access(p, F_OK)) {

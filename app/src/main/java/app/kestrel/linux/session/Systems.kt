@@ -50,6 +50,8 @@ data class SystemInfo(
     val links: String = "android",
     /** Wide scrollbars and larger header-bar buttons in GTK apps: on for a created system, off for one from before. */
     val touchFriendly: Boolean = false,
+    /** Flatpak apps draw and decode video on the GPU (Settings → Display → Graphics): on by default, including for systems from before the switch existed. */
+    val flatpakGpu: Boolean = true,
 )
 
 /** A failed first-start install: the desktop, the sentence for the person, the MB reached (bytes). */
@@ -377,7 +379,7 @@ class Systems(private val files: File, private val isSystem: (File) -> Boolean =
             "v" to 1, "id" to i.id, "name" to i.name, "distro" to i.distro, "version" to i.version,
             "scale" to i.scale, "gpu" to i.gpu, "windows" to i.windows, "shell" to i.shell,
             "pendingDesktop" to i.pendingDesktop, "pendingShell" to i.pendingShell, "rootRefused" to i.rootRefused, "created" to i.created,
-            "apps" to i.apps, "keyboardMode" to i.keyboardMode, "links" to i.links, "touchFriendly" to i.touchFriendly,
+            "apps" to i.apps, "keyboardMode" to i.keyboardMode, "links" to i.links, "touchFriendly" to i.touchFriendly, "flatpakGpu" to i.flatpakGpu,
             "installFailure" to i.installFailure?.let { f -> linkedMapOf<String, Any?>("desktop" to f.desktop, "reason" to f.reason, "done" to f.done) },
             "create" to i.create?.let { c -> linkedMapOf<String, Any?>(
                 "stage" to c.stage, "done" to c.done, "total" to c.total, "base" to c.base, "entry" to c.entry,
@@ -404,6 +406,7 @@ class Systems(private val files: File, private val isSystem: (File) -> Boolean =
                 keyboardMode = s(m, "keyboardMode", "lift").let { k -> if (k == "zoom" || k == "resize") k else "lift" },
                 links = if (s(m, "links") == "linux") "linux" else "android",
                 touchFriendly = b(m, "touchFriendly", false),
+                flatpakGpu = b(m, "flatpakGpu", true),
                 installFailure = fail?.let { f -> s(f, "desktop").takeIf { it.isNotEmpty() }?.let { InstallFailure(it, s(f, "reason"), n(f, "done")) } },
                 create = c?.let { Creating(
                     stage = s(it, "stage"), done = n(it, "done"), total = n(it, "total"), base = s(it, "base"), entry = s(it, "entry"),

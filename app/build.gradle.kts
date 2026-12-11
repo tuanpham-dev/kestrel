@@ -246,6 +246,9 @@ val guestTools = tasks.register<Exec>("buildGuestTools") {
     inputs.files(root.resolve("guest/im/kestrel-im.c"), root.resolve("guest/xim/kestrel-xim.c"), root.resolve("guest/sysroot.lock"))
     inputs.files(root.resolve("tools/build-im.sh"), root.resolve("tools/build-xim.sh"), root.resolve("tools/guest-sysroot.sh"))
     inputs.files(root.resolve("runtime/out/kestrel-im"), root.resolve("runtime/out/kestrel-xim"))
+    // the Flatpak bundle's driver and root-mode trampoline, built by tools/build-va-bundle.sh and the runtime build
+    inputs.files(root.resolve("tools/build-va-bundle.sh"), root.resolve("guest/va-driver/kestrel_drv_video.c"), root.resolve("runtime/out/bundle/kestrel_drv_video.so"))
+    inputs.files(root.resolve("runtime/launcher/kestrel-bwrap-cap.c"), root.resolve("runtime/Makefile"), root.resolve("runtime/out/kestrel-bwrap-cap"))
     inputs.files(root.resolve("tools/build-guest-tools.sh"))
     // the Play variant's archive is written under its own build folder (the standard build's asset files are never touched)
     val guestAssets = if (play) root.resolve("app/build-play/generated/guest-assets") else root.resolve("app/src/main/assets")
@@ -278,8 +281,8 @@ val guestMesa = tasks.register<Exec>("buildGuestMesa") {
     environment("KESTREL_PLAY", if (play) "1" else "0")
     inputs.property("edition", full)
     inputs.property("play", play)
-    inputs.files(root.resolve("tools/build-guest-mesa.sh"), root.resolve("mesa/version.sh"), root.resolve("mesa/package.lock"))
-    inputs.files(fileTree(root.resolve("build/out")) { include("kestrel-mesa_*.deb") })
+    inputs.files(root.resolve("tools/build-guest-mesa.sh"), root.resolve("tools/flatpak-needs.py"), root.resolve("mesa/version.sh"), root.resolve("mesa/package.lock"))
+    inputs.files(fileTree(root.resolve("build/out")) { include("kestrel-mesa_*.deb", "kestrel-mesa-compat_*.deb") })
     outputs.files(root.resolve("app/src/main/assets/guest-mesa.tar.zst"), root.resolve("app/src/main/assets/guest-mesa.id"))
 }
 tasks.named("preBuild") { dependsOn(guestMesa) }

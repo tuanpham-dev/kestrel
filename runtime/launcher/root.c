@@ -45,6 +45,7 @@ static void usage(void);
 #include <ftw.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/capability.h>
 #include <linux/seccomp.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -359,6 +360,94 @@ static void time_zone(const char *rootfs, const char *run) {
     if (symlink(target, tmp) == 0) rename(tmp, lt);
 }
 
+// The Flatpak launcher's capped trampoline: copy libexec/kestrel-bwrap-cap from the tools
+// bundle onto the rootfs (bound suid, so file capabilities apply), cap it with
+// CAP_SYS_ADMIN|CAP_SYS_CHROOT, and verify the copy byte for byte against the bundle file
+// (which GuestBundle already verified against its manifest at unpack). Every failure removes
+// the capabilities and the copy, so no stale helper survives a failed install; starts then
+// fail at unshare as they did before the helper existed. Conversion does not preserve the
+// xattr, so this runs idempotently at every root session start; conversion back
+// (pass_to_app) removes the copy and its capabilities.
+static void install_bwrap_cap(const char *rootfs) {
+    char *src = fmt("%s/opt/kestrel/tools/libexec/kestrel-bwrap-cap", rootfs);
+    char *dir = fmt("%s/usr/local/libexec", rootfs);
+    char *dst = fmt("%s/kestrel-bwrap-cap", dir);
+    int in = -1, out = -1;
+    // refuse symlinked components inside the (guest-writable) rootfs: never write through a link
+    const char *comps[] = { "usr", "local", "libexec" };
+    char *p = strdup(rootfs);
+    for (size_t i = 0; i < 3; i++) {
+        char *np = fmt("%s/%s", p, comps[i]);
+        free(p);
+        p = np;
+        struct stat st;
+        if (lstat(p, &st) == 0 && S_ISLNK(st.st_mode)) { warn_("bwrap-cap: symlinked component"); free(p); goto fail; }
+    }
+    free(p);
+    in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (in < 0) { warn_("bwrap-cap: bundle helper"); goto fail; }
+    if (mkdirs(dir) < 0) { warn_("bwrap-cap: mkdir"); goto fail; }
+    // mkdirs creates 0700 components: the desktop user must traverse them to exec the helper
+    p = strdup(rootfs);
+    for (size_t i = 0; i < 3; i++) {
+        char *np = fmt("%s/%s", p, comps[i]);
+        free(p);
+        p = np;
+        if (chmod(p, 0755) < 0) { warn_("bwrap-cap: chmod"); free(p); goto fail; }
+    }
+    free(p);
+    char *tmp = fmt("%s/.kestrel-bwrap-cap.tmp.%d", dir, (int)getpid());
+    out = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+    if (out < 0) { warn_("bwrap-cap: temp"); goto fail; }
+    char buf[65536];
+    ssize_t n;
+    size_t off;
+    int bad = 0;
+    while (!bad && (n = read(in, buf, sizeof buf)) > 0) {
+        off = 0;
+        while (off < (size_t)n) {
+            ssize_t w = write(out, buf + off, (size_t)n - off);
+            if (w <= 0) { bad = 1; break; }
+            off += (size_t)w;
+        }
+    }
+    if (n < 0 || fchmod(out, 0755) < 0) bad = 1;
+    if (close(out) < 0) bad = 1;
+    out = -1;
+    if (!bad && rename(tmp, dst) < 0) bad = 1;
+    unlink(tmp);
+    if (bad) { warn_("bwrap-cap: copy"); goto fail; }
+    // security.capability, version 2 (permitted/inheritable pairs per word):
+    // effective+permitted CAP_SYS_ADMIN|CAP_SYS_CHROOT, nothing inheritable yet
+    struct { uint32_t magic_etc; struct { uint32_t permitted; uint32_t inheritable; } data[2]; } cap = {
+        0x02000001u, { { (1u << CAP_SYS_ADMIN) | (1u << CAP_SYS_CHROOT), 0 }, { 0, 0 } },
+    };
+    if (lsetxattr(dst, "security.capability", &cap, sizeof cap, 0) < 0) { warn_("bwrap-cap: setxattr"); goto fail; }
+    {
+        int cmp = open(dst, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (cmp < 0 || lseek(in, 0, SEEK_SET) < 0) bad = 1;
+        while (!bad && (n = read(in, buf, sizeof buf)) > 0) {
+            char b2[65536];
+            size_t got = 0;
+            while (got < (size_t)n) {
+                ssize_t r = read(cmp, b2 + got, (size_t)n - got);
+                if (r <= 0) { bad = 1; break; }
+                got += (size_t)r;
+            }
+            if (!bad && memcmp(buf, b2, (size_t)n)) bad = 1;
+        }
+        if (n < 0 || (!bad && read(cmp, buf, 1) != 0)) bad = 1;
+        close(cmp);
+    }
+    if (!bad) { close(in); return; }
+    fprintf(stderr, "kestrel-run (root): bwrap-cap: copy differs\n");
+fail:
+    lremovexattr(dst, "security.capability");
+    unlink(dst);
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+}
+
 static int root_stage(int argc, char **argv) {
     const char *rootfs = NULL, *state = NULL, *run = NULL, *dns = NULL, *workdir = NULL;
     const char *binds[64], *robinds[64]; int nbinds = 0, nro = 0, gpu = 0, i;
@@ -445,6 +534,7 @@ static int root_stage(int argc, char **argv) {
             umount2(t, MNT_DETACH);
         }
     }
+    install_bwrap_cap(rootfs);
     time_zone(rootfs, run);
     // the guest's host name
     char host[65] = "kestrel";
@@ -667,6 +757,9 @@ static int pass_drop(const char *path, const struct stat *st, int type, struct F
 static int pass_to_app(const char *path, const struct stat *st, int type, struct FTW *f) {
     (void)f;
     if (type == FTW_NS || type == FTW_DNR) { n_errors++; return 0; }
+    // the root-mode launcher trampoline (install_bwrap_cap) does not belong to trap mode: the
+    // capped copy goes away with root mode, and the xattr would otherwise survive conversion
+    if (!strcmp(path + conv_root_len, "/usr/local/libexec/kestrel-bwrap-cap")) { lremovexattr(path, "security.capability"); unlink(path); return 0; }
     if (drop_leftover(path, st)) return 0;
     if (!first_visit(st)) return 0;
     n_files++;
