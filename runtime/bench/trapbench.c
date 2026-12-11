@@ -20,7 +20,7 @@ static int cmp(const void *a, const void *b) { double x = *(double *)a, y = *(do
 
 // Cases 12 to 15 (always, in a tree the program makes under /tmp): files below symlinked folders.
 static const char *sl_dir = "/tmp/trapbench-links";
-static char sl_lnk[256], sl_self[256], sl_chain[256], sl_back[256], sl_deep[512];
+static char sl_flink[256], sl_lnk[256], sl_self[256], sl_chain[256], sl_back[256], sl_deep[512];
 static void make_links(void) {
     char p[256];
     mkdir(sl_dir, 0755);
@@ -40,6 +40,7 @@ static void make_links(void) {
         snprintf(sl_deep + n, sizeof sl_deep - n, "/64/f.svg");
     }
     snprintf(sl_back, sizeof sl_back, "%s/real/self/64/g.svg", sl_dir);  /* the file is a link too */
+    snprintf(sl_flink, sizeof sl_flink, "%s/real/64/g.svg", sl_dir);    /* the file is a link, its folder is not */
 }
 
 // Cases 8 to 11 (only when set): a file four folders deep in a -B binding and in a -W binding.
@@ -72,6 +73,7 @@ static double median_ns(int which) {
             case 15: close(openat(AT_FDCWD, sl_self, O_RDONLY)); break;
             case 17: fstatat(AT_FDCWD, sl_deep, &st, 0); break;
             case 16: fstatat(AT_FDCWD, sl_back, &st, 0); break;
+            case 18: close(openat(AT_FDCWD, sl_flink, O_RDONLY)); break;      /* a file link in a plain folder (libfoo.so.1) */
             }
         }
         r[i] = (now_ns() - t0) / BATCH;
@@ -105,10 +107,10 @@ int main(int argc, char **argv) {
     const char *names[] = {"getpid (untrapped)", "getuid (trap, no path)", "fstatat (trap, path)", "openat+close (trap, path)",
                            "fstatat deep path", "fstatat missing file", "fstatat via /lib symlink", "fstatat /proc binding",
                            "fstatat deep in -B", "openat+close deep in -B", "fstatat deep in -W", "openat+close deep in -W",
-                           "fstatat below symlinked dir", "fstatat below dir link to .", "fstatat below chained links", "openat+close below dir link", "fstatat below links, file link", "fstatat below 30 dir links"};
+                           "fstatat below symlinked dir", "fstatat below dir link to .", "fstatat below chained links", "openat+close below dir link", "fstatat below links, file link", "fstatat below 30 dir links", "openat+close of a file link"};
     make_links();
     const char *only = getenv("TRAPBENCH_ONLY"); /* e.g. "12 13 17": run those cases only (and not the spawn) */
-    for (int k = 0; k < 18; k++) {
+    for (int k = 0; k < 19; k++) {
         if (k >= 8 && k < 12 && !(deep_b && deep_w)) continue;
         if (only) { char tag[8]; snprintf(tag, sizeof tag, " %d ", k); char all[256]; snprintf(all, sizeof all, " %s ", only); if (!strstr(all, tag)) continue; }
         printf("%-28s %8.0f ns\n", names[k], median_ns(k));
