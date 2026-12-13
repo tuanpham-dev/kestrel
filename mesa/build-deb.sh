@@ -96,7 +96,7 @@ meson setup "$SRC/build" "$SRC" \
     --prefix="$PREFIX" --libdir="$LIBDIR" \
     --buildtype=release -Db_ndebug=true -Dstrip=true --wrap-mode=nofallback \
     -Dplatforms=x11,wayland \
-    -Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm,kgsl \
+    -Dvulkan-drivers=freedreno,virtio -Dfreedreno-kmds=msm,kgsl \
     -Dgallium-drivers=zink \
     -Dopengl=true -Dglx=dri -Degl=enabled -Dgles1=disabled -Dgles2=enabled \
     -Dglvnd=enabled -Dglvnd-vendor-name=kestrel \
@@ -119,6 +119,10 @@ if [ "$FLAVOR" = compat ]; then
     sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"$PREFIX/$LIBDIR/libvulkan_freedreno.so\"#" \
         "$ICD" > "$ICD.new"
     mv "$ICD.new" "$ICD"
+    ICD=$(ls "$STAGE$PREFIX"/share/vulkan/icd.d/virtio_icd.*.json)
+    sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"$PREFIX/$LIBDIR/libvulkan_virtio.so\"#" \
+        "$ICD" > "$ICD.new"
+    mv "$ICD.new" "$ICD"
     for f in "$STAGE$PREFIX"/share/glvnd/egl_vendor.d/*.json; do
         [ -e "$f" ] || continue
         sed "s#\"library_path\" *: *\"[^\"]*\"#\"library_path\" : \"$PREFIX/$LIBDIR/libEGL_kestrel.so.0\"#" \
@@ -131,6 +135,9 @@ else
     mkdir -p "$STAGE/usr/share/vulkan/icd.d" "$STAGE/usr/share/glvnd/egl_vendor.d" "$STAGE/etc/ld.so.conf.d"
     sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"$PREFIX/$LIBDIR/libvulkan_freedreno.so\"#" \
         "$ICD" > "$STAGE/usr/share/vulkan/icd.d/kestrel_icd.aarch64.json"
+    ICD=$(ls "$STAGE$PREFIX"/share/vulkan/icd.d/virtio_icd.*.json)
+    sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"$PREFIX/$LIBDIR/libvulkan_virtio.so\"#" \
+        "$ICD" > "$STAGE/usr/share/vulkan/icd.d/kestrel_virtio_icd.aarch64.json"
     for f in "$STAGE$PREFIX"/share/glvnd/egl_vendor.d/*.json; do
         [ -e "$f" ] || continue
         sed "s#\"library_path\" *: *\"[^\"]*\"#\"library_path\" : \"$PREFIX/$LIBDIR/libEGL_kestrel.so.0\"#" \

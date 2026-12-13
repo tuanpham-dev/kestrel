@@ -31,7 +31,7 @@ build() {
         --prefix=/opt/kestrel/mesa --libdir=lib \
         --buildtype=release -Db_ndebug=true --wrap-mode=nofallback \
         -Dplatforms=x11,wayland \
-        -Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm,kgsl \
+        -Dvulkan-drivers=freedreno,virtio -Dfreedreno-kmds=msm,kgsl \
         -Dgallium-drivers=zink \
         -Dopengl=true -Dglx=dri -Degl=enabled -Dgles1=disabled -Dgles2=enabled \
         -Dglvnd=enabled -Dglvnd-vendor-name=kestrel \
@@ -50,6 +50,8 @@ package() {
     install -d "$pkgdir/usr/share/vulkan/icd.d" "$pkgdir/usr/share/glvnd/egl_vendor.d"
     sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"$P/lib/libvulkan_freedreno.so\"#" \
         "$pkgdir$P"/share/vulkan/icd.d/freedreno_icd.*.json > "$pkgdir/usr/share/vulkan/icd.d/kestrel_icd.aarch64.json"
+    sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"$P/lib/libvulkan_virtio.so\"#" \
+        "$pkgdir$P"/share/vulkan/icd.d/virtio_icd.*.json > "$pkgdir/usr/share/vulkan/icd.d/kestrel_virtio_icd.aarch64.json"
     for f in "$pkgdir$P"/share/glvnd/egl_vendor.d/*.json; do
         [ -e "$f" ] || continue
         sed "s#\"library_path\" *: *\"[^\"]*\"#\"library_path\" : \"$P/lib/libEGL_kestrel.so.0\"#" \
