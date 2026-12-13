@@ -1,0 +1,64 @@
+venus: accept AHB external-memory export requests on the dma-buf path
+
+Series (b). The pinned render server tracks the host
+driver's VK_ANDROID_external_memory_android_hardware_buffer support
+and accepts export requests carrying the AHB handle type, carrying
+them over the existing dma-buf export allocation (export/free symmetry
+with the fd/dmabuf paths: same backing, same release path). Paired
+with mesa patch 0011, which makes the Linux guest vn driver advertise
+the extension and rewrite AHB export requests to the DMA_BUF renderer
+handle type.
+
+Residual gaps, honestly: the host does not wrap dmabuf exports into
+AHardwareBuffer handles (no gralloc-handle backing at this pin; the
+frame socket's AHB field stays dormant until a backing provides one),
+and importing a guest-produced AHardwareBuffer remains stubbed in the
+Linux guest (vn_android.h), as upstream.
+
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 3606340..8abe18f 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -584,7 +584,14 @@ vkr_fix_export_info(struct vkr_device *dev,
+    if (physical_dev->gbm_device)
+       return vkr_fix_alloc_info_with_gbm_import(dev, alloc_info, local_info);
+ 
+-   if ((export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
++   /* Kestrel: accept AHB export requests on the dma-buf path. A guest
++    * asking for VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
++    * gets a dma-buf-exportable allocation (the AHB handle itself is a
++    * userspace wrapper the guest/compositor side derives from the
++    * dmabuf; see the frame-socket notes in vkr_frame_socket.h). */
++   if ((export_info->handleTypes &
++        (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)) &&
+        physical_dev->is_dma_buf_fd_export_supported) {
+       local_info->export = (VkExportMemoryAllocateInfo){
+          .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 3ecfb75..f75286b 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -331,6 +331,9 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->KHR_external_memory_fd = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_dma_buf"))
+          physical_dev->EXT_external_memory_dma_buf = true;
++      else if (!strcmp(props->extensionName,
++                       "VK_ANDROID_external_memory_android_hardware_buffer"))
++         physical_dev->ANDROID_external_memory_android_hardware_buffer = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_external_fence_fd"))
+          physical_dev->KHR_external_fence_fd = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index ddd0fdf..6e6bc2a 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -23,6 +23,8 @@ struct vkr_physical_device {
+ 
+    bool KHR_external_memory_fd;
+    bool EXT_external_memory_dma_buf;
++   /* Kestrel: host driver advertises AHB external memory (see 0003 patch) */
++   bool ANDROID_external_memory_android_hardware_buffer;
+    bool KHR_portability_subset;
+ 
+    bool KHR_external_fence_fd;

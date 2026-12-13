@@ -1,0 +1,382 @@
+diff --git a/src/meson.build b/src/meson.build
+index 1cff73a..8c8659d 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -81,6 +81,7 @@ venus_sources = [
+    'venus/vkr_descriptor_set.c',
+    'venus/vkr_device.c',
+    'venus/vkr_device_memory.c',
++   'venus/vkr_frame_socket.c',
+    'venus/vkr_host_copy.c',
+    'venus/vkr_image.c',
+    'venus/vkr_instance.c',
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 1705241..3606340 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -20,6 +20,7 @@
+ #include "vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_frame_socket.h"
+ #include "vkr_physical_device.h"
+ 
+ /* Kestrel device-memory caps: sized to match the compositor
+@@ -1087,5 +1088,12 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       .vulkan_info = vulkan_info,
+    };
+ 
++   /* Kestrel frame socket: announce the dmabuf to the compositor.
++    * No-op unless KESTREL_FRAME_SOCKET is set. The venus protocol has
++    * no present command, so export is the hook point (see
++    * vkr_frame_socket.h). */
++   if (fd_type == VIRGL_RESOURCE_FD_DMABUF)
++      vkr_frame_socket_on_dmabuf_export(fd, blob_size, out_blob->ahb);
++
+    return true;
+ }
+diff --git a/src/venus/vkr_frame_socket.c b/src/venus/vkr_frame_socket.c
+new file mode 100644
+index 0000000..ecef6d6
+--- /dev/null
++++ b/src/venus/vkr_frame_socket.c
+@@ -0,0 +1,255 @@
++/*
++ * Copyright 2026 Kestrel contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Kestrel frame socket client (see vkr_frame_socket.h for the wire
++ * format). Runs in the venus render-server worker process.
++ */
++
++#include "vkr_frame_socket.h"
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifdef HAVE_DMABUF_H
++#include <linux/dma-buf.h>
++#endif
++
++#include "util/u_thread.h"
++#include "vkr_common.h"
++
++#define KESTREL_FRAME_CONNECT_MS 10000
++#define KESTREL_FRAME_RETRY_MS 100
++
++static once_flag frame_once = ONCE_FLAG_INIT;
++static mtx_t frame_mutex;
++static int frame_fd = -1;
++static atomic_uint_fast64_t frame_seq;
++static atomic_uint_fast64_t frame_reuse_count;
++
++typedef int (*kestrel_send_ahb_fn)(struct AHardwareBuffer *ahb, int fd);
++
++static void
++frame_init_once(void)
++{
++   mtx_init(&frame_mutex, mtx_plain);
++}
++
++static void
++frame_sleep_ms(int ms)
++{
++   struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L };
++   nanosleep(&ts, NULL);
++}
++
++/* Reader thread: reuse messages only (header-only). */
++static int
++frame_reader_main(void *data)
++{
++   (void)data;
++   for (;;) {
++      struct kestrel_frame_header hdr;
++      struct iovec iov = { .iov_base = &hdr, .iov_len = sizeof(hdr) };
++      char control[CMSG_SPACE(sizeof(int) * 2)];
++      struct msghdr msg = {
++         .msg_iov = &iov,
++         .msg_iovlen = 1,
++         .msg_control = control,
++         .msg_controllen = sizeof(control),
++      };
++      ssize_t n = recvmsg(frame_fd, &msg, 0);
++      if (n != (ssize_t)sizeof(hdr))
++         break;
++      /* close any fds a misbehaving peer attached */
++      for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
++           c = CMSG_NXTHDR(&msg, c)) {
++         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
++            const int nfds = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++            int *fds = (int *)CMSG_DATA(c);
++            for (int i = 0; i < nfds; i++)
++               close(fds[i]);
++         }
++      }
++      if (hdr.magic == KESTREL_FRAME_MAGIC &&
++          hdr.type == KESTREL_FRAME_TYPE_REUSE) {
++         atomic_fetch_add_explicit(&frame_reuse_count, 1, memory_order_relaxed);
++      }
++   }
++   return 0;
++}
++
++static void
++frame_connect_thread(void)
++{
++   const char *path = getenv("KESTREL_FRAME_SOCKET");
++   if (!path || !*path)
++      return;
++
++   struct sockaddr_un addr = { .sun_family = AF_UNIX };
++   if (strlen(path) >= sizeof(addr.sun_path)) {
++      vkr_log("frame socket path too long: %s", path);
++      return;
++   }
++   strcpy(addr.sun_path, path);
++
++   int fd = -1;
++   for (int waited = 0; waited < KESTREL_FRAME_CONNECT_MS;
++        waited += KESTREL_FRAME_RETRY_MS) {
++      fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++      if (fd < 0) {
++         vkr_log("frame socket: socket() failed (%s)", strerror(errno));
++         return;
++      }
++      if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
++         break;
++      close(fd);
++      fd = -1;
++      frame_sleep_ms(KESTREL_FRAME_RETRY_MS);
++   }
++   if (fd < 0) {
++      vkr_log("frame socket: connect to %s failed after %d ms (%s)", path,
++              KESTREL_FRAME_CONNECT_MS, strerror(errno));
++      return;
++   }
++
++   call_once(&frame_once, frame_init_once);
++   mtx_lock(&frame_mutex);
++   frame_fd = fd;
++   mtx_unlock(&frame_mutex);
++
++   thrd_t th;
++   if (thrd_create(&th, frame_reader_main, NULL) == thrd_success)
++      thrd_detach(th);
++   else
++      vkr_log("frame socket: reader thread create failed");
++}
++
++static void
++frame_start_once(void)
++{
++   static once_flag started = ONCE_FLAG_INIT;
++   call_once(&started, frame_connect_thread);
++}
++
++/* Export a sync_file fence for dmabuf_fd. On failure (ENOTTY is
++ * expected on kernels without dmabuf sync-file export for these
++ * buffers) returns a pre-signaled eventfd and clears *is_sync_file. */
++static int
++frame_export_fence(int dmabuf_fd, bool *is_sync_file)
++{
++   *is_sync_file = false;
++#ifdef HAVE_DMABUF_H
++   struct dma_buf_export_sync_file args = { .flags = 0, .fd = -1 };
++   if (ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &args) == 0 &&
++       args.fd >= 0) {
++      *is_sync_file = true;
++      return args.fd;
++   }
++#endif
++   int efd = eventfd(0, EFD_CLOEXEC);
++   if (efd >= 0) {
++      uint64_t v = 1;
++      if (write(efd, &v, sizeof(v)) != (ssize_t)sizeof(v)) {
++         close(efd);
++         return -1;
++      }
++   }
++   return efd;
++}
++
++static kestrel_send_ahb_fn frame_send_ahb_fn;
++static once_flag frame_dl_once = ONCE_FLAG_INIT;
++
++static void
++frame_resolve_send_ahb(void)
++{
++   void *h = dlopen("libnativewindow.so", RTLD_NOW | RTLD_GLOBAL);
++   if (!h)
++      return;
++   frame_send_ahb_fn =
++      (kestrel_send_ahb_fn)dlsym(h, "AHardwareBuffer_sendHandleToUnixSocket");
++}
++
++static kestrel_send_ahb_fn
++frame_get_send_ahb(void)
++{
++   call_once(&frame_dl_once, frame_resolve_send_ahb);
++   return frame_send_ahb_fn;
++}
++
++void
++vkr_frame_socket_on_dmabuf_export(int dmabuf_fd, uint64_t size,
++                                  struct AHardwareBuffer *ahb)
++{
++   frame_start_once();
++
++   call_once(&frame_once, frame_init_once);
++   mtx_lock(&frame_mutex);
++   const int fd = frame_fd;
++   mtx_unlock(&frame_mutex);
++   if (fd < 0)
++      return;
++
++   bool is_sync_file = false;
++   int fence_fd = frame_export_fence(dmabuf_fd, &is_sync_file);
++   if (fence_fd < 0) {
++      vkr_log("frame socket: fence export failed (%s)", strerror(errno));
++      return;
++   }
++
++   /* At this pin venus memories never carry an AHB (out_blob.ahb is
++    * NULL on this path); the sendHandle call below is for a future
++    * AHB-backed export and stays dormant until then. */
++   kestrel_send_ahb_fn send_ahb = ahb ? frame_get_send_ahb() : NULL;
++   const bool has_ahb = send_ahb != NULL;
++
++   struct kestrel_frame_header hdr = {
++      .magic = KESTREL_FRAME_MAGIC,
++      .version = KESTREL_FRAME_VERSION,
++      .type = KESTREL_FRAME_TYPE_FRAME,
++      .flags = 0,
++      .tag = atomic_fetch_add_explicit(&frame_seq, 1, memory_order_relaxed) + 1,
++      .size = size,
++      .width = 0,
++      .height = 0,
++   };
++   if (is_sync_file)
++      hdr.flags |= KESTREL_FRAME_FLAG_FENCE_SYNC_FILE;
++   if (has_ahb)
++      hdr.flags |= KESTREL_FRAME_FLAG_AHB;
++
++   int fds[2] = { dmabuf_fd, fence_fd };
++   char control[CMSG_SPACE(sizeof(fds))];
++   struct iovec iov = { .iov_base = &hdr, .iov_len = sizeof(hdr) };
++   struct msghdr msg = {
++      .msg_iov = &iov,
++      .msg_iovlen = 1,
++      .msg_control = control,
++      .msg_controllen = sizeof(control),
++   };
++   struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
++   c->cmsg_level = SOL_SOCKET;
++   c->cmsg_type = SCM_RIGHTS;
++   c->cmsg_len = CMSG_LEN(sizeof(fds));
++   memcpy(CMSG_DATA(c), fds, sizeof(fds));
++
++   mtx_lock(&frame_mutex);
++   ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
++   if (n == (ssize_t)sizeof(hdr) && has_ahb)
++      send_ahb(ahb, fd);
++   mtx_unlock(&frame_mutex);
++   close(fence_fd);
++   if (n != (ssize_t)sizeof(hdr))
++      vkr_log("frame socket: send failed (%s)", strerror(errno));
++}
+diff --git a/src/venus/vkr_frame_socket.h b/src/venus/vkr_frame_socket.h
+new file mode 100644
+index 0000000..eb8a56a
+--- /dev/null
++++ b/src/venus/vkr_frame_socket.h
+@@ -0,0 +1,78 @@
++/*
++ * Copyright 2026 Kestrel contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Kestrel frame socket: forwards guest-visible dmabuf buffers from the
++ * venus render-server worker to the compositor. The venus protocol has
++ * no present command (guest WSI sharing is dmabuf-based), so the hook
++ * point is dmabuf export in vkr_device_memory_export_blob: when a
++ * venus memory is exported as a dmabuf to the guest, the compositor
++ * learns (dmabuf fd, size, fence) here and matches presented buffers
++ * by dmabuf inode from its own commit events.
++ *
++ * Wire format (SOCK_SEQPACKET unix stream socket at the path given by
++ * env KESTREL_FRAME_SOCKET; one message per frame):
++ *
++ *   struct kestrel_frame_header {   // little-endian, sent as-is, 40 bytes
++ *      uint32_t magic;              // 0x4b46524d ("KFRM")
++ *      uint16_t version;            // 1
++ *      uint16_t type;               // 1 = frame, 2 = reuse
++ *      uint32_t flags;              // frame: bit0 AHardwareBuffer handle
++ *                                   //   follows after this message (pin
++ *                                   //   never sets it for venus memories),
++ *                                   //   bit1 fence fd is a sync_file
++ *                                   //   (else a pre-signaled eventfd)
++ *      uint64_t tag;                // frame: server sequence, starts at 1;
++ *                                   //   reuse: echoes the frame tag
++ *      uint64_t size;               // frame: buffer size in bytes
++ *      uint32_t width, height;      // frame: 0 (unknown at memory layer)
++ *   };
++ *
++ * Frame messages carry SCM_RIGHTS ancillary fds [dmabuf_fd, fence_fd]
++ * (dup'd for the receiver; the sender closes its copies after send).
++ * When flags bit0 is set, an AHardwareBuffer handle follows via
++ * AHardwareBuffer_sendHandleToUnixSocket() on the same socket.
++ * Reuse messages are header-only; the compositor sends type=2 with
++ * the frame's tag when the display releases the buffer.
++ *
++ * Disabled (no-op) unless KESTREL_FRAME_SOCKET is set. Connect retries
++ * for up to 10 s (the render server is spawned before the compositor
++ * creates its listener); on failure the socket stays disabled.
++ */
++
++#ifndef VKR_FRAME_SOCKET_H
++#define VKR_FRAME_SOCKET_H
++
++#include <stdint.h>
++
++struct kestrel_frame_header {
++   uint32_t magic;
++   uint16_t version;
++   uint16_t type;
++   uint32_t flags;
++   uint64_t tag;
++   uint64_t size;
++   uint32_t width;
++   uint32_t height;
++};
++
++#define KESTREL_FRAME_MAGIC 0x4b46524du
++#define KESTREL_FRAME_VERSION 1
++#define KESTREL_FRAME_TYPE_FRAME 1
++#define KESTREL_FRAME_TYPE_REUSE 2
++#define KESTREL_FRAME_FLAG_AHB 0x1u
++#define KESTREL_FRAME_FLAG_FENCE_SYNC_FILE 0x2u
++
++_Static_assert(sizeof(struct kestrel_frame_header) == 40,
++               "kestrel frame header must stay 40 bytes");
++
++struct AHardwareBuffer;
++
++/* Called after a venus memory is successfully exported as a dmabuf.
++ * Takes ownership of nothing: dmabuf_fd stays owned by the caller.
++ * ahb may be NULL (the common case at this pin for venus memories). */
++void
++vkr_frame_socket_on_dmabuf_export(int dmabuf_fd, uint64_t size,
++                                  struct AHardwareBuffer *ahb);
++
++#endif /* VKR_FRAME_SOCKET_H */

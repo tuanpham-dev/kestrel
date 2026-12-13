@@ -1,0 +1,76 @@
+venus: advertise VK_ANDROID_external_memory_android_hardware_buffer on Linux
+
+Upstream 26.2.7 gates the extension (and the ANDROID_HARDWARE_BUFFER
+supported handle type) behind VK_USE_PLATFORM_ANDROID_KHR in
+vn_physical_device.c, so the Linux guest build never advertises it and
+no guest program can request AHB-typed venus memory. The venus wire
+semantics do not need a new path: vn_device_memory_fix_alloc_info
+already rewrites export requests to the renderer handle type (DMA_BUF),
+and the host carries them over the existing dma-buf export path.
+
+Advertise the extension and handle type on Linux under the same
+renderer conditions as the Android branch (renderer advertises
+VK_EXT_image_drm_format_modifier and VK_EXT_queue_family_foreign).
+ANDROID_native_buffer stays Android-only. Importing a guest-produced
+AHardwareBuffer remains stubbed on non-Android (vn_android.h), as
+before.
+
+Second hunk: vk_device_memory_create unconditionally allocates an
+AHardwareBuffer for AHB-export allocations, but the allocator is a
+NULL-returning stub off Android, failing every such allocation with
+VK_ERROR_OUT_OF_HOST_MEMORY before dispatch. Guard the block with the
+same VK_USE_PLATFORM_ANDROID_KHR condition its destroy/getter
+counterparts already use; the allocation then proceeds over the
+dma-buf export path above.
+
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1047,9 +1047,15 @@ vn_physical_device_init_external_memory(
+       physical_dev->external_memory.supported_handle_types |=
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+ #else
++      /* Kestrel: also advertise the Android hardware buffer handle type.
++       * The renderer handle type stays DMA_BUF (vn_device_memory_fix_alloc_info
++       * rewrites export requests to it), so allocations with an AHB export
++       * request are carried by the existing dma-buf export path. Import of a
++       * guest-produced AHB stays stubbed (vn_android.h) on non-Android. */
+       physical_dev->external_memory.supported_handle_types =
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+-         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+ #endif
+    }
+ }
+@@ -1133,6 +1139,13 @@ vn_physical_device_get_native_extensions(
+ #if !DETECT_OS_WINDOWS
+       exts->KHR_external_memory_fd = true;
+       exts->EXT_external_memory_dma_buf = true;
++      /* Kestrel: advertise the AHB external-memory extension on Linux too,
++       * under the same renderer conditions as the Android branch above.
++       * ANDROID_native_buffer stays Android-only (BufferQueue semantics). */
++      if (renderer_exts->EXT_image_drm_format_modifier &&
++          renderer_exts->EXT_queue_family_foreign) {
++         exts->ANDROID_external_memory_android_hardware_buffer = true;
++      }
+ #endif /* !DETECT_OS_WINDOWS */
+    }
+ #endif /* VK_USE_PLATFORM_ANDROID_KHR */
+--- a/src/vulkan/runtime/vk_device_memory.c
++++ b/src/vulkan/runtime/vk_device_memory.c
+@@ -160,6 +160,7 @@ vk_device_memory_create(struct vk_device *device,
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)
+       assert(pAllocateInfo->allocationSize > 0);
+ 
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+    if ((mem->export_handle_types &
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) &&
+        mem->ahardware_buffer == NULL) {
+@@ -172,6 +173,7 @@ vk_device_memory_create(struct vk_device *device,
+          return NULL;
+       }
+    }
++#endif /* defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26 */
+ 
+    return mem;
+ }

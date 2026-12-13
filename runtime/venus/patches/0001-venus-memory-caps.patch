@@ -1,0 +1,150 @@
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 728fc2e..92b77f7 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -58,6 +58,10 @@ struct vkr_context {
+    uint32_t ctx_id;
+    vkr_renderer_retire_fence_callback_type retire_fence;
+ 
++   /* Kestrel: device-memory bytes charged against the caps for this
++    * client (see vkr_device_memory.c). Guarded by the caps mutex there. */
++   uint64_t mem_bytes;
++
+    char *debug_name;
+    enum vkr_context_validate_level validate_level;
+    bool validate_fatal;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 7345b25..1705241 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -22,6 +22,60 @@
+ #include "vkr_device_memory_gen.h"
+ #include "vkr_physical_device.h"
+ 
++/* Kestrel device-memory caps: sized to match the compositor
++ * allocator's existing limits (Limits::default in compositor/src/alloc).
++ * Charged at vkAllocateMemory dispatch for non-import allocations,
++ * discharged when the memory is released. An over-cap allocation is
++ * refused with VK_ERROR_OUT_OF_DEVICE_MEMORY, which the guest sees as
++ * an allocation failure; the server and session survive. */
++#define VKR_CAPS_BYTES_PER_CLIENT (1536ull << 20)
++#define VKR_CAPS_BYTES_TOTAL (3ull << 30)
++
++static mtx_t vkr_caps_mutex;
++static once_flag vkr_caps_once = ONCE_FLAG_INIT;
++static uint64_t vkr_caps_total_bytes;
++
++static void
++vkr_caps_init_once(void)
++{
++   mtx_init(&vkr_caps_mutex, mtx_plain);
++}
++
++static void
++vkr_caps_lock(void)
++{
++   call_once(&vkr_caps_once, vkr_caps_init_once);
++   mtx_lock(&vkr_caps_mutex);
++}
++
++/* Charge `size` bytes to ctx. Returns true when charged. */
++static bool
++vkr_caps_charge(struct vkr_context *ctx, uint64_t size)
++{
++   bool ok = false;
++   vkr_caps_lock();
++   if (ctx->mem_bytes + size <= VKR_CAPS_BYTES_PER_CLIENT &&
++       vkr_caps_total_bytes + size <= VKR_CAPS_BYTES_TOTAL) {
++      ctx->mem_bytes += size;
++      vkr_caps_total_bytes += size;
++      ok = true;
++   }
++   mtx_unlock(&vkr_caps_mutex);
++   return ok;
++}
++
++static void
++vkr_caps_discharge(struct vkr_context *ctx, uint64_t size)
++{
++   if (!ctx || !size)
++      return;
++   vkr_caps_lock();
++   ctx->mem_bytes = (size < ctx->mem_bytes) ? ctx->mem_bytes - size : 0;
++   vkr_caps_total_bytes =
++      (size < vkr_caps_total_bytes) ? vkr_caps_total_bytes - size : 0;
++   mtx_unlock(&vkr_caps_mutex);
++}
++
+ struct vkr_blob_mem_info {
+    VkImportMemoryFdInfoKHR fd;
+    void *gbm_bo;
+@@ -687,8 +741,28 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    if (physical_dev->mem_type_spoof && alloc_info->memoryTypeIndex > 0)
+       alloc_info->memoryTypeIndex--;
+ 
++   /* Kestrel caps: refuse over-cap allocations before backing is made.
++    * Imported memory is backed by an existing virgl resource and is
++    * not charged again. */
++   const bool caps_charge = !is_import && alloc_info->allocationSize > 0;
++   if (caps_charge && !vkr_caps_charge(ctx, alloc_info->allocationSize)) {
++      vkr_log("vkAllocateMemory size=%" PRIu64 " refused by device-memory caps",
++              alloc_info->allocationSize);
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      if (blob_info.fd.fd >= 0)
++         close(blob_info.fd.fd);
++      if (blob_info.gbm_bo)
++         vkr_gbm_bo_destroy(blob_info.gbm_bo);
++      if (blob_info.udmabuf_fd >= 0)
++         close(blob_info.udmabuf_fd);
++      vkr_shm_destroy(blob_info.shm);
++      return;
++   }
++
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
++      if (caps_charge)
++         vkr_caps_discharge(ctx, alloc_info->allocationSize);
+       if (blob_info.fd.fd >= 0)
+          close(blob_info.fd.fd);
+       if (blob_info.gbm_bo)
+@@ -698,6 +772,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       vkr_shm_destroy(blob_info.shm);
+       return;
+    }
++   if (caps_charge) {
++      mem->caps_ctx = ctx;
++      mem->caps_charged = alloc_info->allocationSize;
++   }
+ 
+    mem->device = dev;
+    mem->might_export_to_share = might_export_to_share;
+@@ -857,6 +935,13 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   /* Kestrel caps: discharge exactly once, on the common release path
++    * (explicit free and context teardown both land here). */
++   if (mem->caps_charged) {
++      vkr_caps_discharge(mem->caps_ctx, mem->caps_charged);
++      mem->caps_charged = 0;
++      mem->caps_ctx = NULL;
++   }
+    vkr_shm_destroy(mem->shm);
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 39ac8fb..3928b6e 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -33,6 +33,11 @@ struct vkr_device_memory {
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
+ 
++   /* Kestrel caps accounting: owning context and bytes charged at
++    * allocation time (0 when not charged, e.g. imported memory). */
++   struct vkr_context *caps_ctx;
++   uint64_t caps_charged;
++
+    bool exported;
+ };
+ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
