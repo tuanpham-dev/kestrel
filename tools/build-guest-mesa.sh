@@ -46,7 +46,10 @@ if [ -f "$CDEB" ] && [ "$(sha "$CDEB")" != "$MESA_COMPAT_DEB_SHA256" ]; then kee
 if [ "$keep" = 1 ]; then
     echo "guest mesa: keeping the asset ($(cat "$A/guest-mesa.id")), packed from the locked packages"; exit 0
 fi
-if [ "$MESA_DEB" != "${DEB##*/}" ]; then
+# The lock still names the published packages until the owner upload updates
+# it; an own build (KESTREL_MESA_LOCAL=1) may therefore be at a newer
+# revision than the lock. Without LOCAL the name check stays strict.
+if [ "$MESA_DEB" != "${DEB##*/}" ] && [ "${KESTREL_MESA_LOCAL:-0}" != 1 ]; then
     echo "guest mesa: mesa/package.lock names $MESA_DEB, mesa/version.sh gives ${DEB##*/}: build it with mesa/build-in-root.sh" >&2; exit 1
 fi
 # find-or-download one pinned package: build/out first (checksum must match unless KESTREL_MESA_LOCAL=1),
@@ -83,8 +86,17 @@ resolve_pkg() {
     fi
     echo "$f"
 }
-CUR=$(resolve_pkg "$MESA_DEB" "$MESA_DEB_SHA256" "$MESA_DEB_URLS")
-CDEB_R=$(resolve_pkg "$MESA_COMPAT_DEB" "$MESA_COMPAT_DEB_SHA256" "$MESA_COMPAT_DEB_URLS")
+# Under KESTREL_MESA_LOCAL=1 resolve the own-build (version.sh-named) packages
+# from build/out instead of the lock-named published ones (see the name-check
+# waiver above); the checksum waiver for LOCAL is in resolve_pkg.
+CUR_NAME=$MESA_DEB
+CDEB_NAME=$MESA_COMPAT_DEB
+if [ "${KESTREL_MESA_LOCAL:-0}" = 1 ]; then
+    CUR_NAME=${DEB##*/}
+    CDEB_NAME=kestrel-mesa-compat_${MESA_VERSION}-k${KESTREL_REVISION}_arm64.deb
+fi
+CUR=$(resolve_pkg "$CUR_NAME" "$MESA_DEB_SHA256" "$MESA_DEB_URLS")
+CDEB_R=$(resolve_pkg "$CDEB_NAME" "$MESA_COMPAT_DEB_SHA256" "$MESA_COMPAT_DEB_URLS")
 B=build/guest-mesa
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
