@@ -1,8 +1,112 @@
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 03b46bc..a165e17 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -189,6 +189,12 @@ static inline void
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+    struct vkr_resource *res = entry->data;
++   /* Kestrel caps: discharge shm/import charges (device-memory backed
++    * resources are discharged in vkr_device_memory_release instead). */
++   if (res->caps_charged) {
++      vkr_caps_discharge(res->caps_ctx, res->caps_charged);
++      res->caps_charged = 0;
++   }
+    if (res->fd_valid)
+       close(res->u.fd);
+    else if (res->u.data)
+@@ -301,13 +307,23 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+    const size_t page_size = getpagesize();
+    const uint64_t alloc_size = (blob_size + page_size - 1) & ~(page_size - 1);
+ 
++   /* Kestrel caps: guest-supplied shm blob sizes are charged like
++    * device-memory allocations. */
++   if (!vkr_caps_charge(ctx, alloc_size)) {
++      vkr_log("shm blob size=%" PRIu64 " refused by device-memory caps", alloc_size);
++      return false;
++   }
++
+    int fd = os_create_anonymous_file(alloc_size, "vkr-shmem");
+-   if (fd < 0)
++   if (fd < 0) {
++      vkr_caps_discharge(ctx, alloc_size);
+       return false;
++   }
+ 
+    void *mmap_ptr = mmap(NULL, alloc_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+    if (mmap_ptr == MAP_FAILED) {
+       close(fd);
++      vkr_caps_discharge(ctx, alloc_size);
+       return false;
+    }
+ 
+@@ -315,9 +331,16 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+                                              VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
+       munmap(mmap_ptr, alloc_size);
+       close(fd);
++      vkr_caps_discharge(ctx, alloc_size);
+       return false;
+    }
+ 
++   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
++   if (res) {
++      res->caps_ctx = ctx;
++      res->caps_charged = alloc_size;
++   }
++
+    *out_blob = (struct virgl_context_blob){
+       .type = VIRGL_RESOURCE_FD_SHM,
+       .u.fd = fd,
+@@ -397,10 +420,30 @@ vkr_context_import_resource(struct vkr_context *ctx,
+                             int fd,
+                             uint64_t size)
+ {
++   /* Kestrel caps: imported resources carry guest-supplied sizes and
++    * are charged like allocations (conservative: an import of an
++    * existing host buffer still counts against this client). */
++   if (!vkr_caps_charge(ctx, size)) {
++      vkr_log("import resource size=%" PRIu64 " refused by device-memory caps", size);
++      return false;
++   }
++
++   bool ok;
+    if (fd_type == VIRGL_RESOURCE_FD_SHM)
+-      return vkr_context_import_resource_from_shm(ctx, res_id, size, fd);
++      ok = vkr_context_import_resource_from_shm(ctx, res_id, size, fd);
++   else
++      ok = vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
++   if (!ok) {
++      vkr_caps_discharge(ctx, size);
++      return false;
++   }
+ 
+-   return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
++   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
++   if (res) {
++      res->caps_ctx = ctx;
++      res->caps_charged = size;
++   }
++   return true;
+ }
+ 
+ void
 diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
-index 728fc2e..92b77f7 100644
+index 728fc2e..b59b3bd 100644
 --- a/src/venus/vkr_context.h
 +++ b/src/venus/vkr_context.h
-@@ -58,6 +58,10 @@ struct vkr_context {
+@@ -37,6 +37,11 @@ struct vkr_resource {
+    } u;
+ 
+    size_t size;
++
++   /* Kestrel caps accounting for shm/import resources (device-memory
++    * backed resources are charged at vkAllocateMemory instead). */
++   struct vkr_context *caps_ctx;
++   uint64_t caps_charged;
+ };
+ 
+ static inline bool
+@@ -58,6 +63,10 @@ struct vkr_context {
     uint32_t ctx_id;
     vkr_renderer_retire_fence_callback_type retire_fence;
  
@@ -14,7 +118,7 @@ index 728fc2e..92b77f7 100644
     enum vkr_context_validate_level validate_level;
     bool validate_fatal;
 diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index 7345b25..1705241 100644
+index 7345b25..51dd2f7 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
 @@ -22,6 +22,60 @@
@@ -48,7 +152,7 @@ index 7345b25..1705241 100644
 +}
 +
 +/* Charge `size` bytes to ctx. Returns true when charged. */
-+static bool
++bool
 +vkr_caps_charge(struct vkr_context *ctx, uint64_t size)
 +{
 +   bool ok = false;
@@ -63,7 +167,7 @@ index 7345b25..1705241 100644
 +   return ok;
 +}
 +
-+static void
++void
 +vkr_caps_discharge(struct vkr_context *ctx, uint64_t size)
 +{
 +   if (!ctx || !size)
@@ -133,10 +237,24 @@ index 7345b25..1705241 100644
     if (mem->gbm_bo)
        vkr_gbm_bo_destroy(mem->gbm_bo);
 diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
-index 39ac8fb..3928b6e 100644
+index 39ac8fb..c68a2e8 100644
 --- a/src/venus/vkr_device_memory.h
 +++ b/src/venus/vkr_device_memory.h
-@@ -33,6 +33,11 @@ struct vkr_device_memory {
+@@ -9,8 +9,13 @@
+ #include "vkr_common.h"
+ 
+ struct gbm_bo;
++struct vkr_context;
+ struct vkr_shm;
+ 
++/* Kestrel device-memory caps accounting (see vkr_device_memory.c). */
++bool vkr_caps_charge(struct vkr_context *ctx, uint64_t size);
++void vkr_caps_discharge(struct vkr_context *ctx, uint64_t size);
++
+ struct vkr_device_memory {
+    struct vkr_object base;
+ 
+@@ -33,6 +38,11 @@ struct vkr_device_memory {
     uint64_t allocation_size;
     uint32_t memory_type_index;
  
