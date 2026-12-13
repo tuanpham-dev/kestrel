@@ -33,13 +33,12 @@ same-process server mode would also bind but builds no
   dormant at this pin (venus memories carry no AHB). Wire format is
   documented in `src/venus/vkr_frame_socket.h` in the patch.
 - **0003-venus-ahb-accept-external-memory.patch** — AHB external memory
-  (series b): the render server tracks the host driver's
-  `VK_ANDROID_external_memory_android_hardware_buffer` support and
-  accepts AHB export requests on the existing dma-buf export path
-  (same backing, same release path). Landed together with guest Mesa
-  patch `mesa/patches/0011-venus-ahb-*.patch`, which makes the Linux
-  guest vn driver advertise the extension (upstream gates it behind
-  `VK_USE_PLATFORM_ANDROID_KHR`).
+  (series b), dormant: the render server accepts AHB export requests
+  on the existing dma-buf export path (same backing, same release
+  path). The guest side was withdrawn (Mesa patch 0011 removed: the
+  advertised `vkGetMemoryAndroidHardwareBufferANDROID` entry point is
+  compiled out on Linux), so no current guest requests the AHB handle
+  type; the acceptance stays as a dormant, documented path.
 - **0004-proxy-self-location.patch** — the proxy and the process-mode
   worker respawn locate the render-server sibling executable from
   `/proc/self/exe` (`virgl_render_server`, or the staged
