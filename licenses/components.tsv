@@ -9,6 +9,7 @@
 burrow	Burrow {version}, modified for Kestrel	4c43887a789ed62479762e02943cef0b3e76f605	GPL-3.0	https://github.com/tuanpham-dev/kestrel-burrow	yes	texts/burrow-LICENSE.txt
 mesa	Mesa {version}, with Kestrel's patches	26.2.7	MIT	https://gitlab.freedesktop.org/mesa/mesa	yes	texts/mesa-docs-license.rst.txt,texts/mesa-licenses-MIT.txt,texts/mesa-licenses-Apache-2.0.txt,texts/mesa-licenses-BSL-1.0.txt,texts/mesa-licenses-SGI-B-2.0.txt,texts/mesa-licenses-GPL-1.0-or-later.txt,texts/mesa-licenses-GPL-2.0-only.txt,texts/mesa-licenses-exceptions-Linux-Syscall-Note.txt
 smithay	Smithay {version}, with Kestrel's patches	9ff2c5a	MIT	https://github.com/Smithay/smithay	yes	texts/smithay-LICENSE.txt
+virglrenderer	virglrenderer {version}, with Kestrel's patches	9dd172116e7939ebb570b2b2f32633c968ca35e3	MIT	https://gitlab.freedesktop.org/virgc/virglrenderer	yes	texts/virglrenderer-LICENSE.txt
 libxkbcommon	libxkbcommon	1.13.2	MIT	https://github.com/xkbcommon/libxkbcommon	yes	texts/libxkbcommon-LICENSE.txt
 zstd	Zstandard	1.5.7	BSD-3-Clause	https://github.com/facebook/zstd	yes	texts/zstd-LICENSE.txt
 com.caverock:androidsvg-aar	AndroidSVG	1.4	Apache-2.0	https://github.com/BigBadaboom/androidsvg	yes	texts/androidsvg-LICENSE.txt
