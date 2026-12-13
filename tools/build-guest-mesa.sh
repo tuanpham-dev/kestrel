@@ -63,6 +63,11 @@ resolve_pkg() {
         fi
         echo "$f"; return
     fi
+    # Under KESTREL_MESA_LOCAL=1 only build/out counts: never fall through to
+    # downloading the lock-named (published) package under the own-build name.
+    if [ "${KESTREL_MESA_LOCAL:-0}" = 1 ]; then
+        echo "guest mesa: KESTREL_MESA_LOCAL=1 but $1 is not in build/out; build it with mesa/build-in-root.sh" >&2; exit 1
+    fi
     f=build/mesa-download/$1
     mkdir -p build/mesa-download
     if [ ! -f "$f" ] || [ "$(sha "$f")" != "$want" ]; then
