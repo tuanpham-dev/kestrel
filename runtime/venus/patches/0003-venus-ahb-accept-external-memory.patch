@@ -16,7 +16,7 @@ and importing a guest-produced AHardwareBuffer remains stubbed in the
 Linux guest (vn_android.h), as upstream.
 
 diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index a0da5c2..abdd038 100644
+index a0da5c28..abdd0386 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
 @@ -584,7 +584,14 @@ vkr_fix_export_info(struct vkr_device *dev,

@@ -20,18 +20,26 @@ same-process server mode would also bind but builds no
   (`vkr_context_create_resource_from_shm`, guest-supplied size), and
   at resource import (`vkr_context_import_resource`); discharged on
   the common release paths (device-memory release, resource free).
+  Resource records are zero-allocated so uncharged paths (device-memory
+  exports) never discharge.
   Refusals return `VK_ERROR_OUT_OF_DEVICE_MEMORY` / creation failure,
   which the guest sees; the server survives.
 - **0002-venus-frame-socket.patch** — compositor frame socket as
   export registration (not per-presented-frame push: the venus
   protocol has no present command, so the hook is dmabuf export;
   the compositor matches presented buffers by dmabuf inode at commit
-  time): background connector thread with periodic retry/reconnect,
-  bounded writer queue with drop-on-full (never blocks dispatch),
-  reuse messages advisory (counted only, no gating — exported
-  memories are single-export by construction). The AHB wire bit is
-  dormant at this pin (venus memories carry no AHB). Wire format is
-  documented in `src/venus/vkr_frame_socket.h` in the patch.
+  time): background connector thread with periodic retry/reconnect
+  that alone owns and closes the socket fd (reader/writer only mark it
+  dead and `shutdown()` it), bounded writer queue with drop-on-full
+  (never blocks dispatch) that holds registrations until a connection
+  exists, reuse messages advisory (counted only, no gating — exported
+  memories are single-export by construction). The fence is
+  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE(DMA_BUF_SYNC_READ)` where the kernel
+  has it, else a pre-signaled eventfd. A true no-op (no threads, dup or
+  ioctl) unless `KESTREL_FRAME_SOCKET` is set. The AHB wire bit is
+  dormant at this pin (venus memories carry no AHB). Wire format
+  (40 bytes, explicit reserved word, no implicit padding) is documented
+  in `src/venus/vkr_frame_socket.h` in the patch.
 - **0003-venus-ahb-accept-external-memory.patch** — AHB external memory
   (series b), dormant: the render server accepts AHB export requests
   on the existing dma-buf export path (same backing, same release

@@ -35,21 +35,33 @@ MARKUPSAFE_WHEEL=markupsafe-3.0.4-cp313-cp313-manylinux2014_x86_64.manylinux_2_1
 MARKUPSAFE_WHEEL_SHA256=434139499bb20b502ed3baa1f169e618f924a97e7a777fea1a49446d80106cf6
 
 # venus-protocol codegen needs python3-mako on the host; bootstrap a
-# venv in the output dir when the system python lacks it.
+# venv in the output dir when the system python lacks it. The venv is
+# built aside and moved into place only once both pinned wheels verified
+# and installed, so a failed run never leaves a half venv that later
+# runs would take as ready.
 if ! python3 -c "import mako" 2>/dev/null; then
-    if [ ! -x "$OUT/venv/bin/python3" ]; then
-        python3 -m venv "$OUT/venv"
-        WHEELS=$OUT/venv/wheels
+    if ! "$OUT/venv/bin/python3" -c "import mako" 2>/dev/null; then
+        PYTAG=$(python3 -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
+        [ "$PYTAG" = cp313 ] || {
+            echo "build-virglrenderer: the pinned markupsafe wheel is for cp313, python3 is $PYTAG; install python3-mako instead" >&2; exit 1; }
+        rm -rf "$OUT/venv" "$OUT/venv.new"
+        mkdir -p "$OUT"
+        python3 -m venv "$OUT/venv.new"
+        WHEELS=$OUT/venv.new/wheels
         mkdir -p "$WHEELS"
-        "$OUT/venv/bin/pip" download -q --no-cache-dir --no-deps \
+        "$OUT/venv.new/bin/pip" download -q --no-cache-dir --no-deps \
             -d "$WHEELS" "mako==$MAKO_VERSION" "markupsafe==$MARKUPSAFE_VERSION"
         echo "$MAKO_WHEEL_SHA256  $WHEELS/mako-$MAKO_VERSION-py3-none-any.whl" \
             | sha256sum -c -
         echo "$MARKUPSAFE_WHEEL_SHA256  $WHEELS/$MARKUPSAFE_WHEEL" \
             | sha256sum -c -
-        "$OUT/venv/bin/pip" install -q --no-cache-dir --no-index \
+        "$OUT/venv.new/bin/pip" install -q --no-cache-dir --no-index \
             --find-links "$WHEELS" \
             "mako==$MAKO_VERSION" "markupsafe==$MARKUPSAFE_VERSION"
+        # only bin/python3 and site-packages are used after this (the pip
+        # script's absolute shebang would be stale, and is not used)
+        mv "$OUT/venv.new" "$OUT/venv"
+        "$OUT/venv/bin/python3" -c "import mako"
     fi
     export PATH="$OUT/venv/bin:$PATH"
 fi
@@ -104,8 +116,8 @@ TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64
 mkdir -p "$BUILD"
 cat > "$BUILD/android-cross.txt" <<EOF
 [binaries]
-c = '$TC/bin/aarch64-linux-android34-clang'
-cpp = '$TC/bin/aarch64-linux-android34-clang++'
+c = '$TC/bin/aarch64-linux-android31-clang'
+cpp = '$TC/bin/aarch64-linux-android31-clang++'
 ar = '$TC/bin/llvm-ar'
 strip = '$TC/bin/llvm-strip'
 pkg-config = 'pkg-config'
@@ -129,9 +141,8 @@ export PKG_CONFIG_LIBDIR= PKG_CONFIG_PATH=
 CFLAGS="-ffile-prefix-map=$SRCDIR=. -ffile-prefix-map=$BUILD=."
 CXXFLAGS="$CFLAGS"
 export CFLAGS CXXFLAGS
-meson setup "$BUILD" "$SRCDIR" --cross-file "$BUILD/android-cross.txt" \
-    -Dvenus=true -Dvrend=false -Dtests=false -Dtracing=none --buildtype=release \
-    -Ddefault_library=static -Drender-server-mode=process -Drender-server-worker=thread
+# shellcheck disable=SC2086 # OPTS is the one option list (also in the stamp)
+meson setup "$BUILD" "$SRCDIR" --cross-file "$BUILD/android-cross.txt" $OPTS
 ninja -C "$BUILD"
 
 cp -L "$BUILD/vtest/virgl_test_server" "$OUT/libkestrel_venus_server.so"

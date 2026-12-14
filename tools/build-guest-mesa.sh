@@ -25,6 +25,10 @@ cd "$(dirname "$0")/.."
 A=app/src/main/assets
 DEB=build/out/kestrel-mesa_${MESA_VERSION}-k${KESTREL_REVISION}_arm64.deb
 CDEB=build/out/$MESA_COMPAT_DEB
+# the lock-named current package in build/out: the keep test below is about local copies of the locked
+# packages; an own build at a newer revision than the lock (version.sh ahead, before the upload) is not one
+# and must not force a repack unless KESTREL_MESA_LOCAL=1 asks for it
+LDEB=build/out/$MESA_DEB
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 # the sha256s of the packages and of the fit files' generator the asset was packed from: the asset
 # is kept without the packages only when all three are current (a lock bump or a needs fix repacks)
@@ -35,22 +39,25 @@ GEN=$(cat tools/flatpak-needs.py tools/build-guest-mesa.sh | sha256sum | cut -d'
 # keep the packed asset when it was packed from both locked packages, no local build diverges from its lock,
 # and no own build was asked for: a missing local package then needs no download
 keep=1
-[ -f "$DEB" ] && [ -f "$CDEB" ] && keep=0
+[ -f "$LDEB" ] && [ -f "$CDEB" ] && keep=0
 [ -f "$A/guest-mesa.tar.zst" ] && [ -f "$A/guest-mesa.id" ] || keep=0
 [ "$(sed -n 1p "$PACKED" 2>/dev/null)" = "$MESA_DEB_SHA256" ] || keep=0
 [ "$(sed -n 2p "$PACKED" 2>/dev/null)" = "$MESA_COMPAT_DEB_SHA256" ] || keep=0
 [ "$(sed -n 3p "$PACKED" 2>/dev/null)" = "$GEN" ] || keep=0
 [ "${KESTREL_MESA_LOCAL:-0}" = 1 ] && keep=0
-if [ -f "$DEB" ] && [ "$(sha "$DEB")" != "$MESA_DEB_SHA256" ]; then keep=0; fi
+if [ -f "$LDEB" ] && [ "$(sha "$LDEB")" != "$MESA_DEB_SHA256" ]; then keep=0; fi
 if [ -f "$CDEB" ] && [ "$(sha "$CDEB")" != "$MESA_COMPAT_DEB_SHA256" ]; then keep=0; fi
 if [ "$keep" = 1 ]; then
     echo "guest mesa: keeping the asset ($(cat "$A/guest-mesa.id")), packed from the locked packages"; exit 0
 fi
 # The lock still names the published packages until the owner upload updates
-# it; an own build (KESTREL_MESA_LOCAL=1) may therefore be at a newer
-# revision than the lock. Without LOCAL the name check stays strict.
+# it, so mesa/version.sh may be ahead of it. Without KESTREL_MESA_LOCAL=1 the
+# lock decides what is packed (the sha-pinned published packages, the same
+# asset every checkout builds), and the gap is only reported; a hard stop here
+# would leave every checkout unbuildable between a revision bump and its upload.
+# With LOCAL=1 the own build at version.sh's revision is packed instead (below).
 if [ "$MESA_DEB" != "${DEB##*/}" ] && [ "${KESTREL_MESA_LOCAL:-0}" != 1 ]; then
-    echo "guest mesa: mesa/package.lock names $MESA_DEB, mesa/version.sh gives ${DEB##*/}: build it with mesa/build-in-root.sh" >&2; exit 1
+    echo "guest mesa: warning: mesa/package.lock names $MESA_DEB but mesa/version.sh gives ${DEB##*/}; packing the locked packages (upload with tools/publish-mesa.sh and update the lock, or set KESTREL_MESA_LOCAL=1 to pack the own build)" >&2
 fi
 # find-or-download one pinned package: build/out first (checksum must match unless KESTREL_MESA_LOCAL=1),
 # else build/mesa-download from the URLs. Echoes the resolved path; exits naming the package on mismatch.

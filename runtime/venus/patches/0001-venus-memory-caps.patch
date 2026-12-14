@@ -1,5 +1,5 @@
 diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
-index 03b46bc..a165e17 100644
+index 03b46bcc..9146ffe3 100644
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
 @@ -189,6 +189,12 @@ static inline void
@@ -15,7 +15,18 @@ index 03b46bc..a165e17 100644
     if (res->fd_valid)
        close(res->u.fd);
     else if (res->u.data)
-@@ -301,13 +307,23 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+@@ -230,7 +236,9 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+ {
+    assert(!vkr_context_get_resource(ctx, res_id));
+ 
+-   struct vkr_resource *res = malloc(sizeof(*res));
++   /* Kestrel caps: zeroed so caps_ctx/caps_charged are 0 on every path
++    * that does not charge (device-memory exports in particular). */
++   struct vkr_resource *res = calloc(1, sizeof(*res));
+    if (!res)
+       return false;
+ 
+@@ -301,13 +309,23 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
     const size_t page_size = getpagesize();
     const uint64_t alloc_size = (blob_size + page_size - 1) & ~(page_size - 1);
  
@@ -40,7 +51,7 @@ index 03b46bc..a165e17 100644
        return false;
     }
  
-@@ -315,9 +331,16 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+@@ -315,9 +333,16 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
                                               VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
        munmap(mmap_ptr, alloc_size);
        close(fd);
@@ -57,7 +68,7 @@ index 03b46bc..a165e17 100644
     *out_blob = (struct virgl_context_blob){
        .type = VIRGL_RESOURCE_FD_SHM,
        .u.fd = fd,
-@@ -397,10 +420,30 @@ vkr_context_import_resource(struct vkr_context *ctx,
+@@ -397,10 +422,30 @@ vkr_context_import_resource(struct vkr_context *ctx,
                              int fd,
                              uint64_t size)
  {
@@ -91,7 +102,7 @@ index 03b46bc..a165e17 100644
  
  void
 diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
-index 728fc2e..b59b3bd 100644
+index 728fc2e8..b59b3bd4 100644
 --- a/src/venus/vkr_context.h
 +++ b/src/venus/vkr_context.h
 @@ -37,6 +37,11 @@ struct vkr_resource {
@@ -118,7 +129,7 @@ index 728fc2e..b59b3bd 100644
     enum vkr_context_validate_level validate_level;
     bool validate_fatal;
 diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index 7345b25..51dd2f7 100644
+index 7345b25e..51dd2f78 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
 @@ -22,6 +22,60 @@
@@ -237,7 +248,7 @@ index 7345b25..51dd2f7 100644
     if (mem->gbm_bo)
        vkr_gbm_bo_destroy(mem->gbm_bo);
 diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
-index 39ac8fb..c68a2e8 100644
+index 39ac8fbc..c68a2e89 100644
 --- a/src/venus/vkr_device_memory.h
 +++ b/src/venus/vkr_device_memory.h
 @@ -9,8 +9,13 @@

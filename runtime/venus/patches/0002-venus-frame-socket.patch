@@ -1,5 +1,5 @@
 diff --git a/src/meson.build b/src/meson.build
-index 1cff73a..8c8659d 100644
+index 1cff73ae..8c8659d2 100644
 --- a/src/meson.build
 +++ b/src/meson.build
 @@ -81,6 +81,7 @@ venus_sources = [
@@ -11,7 +11,7 @@ index 1cff73a..8c8659d 100644
     'venus/vkr_image.c',
     'venus/vkr_instance.c',
 diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index 51dd2f7..a0da5c2 100644
+index 51dd2f78..a0da5c28 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
 @@ -20,6 +20,7 @@
@@ -37,10 +37,10 @@ index 51dd2f7..a0da5c2 100644
  }
 diff --git a/src/venus/vkr_frame_socket.c b/src/venus/vkr_frame_socket.c
 new file mode 100644
-index 0000000..54d6aff
+index 00000000..b1766535
 --- /dev/null
 +++ b/src/venus/vkr_frame_socket.c
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,408 @@
 +/*
 + * Copyright 2026 Kestrel contributors
 + * SPDX-License-Identifier: MIT
@@ -48,11 +48,15 @@ index 0000000..54d6aff
 + * Kestrel frame socket client (see vkr_frame_socket.h for the wire
 + * format and semantics). Runs in the venus render-server worker.
 + *
-+ * Threading: a connector thread owns the connection lifecycle
-+ * (connect with retry, reconnect after drops), a writer thread drains
-+ * a bounded queue of pending frames (drop-on-full, never blocks the
-+ * dispatch caller), and a per-connection reader thread consumes
-+ * reuse messages. All queue/socket state is mutex-guarded.
++ * Threading: the connector thread owns the connection fd (connect
++ * with retry, reconnect after drops, and the only close()); the
++ * writer thread drains a bounded queue (drop-on-full, never blocks the
++ * dispatch caller) and waits while there is no connection; a
++ * per-connection reader thread consumes reuse messages. Readers and
++ * writers that hit an error only mark the connection dead and
++ * shutdown() it. All shared state is guarded by frame_mutex, and every
++ * state change broadcasts frame_cond (several threads wait on it for
++ * different conditions, so a single signal could wake the wrong one).
 + */
 +
 +#include "vkr_frame_socket.h"
@@ -60,7 +64,6 @@ index 0000000..54d6aff
 +#include <dlfcn.h>
 +#include <errno.h>
 +#include <fcntl.h>
-+#include <pthread.h>
 +#include <stdatomic.h>
 +#include <stdlib.h>
 +#include <string.h>
@@ -75,7 +78,6 @@ index 0000000..54d6aff
 +#include <linux/dma-buf.h>
 +#endif
 +
-+#include "util/u_thread.h"
 +#include "vkr_common.h"
 +
 +#define KESTREL_FRAME_CONNECT_MS 10000
@@ -92,10 +94,19 @@ index 0000000..54d6aff
 +};
 +
 +static once_flag frame_once = ONCE_FLAG_INIT;
++static const char *frame_path; /* NULL: disabled */
 +static mtx_t frame_mutex;
 +static cnd_t frame_cond;
-+static int frame_fd = -1;
 +static bool frame_started;
++
++/* Connection state, all under frame_mutex. frame_fd is closed only by
++ * the connector, and only once frame_dead is set and neither the
++ * reader nor the writer still uses it. */
++static int frame_fd = -1;
++static bool frame_dead;
++static bool frame_reader_running;
++static bool frame_writer_busy;
++
 +static atomic_uint_fast64_t frame_seq;
 +static atomic_uint_fast64_t frame_reuse_count;
 +static atomic_uint_fast64_t frame_dropped_count;
@@ -110,6 +121,15 @@ index 0000000..54d6aff
 +static void
 +frame_init_once(void)
 +{
++   const char *path = getenv("KESTREL_FRAME_SOCKET");
++   if (!path || !*path)
++      return;
++   struct sockaddr_un probe;
++   if (strlen(path) >= sizeof(probe.sun_path)) {
++      vkr_log("frame socket path too long: %s", path);
++      return;
++   }
++   frame_path = path;
 +   mtx_init(&frame_mutex, mtx_plain);
 +   cnd_init(&frame_cond);
 +}
@@ -138,20 +158,22 @@ index 0000000..54d6aff
 +   return frame_send_ahb_fn;
 +}
 +
-+/* Export a sync_file fence for dmabuf_fd. On failure (ENOTTY is
-+ * expected on kernels without dmabuf sync-file export for these
-+ * buffers) returns a pre-signaled eventfd and clears *is_sync_file. */
++/* Export a sync_file holding the writes a reader of dmabuf_fd must
++ * wait for. Where the ioctl is missing (ENOTTY before kernel 6.0)
++ * returns a pre-signaled eventfd and clears *is_sync_file. */
 +static int
 +frame_export_fence(int dmabuf_fd, bool *is_sync_file)
 +{
 +   *is_sync_file = false;
-+#ifdef HAVE_DMABUF_H
-+   struct dma_buf_export_sync_file args = { .flags = 0, .fd = -1 };
++#if defined(HAVE_DMABUF_H) && defined(DMA_BUF_IOCTL_EXPORT_SYNC_FILE)
++   struct dma_buf_export_sync_file args = { .flags = DMA_BUF_SYNC_READ, .fd = -1 };
 +   if (ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &args) == 0 &&
 +       args.fd >= 0) {
 +      *is_sync_file = true;
 +      return args.fd;
 +   }
++#else
++   (void)dmabuf_fd;
 +#endif
 +   int efd = eventfd(0, EFD_CLOEXEC);
 +   if (efd >= 0) {
@@ -164,18 +186,21 @@ index 0000000..54d6aff
 +   return efd;
 +}
 +
++/* Mark the connection on fd dead (if it is still the current one) and
++ * wake its users; shutdown() makes a blocked recvmsg/sendmsg return.
++ * Never closes: the connector does. Caller holds frame_mutex. */
 +static void
-+frame_drop_fd_locked(void)
++frame_mark_dead_locked(int fd)
 +{
-+   if (frame_fd >= 0) {
-+      close(frame_fd);
-+      frame_fd = -1;
++   if (frame_fd == fd && !frame_dead) {
++      frame_dead = true;
++      shutdown(fd, SHUT_RDWR);
 +   }
++   cnd_broadcast(&frame_cond);
 +}
 +
 +/* Reader for one connection: reuse messages only (header-only,
-+ * advisory; see header). Exits (closing the fd) on error so the
-+ * connector reconnects. */
++ * advisory; see header). Exits on error or EOF. */
 +static int
 +frame_reader_main(void *arg)
 +{
@@ -190,81 +215,81 @@ index 0000000..54d6aff
 +         .msg_control = control,
 +         .msg_controllen = sizeof(control),
 +      };
-+      ssize_t n = recvmsg(fd, &msg, 0);
-+      if (n != (ssize_t)sizeof(hdr))
-+         break;
-+      for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
++      ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
++      if (n < 0 && errno == EINTR)
++         continue;
++      for (struct cmsghdr *c = n > 0 ? CMSG_FIRSTHDR(&msg) : NULL; c;
 +           c = CMSG_NXTHDR(&msg, c)) {
 +         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
 +            const int nfds = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-+            int *fds = (int *)CMSG_DATA(c);
-+            for (int i = 0; i < nfds; i++)
++            int fds[2];
++            for (int i = 0; i < nfds && i < 2; i++) {
++               memcpy(&fds[i], CMSG_DATA(c) + i * sizeof(int), sizeof(int));
 +               close(fds[i]);
++            }
 +         }
 +      }
++      if (n != (ssize_t)sizeof(hdr))
++         break;
 +      if (hdr.magic == KESTREL_FRAME_MAGIC &&
 +          hdr.type == KESTREL_FRAME_TYPE_REUSE) {
 +         atomic_fetch_add_explicit(&frame_reuse_count, 1, memory_order_relaxed);
 +      }
 +   }
 +   mtx_lock(&frame_mutex);
-+   if (frame_fd == fd)
-+      frame_drop_fd_locked();
++   frame_mark_dead_locked(fd);
++   frame_reader_running = false;
 +   cnd_broadcast(&frame_cond);
 +   mtx_unlock(&frame_mutex);
 +   return 0;
 +}
 +
-+/* Writer: drains the bounded queue onto the current connection.
-+ * On send failure the entry is dropped and the connection is torn
-+ * down so the connector thread reconnects. */
++/* Writer: drains the bounded queue onto the current connection,
++ * waiting while there is none (entries stay queued until a connection
++ * exists). On send failure the entry is dropped and the connection is
++ * marked dead so the connector reconnects. */
 +static int
 +frame_writer_main(void *arg)
 +{
 +   (void)arg;
 +   for (;;) {
 +      mtx_lock(&frame_mutex);
-+      while (frame_q_count == 0)
++      while (frame_q_count == 0 || frame_fd < 0 || frame_dead)
 +         cnd_wait(&frame_cond, &frame_mutex);
 +      struct frame_entry e = frame_queue[frame_q_head];
 +      frame_q_head = (frame_q_head + 1) % KESTREL_FRAME_QUEUE_LEN;
 +      frame_q_count--;
 +      const int fd = frame_fd;
++      frame_writer_busy = true;
 +      mtx_unlock(&frame_mutex);
-+
-+      if (fd < 0) {
-+         close(e.dmabuf_fd);
-+         close(e.fence_fd);
-+         atomic_fetch_add_explicit(&frame_dropped_count, 1, memory_order_relaxed);
-+         continue;
-+      }
 +
 +      kestrel_send_ahb_fn send_ahb =
 +         e.ahb ? frame_get_send_ahb() : NULL;
 +      const bool has_ahb = send_ahb != NULL;
-+      struct kestrel_frame_header hdr = {
-+         .magic = KESTREL_FRAME_MAGIC,
-+         .version = KESTREL_FRAME_VERSION,
-+         .type = KESTREL_FRAME_TYPE_FRAME,
-+         .flags = 0,
-+         .tag = e.tag,
-+         .size = e.size,
-+         .width = 0,
-+         .height = 0,
-+      };
++      struct kestrel_frame_header hdr;
++      memset(&hdr, 0, sizeof(hdr));
++      hdr.magic = KESTREL_FRAME_MAGIC;
++      hdr.version = KESTREL_FRAME_VERSION;
++      hdr.type = KESTREL_FRAME_TYPE_FRAME;
++      hdr.tag = e.tag;
++      hdr.size = e.size;
 +      if (has_ahb)
 +         hdr.flags |= KESTREL_FRAME_FLAG_AHB;
 +      if (e.fence_is_sync_file)
 +         hdr.flags |= KESTREL_FRAME_FLAG_FENCE_SYNC_FILE;
 +
 +      int fds[2] = { e.dmabuf_fd, e.fence_fd };
-+      char control[CMSG_SPACE(sizeof(fds))];
++      union {
++         char buf[CMSG_SPACE(sizeof(fds))];
++         struct cmsghdr align;
++      } control;
++      memset(&control, 0, sizeof(control));
 +      struct iovec iov = { .iov_base = &hdr, .iov_len = sizeof(hdr) };
 +      struct msghdr msg = {
 +         .msg_iov = &iov,
 +         .msg_iovlen = 1,
-+         .msg_control = control,
-+         .msg_controllen = sizeof(control),
++         .msg_control = control.buf,
++         .msg_controllen = sizeof(control.buf),
 +      };
 +      struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
 +      c->cmsg_level = SOL_SOCKET;
@@ -272,51 +297,53 @@ index 0000000..54d6aff
 +      c->cmsg_len = CMSG_LEN(sizeof(fds));
 +      memcpy(CMSG_DATA(c), fds, sizeof(fds));
 +
-+      ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
++      ssize_t n;
++      do {
++         n = sendmsg(fd, &msg, MSG_NOSIGNAL);
++      } while (n < 0 && errno == EINTR);
++      const int send_errno = errno;
 +      if (n == (ssize_t)sizeof(hdr) && has_ahb)
 +         send_ahb(e.ahb, fd);
 +      close(e.dmabuf_fd);
 +      close(e.fence_fd);
++
++      mtx_lock(&frame_mutex);
++      frame_writer_busy = false;
 +      if (n != (ssize_t)sizeof(hdr)) {
++         atomic_fetch_add_explicit(&frame_dropped_count, 1, memory_order_relaxed);
 +         vkr_log("frame socket: send failed (%s), will reconnect",
-+                 strerror(errno));
-+         mtx_lock(&frame_mutex);
-+         if (frame_fd == fd)
-+            frame_drop_fd_locked();
-+         cnd_broadcast(&frame_cond);
-+         mtx_unlock(&frame_mutex);
++                 strerror(send_errno));
++         frame_mark_dead_locked(fd);
 +      }
++      cnd_broadcast(&frame_cond);
++      mtx_unlock(&frame_mutex);
 +   }
 +   return 0;
 +}
 +
-+/* Connector: periodic retry/reconnect for the socket lifetime. */
++/* Connector: periodic retry/reconnect for the process lifetime; the
++ * only thread that closes the connection fd. */
 +static int
 +frame_connector_main(void *arg)
 +{
 +   (void)arg;
-+   const char *path = getenv("KESTREL_FRAME_SOCKET");
-+   if (!path || !*path)
-+      return 0;
-+
 +   struct sockaddr_un addr = { .sun_family = AF_UNIX };
-+   if (strlen(path) >= sizeof(addr.sun_path)) {
-+      vkr_log("frame socket path too long: %s", path);
-+      return 0;
-+   }
-+   strcpy(addr.sun_path, path);
++   strcpy(addr.sun_path, frame_path);
 +
 +   for (;;) {
 +      int fd = -1;
++      int last_errno = 0;
 +      for (int waited = 0; waited < KESTREL_FRAME_CONNECT_MS;
 +           waited += KESTREL_FRAME_RETRY_MS) {
 +         fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
 +         if (fd < 0) {
 +            vkr_log("frame socket: socket() failed (%s)", strerror(errno));
-+            return 0;
++            frame_sleep_ms(KESTREL_FRAME_CONNECT_MS);
++            break;
 +         }
 +         if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
 +            break;
++         last_errno = errno;
 +         close(fd);
 +         fd = -1;
 +         frame_sleep_ms(KESTREL_FRAME_RETRY_MS);
@@ -324,54 +351,64 @@ index 0000000..54d6aff
 +      if (fd < 0) {
 +         vkr_log("frame socket: connect to %s failed after %d ms (%s); "
 +                 "retrying periodically",
-+                 path, KESTREL_FRAME_CONNECT_MS, strerror(errno));
++                 frame_path, KESTREL_FRAME_CONNECT_MS, strerror(last_errno));
 +         frame_sleep_ms(KESTREL_FRAME_CONNECT_MS);
 +         continue;
 +      }
 +
++      thrd_t th;
 +      mtx_lock(&frame_mutex);
 +      frame_fd = fd;
-+      mtx_unlock(&frame_mutex);
-+
-+      thrd_t th;
-+      if (thrd_create(&th, frame_reader_main, (void *)(intptr_t)fd) == thrd_success)
++      frame_dead = false;
++      frame_reader_running =
++         thrd_create(&th, frame_reader_main, (void *)(intptr_t)fd) == thrd_success;
++      if (frame_reader_running)
 +         thrd_detach(th);
++      /* wake the writer: queued registrations can go out now */
++      cnd_broadcast(&frame_cond);
 +
-+      /* Wait until the connection dies (reader/writer drops fd). */
-+      mtx_lock(&frame_mutex);
-+      while (frame_fd == fd)
++      /* Wait until the connection dies, then until no thread uses the
++       * fd any more; only then close it and forget it. */
++      while (!frame_dead)
 +         cnd_wait(&frame_cond, &frame_mutex);
++      while (frame_reader_running || frame_writer_busy)
++         cnd_wait(&frame_cond, &frame_mutex);
++      frame_fd = -1;
 +      mtx_unlock(&frame_mutex);
++      close(fd);
 +   }
 +   return 0;
 +}
 +
-+static void
-+frame_start_once(void)
++/* Returns false when the socket is disabled (env unset). */
++static bool
++frame_start(void)
 +{
 +   call_once(&frame_once, frame_init_once);
-+   mtx_lock(&frame_mutex);
-+   if (frame_started) {
-+      mtx_unlock(&frame_mutex);
-+      return;
-+   }
-+   frame_started = true;
-+   mtx_unlock(&frame_mutex);
++   if (!frame_path)
++      return false;
 +
-+   thrd_t th;
-+   if (thrd_create(&th, frame_writer_main, NULL) == thrd_success)
-+      thrd_detach(th);
-+   if (thrd_create(&th, frame_connector_main, NULL) == thrd_success)
-+      thrd_detach(th);
++   mtx_lock(&frame_mutex);
++   if (!frame_started) {
++      frame_started = true;
++      thrd_t th;
++      if (thrd_create(&th, frame_writer_main, NULL) == thrd_success)
++         thrd_detach(th);
++      if (thrd_create(&th, frame_connector_main, NULL) == thrd_success)
++         thrd_detach(th);
++   }
++   mtx_unlock(&frame_mutex);
++   return true;
 +}
 +
 +void
 +vkr_frame_socket_on_dmabuf_export(int dmabuf_fd, uint64_t size,
 +                                  struct AHardwareBuffer *ahb)
 +{
-+   frame_start_once();
++   if (!frame_start())
++      return;
 +
-+   int dup_fd = dup(dmabuf_fd);
++   int dup_fd = fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
 +   if (dup_fd < 0) {
 +      vkr_log("frame socket: dup dmabuf failed (%s)", strerror(errno));
 +      return;
@@ -379,8 +416,8 @@ index 0000000..54d6aff
 +   bool is_sync_file = false;
 +   int fence_fd = frame_export_fence(dmabuf_fd, &is_sync_file);
 +   if (fence_fd < 0) {
-+      close(dup_fd);
 +      vkr_log("frame socket: fence export failed (%s)", strerror(errno));
++      close(dup_fd);
 +      return;
 +   }
 +
@@ -409,15 +446,15 @@ index 0000000..54d6aff
 +   frame_queue[frame_q_tail] = e;
 +   frame_q_tail = (frame_q_tail + 1) % KESTREL_FRAME_QUEUE_LEN;
 +   frame_q_count++;
-+   cnd_signal(&frame_cond);
++   cnd_broadcast(&frame_cond);
 +   mtx_unlock(&frame_mutex);
 +}
 diff --git a/src/venus/vkr_frame_socket.h b/src/venus/vkr_frame_socket.h
 new file mode 100644
-index 0000000..ee9ee14
+index 00000000..cbabb0c4
 --- /dev/null
 +++ b/src/venus/vkr_frame_socket.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,113 @@
 +/*
 + * Copyright 2026 Kestrel contributors
 + * SPDX-License-Identifier: MIT
@@ -439,10 +476,25 @@ index 0000000..ee9ee14
 + * exported memories are single-export by construction
 + * (mem->exported), so there is no server-side reuse slot to hold.
 + *
-+ * Wire format (SOCK_SEQPACKET unix stream socket at the path given by
-+ * env KESTREL_FRAME_SOCKET; one message per registration):
++ * Delivery: registrations made before the first connection are
++ * queued (up to 64) and sent once connected, so a swapchain exported
++ * while the connect is still in progress is not lost. Registrations
++ * made while a dropped connection is being re-established are queued
++ * the same way; those already sent on a connection that later died
++ * are not replayed (the compositor and the render server share a
++ * session lifetime).
 + *
-+ *   struct kestrel_frame_header {   // little-endian, sent as-is, 40 bytes
++ * The fence is exported at registration time with
++ * DMA_BUF_IOCTL_EXPORT_SYNC_FILE(DMA_BUF_SYNC_READ): the writes a
++ * reader must wait for at that moment. Kernels without that ioctl
++ * (before 6.0, and so every kernel Kestrel supports today) get a
++ * pre-signaled eventfd instead; flags bit1 says which was sent.
++ *
++ * Wire format (SOCK_SEQPACKET unix socket at the path given by env
++ * KESTREL_FRAME_SOCKET; one message per registration):
++ *
++ *   struct kestrel_frame_header {   // little-endian, sent as-is, 40 bytes,
++ *                                   // no implicit padding
 + *      uint32_t magic;              // 0x4b46524d ("KFRM")
 + *      uint16_t version;            // 1
 + *      uint16_t type;               // 1 = registration, 2 = reuse (advisory)
@@ -452,6 +504,7 @@ index 0000000..ee9ee14
 + *                                   //   bit stays clear), bit1 fence fd is a
 + *                                   //   sync_file (else a pre-signaled
 + *                                   //   eventfd)
++ *      uint32_t reserved;           // 0
 + *      uint64_t tag;                // registration: server sequence,
 + *                                   //   starts at 1; reuse: echoes the tag
 + *      uint64_t size;               // registration: buffer size in bytes
@@ -464,11 +517,15 @@ index 0000000..ee9ee14
 + * handle follows via AHardwareBuffer_sendHandleToUnixSocket() on the
 + * same socket. Reuse messages are header-only.
 + *
-+ * Threading: a connector thread owns connect/reconnect (periodic
-+ * retry), a writer thread drains a bounded queue (64 registrations;
-+ * drop-on-full, the dispatch caller never blocks), and a
-+ * per-connection reader thread consumes reuse messages. Disabled
-+ * (no-op) unless KESTREL_FRAME_SOCKET is set.
++ * Threading: a connector thread owns the socket fd (connect with
++ * periodic retry, reconnect after a drop, and the only close()); the
++ * writer thread drains a bounded queue (64 registrations; drop-on-full,
++ * the dispatch caller never blocks) and the per-connection reader
++ * thread consumes reuse messages. A failing reader or writer only
++ * marks the connection dead and shutdown()s it; the connector closes
++ * the fd once neither is using it, so an fd number is never reused
++ * under a thread still holding it. Disabled (a true no-op: no threads,
++ * no dup, no ioctl) unless KESTREL_FRAME_SOCKET is set.
 + */
 +
 +#ifndef VKR_FRAME_SOCKET_H
@@ -481,6 +538,7 @@ index 0000000..ee9ee14
 +   uint16_t version;
 +   uint16_t type;
 +   uint32_t flags;
++   uint32_t reserved;
 +   uint64_t tag;
 +   uint64_t size;
 +   uint32_t width;
@@ -496,6 +554,8 @@ index 0000000..ee9ee14
 +
 +_Static_assert(sizeof(struct kestrel_frame_header) == 40,
 +               "kestrel frame header must stay 40 bytes");
++_Static_assert(__builtin_offsetof(struct kestrel_frame_header, tag) == 16,
++               "kestrel frame header must have no implicit padding");
 +
 +struct AHardwareBuffer;
 +

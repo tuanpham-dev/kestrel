@@ -1,5 +1,5 @@
 diff --git a/server/render_worker.c b/server/render_worker.c
-index 6073cf5..30ddbc8 100644
+index 6073cf59..30ddbc83 100644
 --- a/server/render_worker.c
 +++ b/server/render_worker.c
 @@ -30,7 +30,9 @@
@@ -58,7 +58,7 @@ index 6073cf5..30ddbc8 100644
     char fd_str[16];
     char id_str[16];
 diff --git a/src/proxy/proxy_server.c b/src/proxy/proxy_server.c
-index 0f24c36..c82ece4 100644
+index 0f24c365..c82ece49 100644
 --- a/src/proxy/proxy_server.c
 +++ b/src/proxy/proxy_server.c
 @@ -5,7 +5,9 @@
