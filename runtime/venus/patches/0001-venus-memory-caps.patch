@@ -168,8 +168,8 @@ index 7345b25e..51dd2f78 100644
 +{
 +   bool ok = false;
 +   vkr_caps_lock();
-+   if (ctx->mem_bytes + size <= VKR_CAPS_BYTES_PER_CLIENT &&
-+       vkr_caps_total_bytes + size <= VKR_CAPS_BYTES_TOTAL) {
++   if (size <= VKR_CAPS_BYTES_PER_CLIENT - ctx->mem_bytes &&
++       size <= VKR_CAPS_BYTES_TOTAL - vkr_caps_total_bytes) {
 +      ctx->mem_bytes += size;
 +      vkr_caps_total_bytes += size;
 +      ok = true;
