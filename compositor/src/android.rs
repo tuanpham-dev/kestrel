@@ -304,7 +304,7 @@ fn resolve_xkb_root(xkb_root: &str, rootfs: Option<&std::path::Path>) -> String 
     xkb_root.to_string()
 }
 
-fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::GuestLaunch>, gpu: bool, rx: channel::Channel<Cmd>) -> Result<(), Box<dyn std::error::Error>> {
+fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::GuestLaunch>, driver: crate::backend::Driver, rx: channel::Channel<Cmd>) -> Result<(), Box<dyn std::error::Error>> {
     std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
     let xkb_root = resolve_xkb_root(&xkb_root, guest.as_ref().map(|g| g.rootfs.as_path()));
     log::info!("xkb data: {xkb_root}");
@@ -315,7 +315,7 @@ fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::Gue
     if let Err(e) = crate::video::start(&format!("{runtime_dir}/kestrel-video")) {
         log::error!("video service: {e}");
     }
-    let mut server = Server::new(Box::new(AndroidBackend::new(allocator.clone())?))?;
+    let mut server = Server::new(Box::new(AndroidBackend::new(allocator.clone(), driver)?))?;
     if let Some(w) = PENDING_WINDOW.lock().unwrap().take() {
         server.state.with_backend(|b| b.as_any().downcast_mut::<AndroidBackend>().unwrap().set_window(Some(w.into_raw())));
     }
@@ -331,7 +331,7 @@ fn run(runtime_dir: String, xkb_root: String, guest: Option<crate::xwayland::Gue
     server.listen("wayland-0")?;
     log::info!("listening on {runtime_dir}/wayland-0");
     if let Some(g) = guest {
-        if let Err(e) = server.start_xwayland(&g, gpu) {
+        if let Err(e) = server.start_xwayland(&g, driver) {
             log::error!("Xwayland: {e}");
         }
     }
@@ -396,8 +396,9 @@ pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeStart(
     launcher: JString,
     rootfs: JString,
     state_dir: JString,
-    gpu: jni::sys::jboolean,
+    driver: jni::sys::jint,
     user: JString,
+    tools: JString,
 ) {
     if JVM.get().is_none() {
         if let (Ok(vm), Ok(cls)) = (env.get_java_vm(), env.new_global_ref(&class)) {
@@ -413,7 +414,7 @@ pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeStart(
     let dir: String = env.get_string(&runtime_dir).map(Into::into).unwrap_or_default();
     let xkb: String = env.get_string(&xkb_root).map(Into::into).unwrap_or_default();
     let mut s = |j: &JString| -> String { env.get_string(j).map(Into::into).unwrap_or_default() };
-    let (launcher, rootfs, state_dir) = (s(&launcher), s(&rootfs), s(&state_dir));
+    let (launcher, rootfs, state_dir, tools) = (s(&launcher), s(&rootfs), s(&state_dir), s(&tools));
     // the desktop user is the account of uid 70000, whatever it is called after a rename;
     // the app resolves it from the guest's passwd and passes it here
     let user = s(&user);
@@ -424,8 +425,10 @@ pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeStart(
         state: state_dir.into(),
         run: dir.clone().into(),
         user,
+        tools: tools.into(),
     });
-    let gpu = gpu != 0;
+    let driver = crate::backend::Driver::from_ordinal(driver);
+    log::info!("graphics driver: {driver:?}");
     let (tx, rx) = channel::channel();
     *cmds = Some(tx);
     thread::Builder::new()
@@ -438,7 +441,7 @@ pub extern "system" fn Java_app_kestrel_linux_Compositor_nativeStart(
             }
             unsafe { libc::prctl(libc::PR_SET_NAME, c"kestrel-comp".as_ptr() as libc::c_ulong, 0, 0, 0) };
             // whatever happens (error or panic), the slot is cleared so the app can start again
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(dir, xkb, guest, gpu, rx)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(dir, xkb, guest, driver, rx)));
             match r {
                 Ok(Err(e)) => log::error!("compositor stopped: {e}"),
                 Err(_) => log::error!("compositor panicked; it can be started again"),

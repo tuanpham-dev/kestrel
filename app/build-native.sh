@@ -60,7 +60,12 @@ if [ ! -x "$Z/programs/zstd" ] || [ "$(cat "$Z/.kestrel-stamp" 2>/dev/null)" != 
 fi
 cp "$Z/programs/zstd" "$STAGE/libzstd_cli.so"
 
-# the Venus render server is not packed until the app starts it: build it on its own with tools/build-virglrenderer.sh
+# the Venus render server (pinned virglrenderer + Kestrel patches, stamp-checked inside)
+tools/build-virglrenderer.sh
+cp runtime/out/venus/libkestrel_venus_server.so runtime/out/venus/libkestrel_venus_render.so "$STAGE/"
+# the probe worker the app runs before a Venus start (identity enumeration, then the route test-allocation), one phase per process
+"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang" -O2 -Wall -fPIE -pie -ffile-prefix-map="$R=." \
+  -o "$STAGE/libkestrel_venus_probe.so" runtime/venus/probe.c -ldl
 
 # Every library must import only what Android 12 (API 31) has; the check also runs in every gradle build (checkNativeImports)
 tools/check-native-imports.sh "$STAGE"

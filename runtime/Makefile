@@ -46,13 +46,16 @@ clean:
 
 # Guest-side binaries (glibc, arm64), installed into the rootfs.
 GUEST_CC ?= aarch64-linux-gnu-gcc
-guest: $(OUT)/kestrel-init $(OUT)/trapbench $(OUT)/libkestrel-root.so $(OUT)/kestrel-bwrap-cap
+guest: $(OUT)/kestrel-init $(OUT)/trapbench $(OUT)/libkestrel-root.so $(OUT)/kestrel-bwrap-cap $(OUT)/kestrel-venus-selftest
 # root mode's preload: the KGSL node's DRM version, SysV shared memory
 $(OUT)/libkestrel-root.so: drmshim/kestrel-drm.c drmshim/kestrel-sysv.c $(OUT)/.flags-guest | $(OUT)
 	$(GUEST_CC) $(PREFIX_MAP) -O2 -Wall -Werror -shared -fPIC -o $@ drmshim/kestrel-drm.c drmshim/kestrel-sysv.c -ldl -lpthread
 # root-mode Flatpak launcher trampoline: ambient CAP_SYS_ADMIN+CAP_SYS_CHROOT (see the .c file)
 $(OUT)/kestrel-bwrap-cap: launcher/kestrel-bwrap-cap.c $(OUT)/.flags-guest | $(OUT)
 	$(GUEST_CC) $(PREFIX_MAP) -O2 -Wall -Werror -o $@ $<
+# the Venus session self-test (runs from the tools bundle before the desktop): dlopens the session's Mesa, no link-time dependency
+$(OUT)/kestrel-venus-selftest: venus/selftest.c $(OUT)/.flags-guest | $(OUT)
+	$(GUEST_CC) $(PREFIX_MAP) -O2 -Wall -Werror -o $@ $< -ldl
 $(OUT)/kestrel-init: init/kestrel-init.c $(OUT)/.flags-guest | $(OUT)
 	$(GUEST_CC) $(PREFIX_MAP) -O2 -Wall -Wno-format-truncation -Wno-unused-result -o $@ $<
 $(OUT)/trapbench: bench/trapbench.c $(OUT)/.flags-guest | $(OUT)

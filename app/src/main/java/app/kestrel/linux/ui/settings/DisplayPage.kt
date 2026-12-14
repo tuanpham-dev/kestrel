@@ -67,12 +67,12 @@ class DisplayPage(c: SettingsCtx) : Page(c) {
         }
 
         val graphics = c.ui.section("Graphics")
-        val hasAdreno = java.io.File("/dev/kgsl-3d0").exists()
+        val detection = GpuDetection.read(c.host)
         lateinit var flatpakRow: android.view.ViewGroup
         lateinit var flatpakSwitch: android.widget.Switch
         lateinit var flatpakSummary: android.widget.TextView
         fun applyFlatpakRow(gpuSetting: Boolean) {
-            val st = FlatpakGpuRow.state(gpuSetting, hasAdreno)
+            val st = FlatpakGpuRow.state(gpuSetting, detection)
             flatpakRow.isEnabled = st.enabled
             flatpakRow.isClickable = st.enabled
             flatpakRow.isFocusable = st.enabled
@@ -81,14 +81,18 @@ class DisplayPage(c: SettingsCtx) : Page(c) {
             flatpakSummary.text = st.summary
             flatpakRow.contentDescription = "GPU for Flatpak apps. " + st.summary
         }
-        c.ui.switch(graphics, "GPU rendering", "Off: software rendering, for troubleshooting. Applies the next time Linux starts", c.info()?.gpu ?: true) { on ->
+        c.ui.switch(graphics, "GPU rendering", GpuWording.renderingSummary(detection,
+            paused = (c.info()?.gpu ?: true) && app.kestrel.linux.session.GpuBreaker.forState(c.paths.stateOf(c.systemId)).isSet), c.info()?.gpu ?: true) { on ->
+            val was = c.info()?.gpu ?: true
+            // off to on clears this system's crash-loop breaker, so the detected driver is tried again
+            app.kestrel.linux.session.GpuBreaker.forState(c.paths.stateOf(c.systemId)).onSwitchChanged(was, on)
             if (c.isActive) c.prefs.edit().putBoolean("gpu", on).apply()
             c.setSystem { it.copy(gpu = on) }
             applyFlatpakRow(on)
             restart.show("GPU rendering ${if (on) "on" else "off"} applies after Restart Linux.")
         }
         flatpakSwitch = c.ui.switch(graphics, "GPU for Flatpak apps",
-            FlatpakGpuRow.state(c.info()?.gpu ?: true, hasAdreno).summary, c.info()?.flatpakGpu ?: true) { on ->
+            FlatpakGpuRow.state(c.info()?.gpu ?: true, detection).summary, c.info()?.flatpakGpu ?: true) { on ->
             c.setSystem { it.copy(flatpakGpu = on) }
             if (c.isRunning) app.kestrel.linux.session.SessionMode.writeFlatpakGpu(c.paths.run, on)
         }

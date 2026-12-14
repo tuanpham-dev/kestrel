@@ -209,6 +209,8 @@ struct DecoSurf {
 }
 
 pub struct AndroidBackend {
+    /// What draws the guest's graphics: decides the `linux-dmabuf` main device.
+    driver: crate::backend::Driver,
     /// Matches clients' dmabufs to AHardwareBuffers.
     pub allocator: Arc<Allocator<AhbBacking>>,
     /// Root layers by host window: 0 = the desktop Activity, others = per-app windows.
@@ -241,7 +243,7 @@ unsafe extern "C" fn on_commit(ctx: *mut c_void, _stats: *mut sys::ASurfaceTrans
 impl AndroidBackend {
     /// Fails (instead of aborting the process on an invalid descriptor) when the system refuses a
     /// descriptor, as a session that starts and ends at once can leave it short of them.
-    pub fn new(allocator: Arc<Allocator<AhbBacking>>) -> std::io::Result<Self> {
+    pub fn new(allocator: Arc<Allocator<AhbBacking>>, driver: crate::backend::Driver) -> std::io::Result<Self> {
         let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if wake < 0 {
             return Err(std::io::Error::last_os_error());
@@ -271,6 +273,7 @@ impl AndroidBackend {
             .unwrap();
         let clock = timing::Clock::start(wake.try_clone()?)?;
         Ok(AndroidBackend {
+            driver,
             clock,
             last_apply: std::time::Instant::now(),
             refresh: 60_000,
@@ -527,8 +530,14 @@ impl Backend for AndroidBackend {
     }
 
     fn dmabuf_device(&self) -> Option<u64> {
+        // the node is stat'd here, Android-side: a guest's view of /dev has neither device
+        let node = self.driver.dmabuf_node()?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        (unsafe { libc::stat(c"/dev/kgsl-3d0".as_ptr(), &mut st) } == 0).then_some(st.st_rdev as u64)
+        let ok = unsafe { libc::stat(node.as_ptr(), &mut st) } == 0;
+        if !ok {
+            log::warn!("linux-dmabuf: no {} ({}), no dmabuf global", node.to_string_lossy(), std::io::Error::last_os_error());
+        }
+        ok.then_some(st.st_rdev as u64)
     }
 
     fn wake_fd(&self) -> Option<RawFd> {

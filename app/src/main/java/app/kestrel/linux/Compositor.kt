@@ -23,9 +23,12 @@ object Compositor {
      * [xkbRoot] holds the xkb keymap data (the guest's /usr/share/X11/xkb). [launcher], [rootfs] and
      * [state] let it start Xwayland inside the guest as the desktop user [user] (the name of the
      * passwd entry of uid 70000, which a rename changes); an empty launcher means no Xwayland.
+     * [driver] is the session's recorded choice: it decides the linux-dmabuf device and Xwayland's launch and environment.
+     * [toolsDir] is the unpacked guest tools (the Venus environment overlay Xwayland starts with), empty when there are none.
      */
-    fun start(runtimeDir: String, xkbRoot: String, launcher: String, rootfs: String, state: String, gpu: Boolean, user: String) {
-        nativeStart(runtimeDir, xkbRoot, launcher, rootfs, state, gpu, user)
+    fun start(runtimeDir: String, xkbRoot: String, launcher: String, rootfs: String, state: String, driver: app.kestrel.linux.session.Driver, user: String, toolsDir: String) {
+        // the ordinals are the native side's (SOFTWARE 0, TURNIP 1, VENUS 2)
+        nativeStart(runtimeDir, xkbRoot, launcher, rootfs, state, driver.ordinal, user, toolsDir)
     }
 
     /**
@@ -436,15 +439,15 @@ object Compositor {
     fun frames(): Long = nativeFrames()
 
     /**
-     * What draws Linux's graphics, for the performance overlay: the Turnip driver on the Adreno GPU
-     * (the KGSL device exists and the system's GPU setting is on), else software rendering.
+     * What draws Linux's graphics, for the performance overlay: read from the session-driver state recorded at
+     * session start (the one choice every consumer reads); an absent file is software rendering.
      */
-    fun graphics(ctx: android.content.Context): String {
-        val p = app.kestrel.linux.session.Paths(ctx)
-        val on = (app.kestrel.linux.session.Systems.of(ctx).get(app.kestrel.linux.session.SessionService.stateSystem ?: p.system)?.gpu ?: true) &&
-            java.io.File("/dev/kgsl-3d0").exists()
-        return if (on) "GPU · Turnip" else "Software rendering"
-    }
+    fun graphics(ctx: android.content.Context): String =
+        when (app.kestrel.linux.session.SessionMode.readDriver(app.kestrel.linux.session.Paths(ctx).run)) {
+            app.kestrel.linux.session.Driver.TURNIP -> "GPU · Turnip"
+            app.kestrel.linux.session.Driver.VENUS -> "GPU · Android driver (experimental)"
+            app.kestrel.linux.session.Driver.SOFTWARE -> "Software rendering"
+        }
 
     /** Offers Android's clipboard text to Linux. */
     fun setClipboard(text: String) = nativeSetClipboard(text)
@@ -596,7 +599,7 @@ object Compositor {
     }
 
     @JvmStatic private external fun nativeCaptureLost()
-    @JvmStatic private external fun nativeStart(runtimeDir: String, xkbRoot: String, launcher: String, rootfs: String, state: String, gpu: Boolean, user: String)
+    @JvmStatic private external fun nativeStart(runtimeDir: String, xkbRoot: String, launcher: String, rootfs: String, state: String, driver: Int, user: String, tools: String)
     @JvmStatic private external fun nativeSetSurface(surface: Surface?)
     @JvmStatic private external fun nativeStop()
     @JvmStatic private external fun nativeSetScale(scale: Float)

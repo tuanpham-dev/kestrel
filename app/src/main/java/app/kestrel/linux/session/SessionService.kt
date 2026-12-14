@@ -49,7 +49,7 @@ class SessionService : Service() {
         live = this
         paths = Paths(this)
         CatalogCheck.init(applicationContext)
-        supervisor = Supervisor(paths, GuestTools(applicationContext, paths), GuestMesa(applicationContext, paths), CatalogStore.of(applicationContext, paths)) { s -> onState(s) }
+        supervisor = Supervisor(paths, GuestTools(applicationContext, paths), GuestMesa(applicationContext, paths), CatalogStore.of(applicationContext, paths), applicationContext.getSharedPreferences("desktop", Context.MODE_PRIVATE)) { s -> onState(s) }
         audio = app.kestrel.linux.audio.AudioBridge(applicationContext, paths)
         host = app.kestrel.linux.integration.HostRequests(applicationContext, paths)
         power = Power(applicationContext)
@@ -113,7 +113,8 @@ class SessionService : Service() {
             paths.run.mkdirs()
             GuestDesktop.clear(paths) // the file is the guest's answer for this session only
             // the several-apps record and the installer's capabilities are this session's (Install apps reads them; a stale one would answer for the last session)
-            for (n in listOf("multi-record", "desktop-caps")) File(paths.run, n).delete()
+            // (session-driver likewise: absent reads as software until this start records its choice)
+            for (n in listOf("multi-record", "desktop-caps", "session-driver")) File(paths.run, n).delete()
             // the extension's files in the run folder are the last session's too
             PcShare.instance.clearRun(paths.run)
             // the compositor may still be running (the guest ended on its own): never delete its
@@ -125,15 +126,29 @@ class SessionService : Service() {
             val info = Systems.of(this).get(id)
             Systems.writeLinks(paths.run, info?.links ?: "android") // where links open, read by kestrel-open
             publish(Supervisor.State.Starting, id)
-            val gpu = (info?.gpu ?: true) && File("/dev/kgsl-3d0").exists()
             // root mode: the SELinux rules go into the running policy again (Magisk loads
             // its module at boot; this covers a module installed since)
             val root = app.kestrel.linux.session.RootMode.enabled(this, id)
             supervisor.root = root
             if (root) thread(name = "kestrel-root-prepare") { app.kestrel.linux.session.RootMode.prepareStart(this, paths, id) }.join(8_000)
-            // the guest tools first: nothing the compositor spawns then overlaps the unpack;
-            // off the main thread, with a bound so a slow unpack does not hold the service up
-            thread(name = "kestrel-tools-prepare") { supervisor.prepareTools() }.join(15_000)
+            // the start's synchronous part: the guest tools and Mesa ensured (nothing the compositor spawns overlaps the unpack),
+            // the attempt and token made, and the driver chosen once (Venus: render server spawned and probed) and recorded.
+            // The whole chain (preparation, compositor, launcher) runs on one worker thread, so onStartCommand never blocks:
+            // only the probe phases have deadlines (their own); a slow tools/Mesa unpack takes as long as it takes (0.2.3 behaviour).
+            // A null result is a Stop that ended the attempt meanwhile.
+            thread(name = "kestrel-session-start") {
+            val b = supervisor.beginStart(info?.gpu ?: true)
+            if (b == null) {
+                Log.w(TAG, "the start's preparation was ended by a Stop")
+                return@thread
+            }
+            val driver = b.driver
+            // Plasma on a distribution whose KWin finds its GPU only through the render node cannot run without a render node:
+            // a software session, and a Venus one (no node, no linux-dmabuf global for KWin's software device: black desktop),
+            // starts that system on XFCE instead (the stored choice is unchanged, so the next Turnip session returns to Plasma)
+            val notes = ArrayList<String>()
+            val xfce = driver != Driver.TURNIP && plasmaNeedsGpu(Compositor.desktop(this, id), info?.distro.orEmpty()) && Compositor.desktopInstalled(this, id, "xfce")
+            if (xfce) notes.add("desktop: XFCE instead of KDE Plasma (the session driver is ${driver.name.lowercase()}: ${b.choice.reason.name.lowercase()})")
             Compositor.context = applicationContext
             app.kestrel.linux.input.ImeBridge.resetPublished()
             app.kestrel.linux.input.ImeBridge.init { root ->
@@ -141,7 +156,7 @@ class SessionService : Service() {
             }
             Compositor.start(
                 paths.run.path, File(paths.rootfs, "usr/share/X11/xkb").path,
-                paths.launcher.path, paths.rootfs.path, paths.state.path, gpu, paths.desktopUser(id),
+                paths.launcher.path, paths.rootfs.path, paths.state.path, driver, paths.desktopUser(id), b.toolsDir?.path.orEmpty(),
             )
             Compositor.sessionStarted()
             Compositor.resendSurface()
@@ -149,7 +164,7 @@ class SessionService : Service() {
             // create its surface again, which is where the scale is otherwise sent
             Compositor.setScale(Compositor.desktopScale(this, id))
             if (Compositor.lastRefresh > 0f) Compositor.setRefresh(Compositor.lastRefresh)
-            Compositor.sessionDesktop = Compositor.desktopChoice(this, id)
+            Compositor.sessionDesktop = if (xfce) (if (info?.shell == true) "touch" else "xfce") else Compositor.desktopChoice(this, id)
             Compositor.setNested(Compositor.nestedDesktop(this))
             Compositor.setNestedDesktop(if (Compositor.nestedDesktop(this)) Compositor.sessionDesktop ?: "" else "")
             Compositor.setTouch(Compositor.touchDesktop(this))
@@ -157,10 +172,9 @@ class SessionService : Service() {
             Compositor.setTouchSlop(8f * resources.displayMetrics.density)
             Compositor.setTouchChoices(app.kestrel.linux.input.TouchChoices.wire(this, id))
             Compositor.setPerApp(Compositor.perAppWanted(this))
-            // off the main thread: starting a process can block for long (an ANR at 20 s); a stop
-            // meanwhile waits for it (start and stop are synchronized)
-            thread(name = "kestrel-session-start") {
-                supervisor.start(DnsProxy.port, gpu, guestEnv(id, info))
+            Compositor.applyTheme(this)
+            // a stop meanwhile waits for the launcher start (start and stop are synchronized)
+                supervisor.start(DnsProxy.port, b, guestEnv(id, info) + (if (xfce) listOf("KESTREL_DESKTOP=xfce") else emptyList()), notes)
                 // the shell is on in the system's metadata but its libraries are missing (about 5 MB): install them
                 // now, so the next start has the shell (kestrel-init started the desktop without it this time)
                 // (not in Finish install's own session: it installs the shell itself, step 5)
@@ -178,7 +192,6 @@ class SessionService : Service() {
             audio.start()
             host.start()
             power.start()
-            Compositor.applyTheme(this)
             watchGuest(gen)
         }
         return START_STICKY
@@ -378,6 +391,9 @@ class SessionService : Service() {
         const val ACTION_STOP = "app.kestrel.linux.STOP"
         const val ACTION_REFRESH = "app.kestrel.linux.REFRESH"
         const val ACTION_STOP_EXTENSION = "app.kestrel.linux.STOP_EXTENSION"
+
+        /** KDE Plasma of a distribution whose KWin (6.8 and newer) finds its GPU only through the render node (Fedora, Arch Linux ARM; a Venus session has none either; a system the wizard made names its distribution by image id, `fedora-45`). */
+        fun plasmaNeedsGpu(desktop: String, distro: String) = desktop == "plasma" && (distro == "fedora" || distro.startsWith("fedora-") || distro.startsWith("arch"))
 
         @Volatile private var live: SessionService? = null
 

@@ -46,13 +46,17 @@ class DesktopPage(c: SettingsCtx) : Page(c) {
 
     /**
      * KDE Plasma of a distribution whose KWin (6.8 and newer) finds its GPU only through the render
-     * node (Fedora, Arch Linux ARM) cannot start with Kestrel's GPU rendering off: the reason, or null.
+     * node (Fedora, Arch Linux ARM) cannot start with Kestrel's GPU rendering off, nor on Android's
+     * graphics driver (Venus), where the session starts XFCE instead: the reason, or null.
      */
     private fun needsGpu(d: String): String? {
         val info = c.info() ?: return null
-        val distro = info.distro
-        if (d != "plasma" || info.gpu || !(distro == "fedora" || distro.startsWith("arch"))) return null
-        return "KDE Plasma needs GPU rendering here. Turn it on in Display, then choose it."
+        if (!app.kestrel.linux.session.SessionService.plasmaNeedsGpu(d, info.distro)) return null
+        if (!info.gpu) return "KDE Plasma needs GPU rendering here. Turn it on in Display, then choose it."
+        // Android's graphics driver (Venus) gives KWin no GPU of its own: the session starts XFCE instead
+        val gpu = GpuDetection.read(c.host)
+        if (!gpu.turnip || gpu.venus) return "KDE Plasma on this system needs a Snapdragon GPU. Choose XFCE or GNOME."
+        return null
     }
 
     /** The image index entry of this system's distribution; null until the index is read, or when it lists none. */

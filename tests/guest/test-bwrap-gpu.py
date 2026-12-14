@@ -104,7 +104,8 @@ CUR_LIBS = {"libc.so.6": ({"malloc"}, {"GLIBC_2.34", "GLIBC_2.35"}), "libx.so.1"
 
 def setup(tmp, *, session="gpu=on\nbackend=trap\nrootfs=/data/user/0/app.kestrel.linux/files/s-x\n",
           switch=None, cur=True, compat=True, alloc=True, video=True, driver=True,
-          libs=None, cur_needs=CUR_NEEDS, compat_needs=COMPAT_NEEDS, runtime_name="runtime1"):
+          libs=None, cur_needs=CUR_NEEDS, compat_needs=COMPAT_NEEDS, runtime_name="runtime1",
+          venus=False, vtest=True, manifest=True, node=True):
     mesa = os.path.join(tmp, "mesa")
     run = os.path.join(tmp, "run")
     tools = os.path.join(tmp, "tools")
@@ -116,6 +117,13 @@ def setup(tmp, *, session="gpu=on\nbackend=trap\nrootfs=/data/user/0/app.kestrel
         write(os.path.join(mesa, "FLATPAK-NEEDS"), needs_text(*cur_needs))
     if compat:
         write(os.path.join(mesa, "compat", "FLATPAK-NEEDS"), needs_text(*compat_needs))
+    if venus and session is not None:
+        session += "driver=venus\n"
+    if venus and manifest:
+        for tree in (mesa, os.path.join(mesa, "compat")):
+            write(os.path.join(tree, "share/vulkan/icd.d/virtio_icd.aarch64.json"), "{}")
+    if venus and vtest:
+        make_socket(os.path.join(run, "venus-vtest"))
     if session is not None:
         write(os.path.join(run, "session-mode"), session)
     if switch is not None:
@@ -133,6 +141,9 @@ def setup(tmp, *, session="gpu=on\nbackend=trap\nrootfs=/data/user/0/app.kestrel
         body = "".join(f"def {x}\n" for x in sorted(defines)) + "".join(f"verdef {x}\n" for x in sorted(vers))
         write(os.path.join(libdir, soname), body if body else "BROKEN" if soname == "broken.so" else "")
     m.MESA, m.TOOLS_LIB, m.RUN = mesa, tools, run
+    m.VA_NODE = os.path.join(tmp, "dev", "dri", "renderD128")  # the video entry's display node (a plain file here)
+    if node:
+        write(m.VA_NODE, "")
     m.elf_exports = fake_elf_exports
     m.pwd = FakePwd(home)
     m._HOOKS = {}
@@ -854,6 +865,232 @@ def build_root_tools_fail_falls_to_software(tmp):
     assert p["mode"] == "gpu" and p["root"] is True, p
     env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), ctx["tools"])
     assert env.get("GALLIUM_DRIVER") == "llvmpipe", env
+
+
+
+def _venus_gpu_plan(ctx):
+    p = plan(ctx)
+    assert p["mode"] == "gpu" and p["driver"] == "venus", p
+    return p
+
+
+@case
+def legacy_state_is_turnip(tmp):
+    # no driver line (and driver=turnip): the Turnip branch, with no Venus variable
+    for extra in ("", "driver=turnip\n"):
+        ctx = setup(tmp + "/" + str(len(extra)), session="gpu=on\nbackend=trap\n" + extra)
+        p = plan(ctx)
+        assert p["mode"] == "gpu" and p["driver"] == "turnip", p
+        e = m.env_gpu({}, p)
+        assert e["VK_DRIVER_FILES"].endswith("freedreno_icd.aarch64.json"), e
+        assert "VTEST_SOCKET_NAME" not in e and "VN_PERF" not in e, e
+        assert e["KESTREL_ALLOC_SOCKET"] == m.SOCK_DIR + "/kestrel-alloc", e
+
+
+@case
+def unknown_driver_is_software(tmp):
+    ctx = setup(tmp, session="gpu=on\nbackend=trap\ndriver=direct\n")
+    p = plan(ctx)
+    assert p["mode"] == "software" and not p["notify"], p
+
+
+@case
+def venus_env_exact(tmp):
+    ctx = setup(tmp, venus=True)
+    p = _venus_gpu_plan(ctx)
+    t = ctx["mesa"]
+    e = m.env_gpu({"KESTREL_ALLOC_SOCKET": "/run/kestrel/kestrel-alloc", "KWIN_RENDER_NODES": "/dev/dri/x",
+                   "LIBGL_ALWAYS_SOFTWARE": "1"}, p)
+    expect = {
+        "VK_DRIVER_FILES": t + "/share/vulkan/icd.d/virtio_icd.aarch64.json",
+        "VTEST_SOCKET_NAME": m.SOCK_DIR + "/venus-vtest",
+        "VN_PERF": "no_fence_feedback",
+        "MESA_VK_WSI_DEBUG": "sw",
+        "__EGL_VENDOR_LIBRARY_FILENAMES": t + "/share/glvnd/egl_vendor.d/50_kestrel.json",
+        "DRIRC_CONFIGDIR": t + "/share/drirc.d",
+        "__GLX_VENDOR_LIBRARY_NAME": "kestrel",
+        "MESA_LOADER_DRIVER_OVERRIDE": "zink",
+        "GALLIUM_DRIVER": "zink",
+        "LD_LIBRARY_PATH": t + "/lib/aarch64-linux-gnu:" + t + "/lib",
+        "LIBVA_DRIVER_NAME": "kestrel",
+        "LIBVA_DRIVERS_PATH": ctx["tools"] + "/dri",
+        "KESTREL_VIDEO_SOCKET": m.SOCK_DIR + "/kestrel-video",
+    }
+    assert e == expect, e  # also: no allocator env, no render node, no forced software
+
+
+@case
+def venus_compat_tree(tmp):
+    libs = {"libc.so.6": ({"malloc"}, {"GLIBC_2.35"})}
+    ctx = setup(tmp, venus=True, libs=libs)
+    p = _venus_gpu_plan(ctx)
+    assert p["tree"] == ctx["mesa"] + "/compat", p
+    assert m.env_gpu({}, p)["VK_DRIVER_FILES"] == ctx["mesa"] + "/compat" + m.VENUS_ICD
+
+
+@case
+def venus_without_allocator_socket_still_draws(tmp):
+    # the allocator is not a Venus prerequisite; without it only the video driver is off
+    ctx = setup(tmp, venus=True, alloc=False)
+    p = _venus_gpu_plan(ctx)
+    assert p["video"] is False, p
+
+
+@case
+def venus_socket_missing_is_software(tmp):
+    ctx = setup(tmp, venus=True, vtest=False)  # the allocator socket is there: still never Turnip
+    p = plan(ctx)
+    assert p["mode"] == "software" and p["driver"] == "software" and not p["notify"], p
+
+
+@case
+def venus_selftest_failed_is_software(tmp):
+    ctx = setup(tmp, venus=True)
+    write(os.path.join(tmp, "run", "venus-selftest-failed"), "no EGL display\n")
+    p = plan(ctx)
+    assert p["mode"] == "software" and p["reason"] == "venus-selftest-failed", p
+
+
+@case
+def venus_manifest_missing_is_software(tmp):
+    ctx = setup(tmp, venus=True, manifest=False)
+    p = plan(ctx)
+    assert p["mode"] == "software" and p["reason"] == "venus-manifest-missing", p
+    libs = {"libc.so.6": ({"malloc"}, {"GLIBC_2.35"})}  # compat tree lacks it
+    ctx = setup(tmp + "/c", venus=True, libs=libs)
+    os.remove(ctx["mesa"] + "/compat" + m.VENUS_ICD)
+    p = plan(ctx)
+    assert p["mode"] == "software" and p["reason"] == "venus-manifest-missing", p
+
+
+@case
+def venus_switch_off_and_opt_out(tmp):
+    ctx = setup(tmp, venus=True, switch="off\n")
+    p = plan(ctx)
+    assert p["mode"] == "software" and not p["notify"], p
+    ctx = setup(tmp + "/b", venus=True)
+    p = plan(ctx, {"KESTREL_FLATPAK_GPU": "0"})
+    assert p["mode"] == "software" and not p["notify"], p
+    ctx = setup(tmp + "/c", venus=True, session="gpu=off\nbackend=trap\n")
+    assert plan(ctx)["mode"] == "software"
+
+
+@case
+def software_env_drops_the_sw_wsi_switch(tmp):
+    # a Venus session's MESA_VK_WSI_DEBUG=sw must not follow the app into a software fallback
+    got = m.env_software({"MESA_VK_WSI_DEBUG": "sw", "KEEP": "1"})
+    assert got == {"GALLIUM_DRIVER": "llvmpipe", "LIBGL_ALWAYS_SOFTWARE": "1", "KEEP": "1"}, got
+
+
+@case
+def software_env_has_no_venus_variable(tmp):
+    got = m.env_software({"VTEST_SOCKET_NAME": "/run/kestrel/venus-vtest", "VN_PERF": "no_fence_feedback",
+                          "VK_DRIVER_FILES": "/x", "KEEP": "1"})
+    assert got == {"GALLIUM_DRIVER": "llvmpipe", "LIBGL_ALWAYS_SOFTWARE": "1", "KEEP": "1"}, got
+
+
+def _mounts(tmp):
+    return [c[1:] for c in m.libc.calls if c[0] == "mount"]
+
+
+@case
+def build_venus_binds(tmp):
+    ctx = setup(tmp, venus=True)
+    p = _venus_gpu_plan(ctx)
+    env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), "never-matches")
+    assert env.get("GALLIUM_DRIVER") == "zink" and "LIBVA_DRIVER_NAME" in env, env
+    srcs = {src for src, _dst in _mounts(tmp)}
+    for want in (ctx["mesa"], ctx["run"] + "/venus-vtest", ctx["run"] + "/kestrel-alloc",
+                 ctx["run"] + "/kestrel-video", ctx["tools"]):
+        assert want in srcs, (want, srcs)
+    assert m.VA_NODE in srcs, srcs  # the VA display node goes in with the video group
+
+
+@case
+def build_venus_socket_fail_falls_to_software(tmp):
+    ctx = setup(tmp, venus=True)
+    p = _venus_gpu_plan(ctx)
+    env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), "venus-vtest")
+    assert env.get("GALLIUM_DRIVER") == "llvmpipe" and "VTEST_SOCKET_NAME" not in env, env
+    assert "VK_DRIVER_FILES" not in env, env
+
+
+@case
+def build_venus_tree_fail_falls_to_software(tmp):
+    ctx = setup(tmp, venus=True)
+    p = _venus_gpu_plan(ctx)
+    env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), ctx["mesa"])
+    assert env.get("GALLIUM_DRIVER") == "llvmpipe" and "VN_PERF" not in env, env
+
+
+@case
+def build_venus_alloc_fail_drops_video_only(tmp):
+    ctx = setup(tmp, venus=True)
+    p = _venus_gpu_plan(ctx)
+    env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), "kestrel-alloc")
+    assert "LIBVA_DRIVER_NAME" not in env and "KESTREL_VIDEO_SOCKET" not in env, env
+    assert env.get("GALLIUM_DRIVER") == "zink" and env.get("VTEST_SOCKET_NAME"), env  # drawing stays
+
+
+@case
+def build_venus_tools_fail_drops_video_only(tmp):
+    ctx = setup(tmp, venus=True)
+    p = _venus_gpu_plan(ctx)
+    env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), ctx["tools"])
+    assert "LIBVA_DRIVER_NAME" not in env, env
+    assert env.get("GALLIUM_DRIVER") == "zink" and env.get("VTEST_SOCKET_NAME"), env
+
+
+@case
+def build_venus_video_socket_fail_drops_video_only(tmp):
+    ctx = setup(tmp, venus=True)
+    p = _venus_gpu_plan(ctx)
+    env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), "kestrel-video")
+    assert "LIBVA_DRIVER_NAME" not in env and env.get("GALLIUM_DRIVER") == "zink", env
+
+
+@case
+def venus_without_va_node_has_no_video(tmp):
+    ctx = setup(tmp, venus=True, node=False)  # no display node in the guest: libva cannot start, drawing is unaffected
+    p = _venus_gpu_plan(ctx)
+    assert p["video"] is False, p
+    e = m.env_gpu(ctx["env"], p)
+    assert "LIBVA_DRIVER_NAME" not in e and e.get("GALLIUM_DRIVER") == "zink", e
+
+
+@case
+def build_venus_va_node_fail_drops_video_only(tmp):
+    ctx = setup(tmp, venus=True)
+    p = _venus_gpu_plan(ctx)
+    assert p["video"] is True, p
+    env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), "renderD128")
+    assert "LIBVA_DRIVER_NAME" not in env and "KESTREL_VIDEO_SOCKET" not in env, env
+    assert env.get("GALLIUM_DRIVER") == "zink" and env.get("VTEST_SOCKET_NAME"), env  # drawing stays
+
+
+@case
+def turnip_build_has_no_va_node_bind(tmp):
+    ctx = setup(tmp)  # Turnip: the KGSL node is in the guest's /dev already; no entry node is added
+    p = plan(ctx)
+    _run_build(tmp, p, m.env_gpu(ctx["env"], p), "never-matches")
+    assert m.VA_NODE not in {src for src, _d in _mounts(tmp)}, _mounts(tmp)
+
+
+@case
+def build_venus_root_tools_fail_falls_to_software(tmp):
+    ctx = setup(tmp, venus=True, session="gpu=on\nbackend=root\nrootfs=/x\n")
+    p = _venus_gpu_plan(ctx)
+    assert p["root"] is True, p
+    env = _run_build(tmp, p, m.env_gpu(ctx["env"], p), ctx["tools"])
+    assert env.get("GALLIUM_DRIVER") == "llvmpipe", env  # the root preload needs the library
+
+
+@case
+def turnip_build_has_no_venus_socket(tmp):
+    ctx = setup(tmp)
+    p = plan(ctx)
+    _run_build(tmp, p, m.env_gpu(ctx["env"], p), "never-matches")
+    assert not any("venus" in src for src, _d in _mounts(tmp)), _mounts(tmp)
 
 
 def import_time_ms():

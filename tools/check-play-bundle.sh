@@ -36,6 +36,7 @@ ALLOWED_ENTRY_DIFF=(
     '^res/'                                      # a release build shortens resource paths, a debug build keeps them
     '^assets/catalog-keys/'                      # a debug build adds the catalog test key
     '^assets/(guest-tools|guest-mesa)\.tar\.zst$' # the guest tools bundle changes with the tree
+    '^lib/[^/]+/libkestrel_venus_(server|render|probe)\.so$' # the Venus render server and probe (standard APK only: Play's baseline predates them)
 )
 
 fails=0

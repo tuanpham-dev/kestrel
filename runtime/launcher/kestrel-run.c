@@ -99,6 +99,30 @@ static void gpu_bindings(const char *state) {
     add("-b"); add(fmt("%s/gpu-node/sys:/sys/dev/char", state));
 }
 
+// The video entry node of Venus sessions (--va; never software or root mode in this beta): the host's
+// dma-heap device stands as /dev/dri/renderD128, with a /sys/dev/char entry that makes it a DRM render
+// node to libdrm and libva. Burrow (the trap) and libkestrel-root (root mode) answer DRM_IOCTL_VERSION
+// on it as "kestrel-va", and Burrow opens it read-only (an app may not open the heap read-write);
+// nothing else about it is a GPU. libva then initializes Kestrel's VA driver, which needs no node
+// beyond that. Same tree shape as gpu_bindings(), under state/va-node.
+static void va_bindings(const char *state) {
+    struct stat st;
+    if (stat("/dev/dma_heap/system", &st) || !S_ISCHR(st.st_mode)) { fprintf(stderr, "kestrel-run: no /dev/dma_heap/system, video entry node not bound\n"); return; }
+    unsigned maj = major(st.st_rdev), min = minor(st.st_rdev);
+    char *dri = fmt("%s/va-node/dri", state);
+    char *sysd = fmt("%s/va-node/sys/%u:%u/device", state, maj, min);
+    char *drm = fmt("%s/drm/renderD128", sysd);
+    if (mkdirs(dri) || mkdirs(drm)) { fprintf(stderr, "kestrel-run: video entry node not bound (%s)\n", strerror(errno)); return; }
+    write_file(fmt("%s/renderD128", dri), "");
+    write_file(fmt("%s/renderD%u", dri, min), ""); // libdrm types a node by the name renderD<minor>
+    write_file(fmt("%s/dev", drm), fmt("%u:%u\n", maj, min));
+    write_file(fmt("%s/uevent", sysd), "DRIVER=kestrel-va\n");
+    add("-b"); add(fmt("%s:/dev/dri", dri));
+    add("-b"); add("/dev/dma_heap/system:/dev/dri/renderD128");
+    add("-b"); add(fmt("/dev/dma_heap/system:/dev/dri/renderD%u", min));
+    add("-b"); add(fmt("%s/va-node/sys:/sys/dev/char", state));
+}
+
 // Makes the directory @guest (a guest path) inside @rootfs when it is missing, never through a symlink.
 static void make_target(const char *rootfs, const char *guest) {
     char path[PATH_MAX];
@@ -123,7 +147,7 @@ static void make_target(const char *rootfs, const char *guest) {
 
 static void usage(void) {
     fprintf(stderr, "usage: kestrel-run --backend trap|root --rootfs DIR --state DIR [--bind H[:G]]... [--bind-ro H[:G]]... [--bind-ro-guest H[:G]]... [--run DIR] "
-                    "[--gpu] [--stats FILE] [--dns PORT] [--workdir DIR] -- PROGRAM [ARG]...\n");
+                    "[--gpu] [--va] [--stats FILE] [--dns PORT] [--workdir DIR] -- PROGRAM [ARG]...\n");
     exit(2);
 }
 
@@ -132,11 +156,12 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--convert")) return convert_main(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--kill-guest")) return kill_guest_main(argc, argv);
     const char *backend = NULL, *rootfs = NULL, *state = NULL, *run = NULL, *stats = NULL, *dns = NULL, *workdir = NULL;
-    const char *binds[64], *robinds[64], *wbinds[64]; int nbinds = 0, nro = 0, nw = 0, gpu = 0, i;
+    const char *binds[64], *robinds[64], *wbinds[64]; int nbinds = 0, nro = 0, nw = 0, gpu = 0, va = 0, i;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--")) { i++; break; }
         if (!strcmp(a, "--gpu")) { gpu = 1; continue; }
+        if (!strcmp(a, "--va")) { va = 1; continue; }
         if (i + 1 >= argc) usage();
         if (!strcmp(a, "--backend")) backend = argv[++i];
         else if (!strcmp(a, "--rootfs")) rootfs = argv[++i];
@@ -186,6 +211,7 @@ int main(int argc, char **argv) {
     // inside it resolves as the guest sees it (Flatpak's xdg-run/wayland-0 -> ../../flatpak/wayland-0)
     if (run) { add("-L"); add(fmt("%s:/run/kestrel", run)); }
     if (gpu) gpu_bindings(state);
+    else if (va) va_bindings(state);
     for (int b = 0; b < nbinds; b++) { add("-b"); add(binds[b]); }
     for (int b = 0; b < nro; b++) {
         // the mount point: the guest lists it in its directory, and Burrow's binding needs no more

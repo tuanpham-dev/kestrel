@@ -196,6 +196,12 @@ static void load_desktop_name(void) {
         if (fscanf(f, "%31s", n) == 1 && strspn(n, "abcdefghijklmnopqrstuvwxyz0123456789-") == strlen(n)) strcpy(desktop_name, n);
         fclose(f);
     }
+    // the app starts this session on XFCE whatever the system's choice (a software session of a Plasma that needs the GPU);
+    // the file stays as it is, so the next session follows it again. Only this init reads it: a system with no tools
+    // bundle (the app then starts the system's own, older kestrel-init) cannot be told, and that start has no GPU
+    // guard; the app's tools bundle is mounted in every start of a current build, so it is the old-image case only
+    const char *ov = getenv("KESTREL_DESKTOP");
+    if (ov && !strcmp(ov, "xfce")) strcpy(desktop_name, "xfce");
     // the app says whether the Touch shell is on; the legacy desktop values imply it (an app from
     // before the switch wrote them) and name the base desktop: plasma-apps is plasma with the
     // shell, gnome-apps gnome with it, touch xfce with it
@@ -254,7 +260,9 @@ static int desktop_listed(const char *list) {
 
 // The environment every service starts from: PATH, locale and terminal from our own,
 // then /etc/kestrel/environment and the desktop's environment.NAME; with KESTREL_GPU=off (no usable GPU, or the user's setting)
-// /etc/kestrel/environment.software on top (llvmpipe instead of Kestrel's Mesa).
+// /etc/kestrel/environment.software on top (llvmpipe instead of Kestrel's Mesa); with KESTREL_GPU=venus
+// /etc/kestrel/environment.venus (Zink on the Venus driver instead of Turnip).
+static const char *gpu_mode; // KESTREL_GPU as this session runs it: the app's value, "off" after a failed Venus self-test
 static void load_base_env(void) {
     add_base("PATH=" DEFAULT_PATH);
     extern char **environ;
@@ -275,7 +283,12 @@ static void load_base_env(void) {
     // root mode: what the trap runtime did for programs, a preloaded library does
     const char *backend = getenv("KESTREL_BACKEND");
     if (backend && !strcmp(backend, "root")) load_env_named("environment.root");
-    const char *gpu = getenv("KESTREL_GPU");
+    const char *gpu = gpu_mode;
+    // the Venus overlay comes after the desktop's file (which names KWIN_RENDER_NODES) and the root preload file
+    if (gpu && !strcmp(gpu, "venus")) {
+        load_env_named("environment.venus");
+        logf_("GPU Venus: drawing through the render server");
+    }
     if (gpu && !strcmp(gpu, "off")) {
         load_env_named("environment.software");
         logf_("GPU off: software rendering");
@@ -614,6 +627,93 @@ static void stop_all(void) {
     reap(1);
 }
 
+// The Venus self-test (the bundle's kestrel-venus-selftest, run as the desktop user with the session's Venus environment):
+// surfaceless EGL on Zink over the render server, one clear and readback. The host's probe cannot see a failure at
+// the vtest or driver level, so the first guest-side proof is this one. Bounded; true when it passed. A missing program
+// (a bundle without it) counts as a pass: nothing to judge by. On failure @reason holds one line.
+#define SELFTEST_SECONDS 6
+static int venus_selftest(char *reason, size_t n) {
+    const char *prog = TOOLS "/libexec/kestrel-venus-selftest";
+    if (access(prog, X_OK) != 0) { logf_("Venus self-test: %s is missing, skipped", prog); return 1; }
+    int pfd[2];
+    if (pipe(pfd)) { snprintf(reason, n, "self-test pipe: %s", strerror(errno)); return 0; }
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); snprintf(reason, n, "self-test fork: %s", strerror(errno)); return 0; }
+    if (pid == 0) {
+        setsid();
+        sigset_t none;
+        sigemptyset(&none);
+        for (int sig = 1; sig < 32; sig++) signal(sig, SIG_DFL);
+        sigprocmask(SIG_SETMASK, &none, 0);
+        dup2(pfd[1], 1), dup2(pfd[1], 2);
+        close(pfd[0]), close(pfd[1]);
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul >= 0) dup2(nul, 0);
+        clearenv();
+        for (int i = 0; i < nbase; i++) putenv(base_env[i]);
+        setenv("HOME", dhome, 1), setenv("USER", duser, 1), setenv("LOGNAME", duser, 1);
+        if (chdir(dhome)) { /* stay in / */ }
+        if (initgroups(duser, dgid) || setgid(dgid) || setuid(duid)) _exit(126);
+        execl(prog, prog, (char *) 0);
+        _exit(127);
+    }
+    close(pfd[1]);
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    char out[512];
+    size_t len = 0;
+    int status = 0, done = 0;
+    double t0 = now();
+    while (!done) {
+        ssize_t r = read(pfd[0], out + len, sizeof out - 1 - len);
+        if (r > 0) len += (size_t) r;
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) { done = 1; break; }
+        if (now() - t0 > SELFTEST_SECONDS) break;
+        usleep(20000);
+    }
+    if (!done) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    for (ssize_t r; len < sizeof out - 1 && (r = read(pfd[0], out + len, sizeof out - 1 - len)) > 0; ) len += (size_t) r;
+    close(pfd[0]);
+    out[len] = 0;
+    for (char *p = out; *p; p++) if (*p == '\r') *p = ' ';
+    char *nl = strchr(out, '\n');
+    if (nl) *nl = 0;
+    if (!done) { snprintf(reason, n, "self-test timed out after %d s", SELFTEST_SECONDS); return 0; }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && !strncmp(out, "ok", 2)) {
+        logf_("Venus self-test: %s (%.1f s)", out, now() - t0);
+        return 1;
+    }
+    if (WIFSIGNALED(status)) snprintf(reason, n, "self-test killed by signal %d", WTERMSIG(status));
+    else if (out[0]) snprintf(reason, n, "%s", out);
+    else snprintf(reason, n, "self-test exited with status %d", WEXITSTATUS(status));
+    return 0;
+}
+
+// Venus session start: run the self-test; on failure write run/venus-selftest-failed (one line, the reason: the app
+// reads it and stops using Venus until the next try) and load the software environment for this session instead.
+static void venus_gate(void) {
+    unlink(RUNDIR "/venus-selftest-failed"); // a stale marker of an earlier session
+    char reason[256] = "";
+    if (venus_selftest(reason, sizeof reason)) return;
+    logf_("Venus self-test failed: %s: this session renders in software", reason);
+    char tmp[] = RUNDIR "/.venus-selftest-failed.tmp";
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+        fprintf(f, "%s\n", reason);
+        fclose(f);
+        if (chmod(tmp, 0644) || rename(tmp, RUNDIR "/venus-selftest-failed")) logf_("venus-selftest-failed: %s", strerror(errno));
+    } else logf_("venus-selftest-failed: %s", strerror(errno));
+    for (int i = 0; i < nbase; i++) free(base_env[i]);
+    nbase = 0;
+    for (int i = 0; i < nbundle_keys; i++) free(bundle_keys[i]);
+    nbundle_keys = 0;
+    gpu_mode = "off";
+    load_base_env();
+}
+
 int main(void) {
     prctl(PR_SET_CHILD_SUBREAPER, 1); // orphans of the guest come to us
     signal(SIGHUP, SIG_IGN), signal(SIGPIPE, SIG_IGN);
@@ -627,7 +727,9 @@ int main(void) {
     load_desktop_name();
     // without the desktop user no desktop can run (its services would only fail): like "none"
     if (user_failure[0]) strcpy(desktop_name, "none"), shell_on = 0;
+    gpu_mode = getenv("KESTREL_GPU");
     load_base_env();
+    if (gpu_mode && !strcmp(gpu_mode, "venus") && !user_failure[0]) venus_gate();
     fix_home();
     mkdir(RUNDIR, 0700);
     if (chown(RUNDIR, duid, dgid)) logf_("chown %s: %s", RUNDIR, strerror(errno));

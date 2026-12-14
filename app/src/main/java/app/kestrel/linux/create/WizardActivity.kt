@@ -81,6 +81,7 @@ class WizardActivity : Activity() {
     private var custom = false
     private var step = 3
     private var gpu = true
+    private val gpuDetection by lazy { app.kestrel.linux.ui.settings.GpuDetection.read(this) }
     private var root = false
 
     private var images: List<Image>? = null
@@ -366,7 +367,7 @@ class WizardActivity : Activity() {
 
         val gfx = col().apply {
             addView(label("Graphics", null))
-            addView(k.radioCard("GPU", if (w) "Adreno through Turnip and Zink: games, WebGL, video" else "Games, WebGL and video", null, gpu) { gpu = true; refreshOptions() }, lp(-1, -2).apply { topMargin = k.dp(12) })
+            addView(k.radioCard("GPU", app.kestrel.linux.ui.settings.GpuWording.wizardCard(gpuDetection, w), null, gpu) { gpu = true; refreshOptions() }, lp(-1, -2).apply { topMargin = k.dp(12) })
             addView(k.radioCard("Software", if (w) "Slower; for troubleshooting a driver problem" else "Slower; for troubleshooting", null, !gpu) { gpu = false; refreshOptions() }, lp(-1, -2).apply { topMargin = k.dp(12) })
         }
         gfxBox = gfx
@@ -506,7 +507,7 @@ class WizardActivity : Activity() {
         if (!::rootBox.isInitialized) return
         gfxBox.removeAllViews()
         gfxBox.addView(label("Graphics", null))
-        gfxBox.addView(k.radioCard("GPU", if (wide) "Adreno through Turnip and Zink: games, WebGL, video" else "Games, WebGL and video", null, gpu) { gpu = true; refreshOptions() }, lp(-1, -2).apply { topMargin = k.dp(12) })
+        gfxBox.addView(k.radioCard("GPU", app.kestrel.linux.ui.settings.GpuWording.wizardCard(gpuDetection, wide), null, gpu) { gpu = true; refreshOptions() }, lp(-1, -2).apply { topMargin = k.dp(12) })
         gfxBox.addView(k.radioCard("Software", if (wide) "Slower; for troubleshooting a driver problem" else "Slower; for troubleshooting", null, !gpu) { gpu = false; refreshOptions() }, lp(-1, -2).apply { topMargin = k.dp(12) })
         rootBox.removeAllViews()
         if (BuildConfig.PLAY) { refreshSummary(); return }

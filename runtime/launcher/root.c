@@ -455,6 +455,7 @@ static int root_stage(int argc, char **argv) {
         const char *a = argv[i];
         if (!strcmp(a, "--")) { i++; break; }
         if (!strcmp(a, "--gpu")) { gpu = 1; continue; }
+        if (!strcmp(a, "--va")) continue; // root mode has no video entry node in this beta
         if (i + 1 >= argc) usage();
         if (!strcmp(a, "--rootfs")) rootfs = argv[++i];
         else if (!strcmp(a, "--state")) state = argv[++i];

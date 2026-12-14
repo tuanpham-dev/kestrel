@@ -56,7 +56,8 @@ class PerfOverlay(private val host: Activity, private val parent: FrameLayout) :
     private var thermal = 0
     private var batteryText = "–"
     private var memoryText = "–"
-    private val graphics = Compositor.graphics(host)
+    private var graphics = Compositor.graphics(host)
+    private lateinit var graphicsView: TextView
     private var lastFrames = 0L
     private var lastTick = 0L
     private var running = false
@@ -189,7 +190,8 @@ class PerfOverlay(private val host: Activity, private val parent: FrameLayout) :
             (v as? TextView)?.gravity = Gravity.END
         }
         val chipHolder = LinearLayout(host).apply { gravity = Gravity.END; addView(thermalChip, LayoutParams(-2, -2)) }
-        val graphicsView = label(graphics, 13f, t.text)
+        graphics = Compositor.graphics(host) // the recorded driver, read again at every build
+        graphicsView = label(graphics, 13f, t.text)
         val cardCol = LinearLayout(host).apply {
             orientation = VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(16))
@@ -362,9 +364,16 @@ class PerfOverlay(private val host: Activity, private val parent: FrameLayout) :
 
     // ---- sampling
 
+    /** The recorded driver is read again whenever the session's state changes (never captured once). */
+    private val stateListener: (app.kestrel.linux.session.Supervisor.State) -> Unit = {
+        main.post { graphics = Compositor.graphics(host); graphicsView.text = graphics; if (running) refresh() }
+    }
+
     fun start() {
         if (running) return
         running = true
+        graphics = Compositor.graphics(host); graphicsView.text = graphics
+        app.kestrel.linux.session.SessionService.observe(stateListener)
         lastFrames = Compositor.frames(); lastTick = SystemClock.uptimeMillis()
         count = 0; head = 0; fps = 0f
         refresh()
@@ -374,6 +383,7 @@ class PerfOverlay(private val host: Activity, private val parent: FrameLayout) :
 
     fun stop() {
         running = false
+        app.kestrel.linux.session.SessionService.unobserve(stateListener)
         main.removeCallbacks(tick)
     }
 

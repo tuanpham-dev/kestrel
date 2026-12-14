@@ -99,9 +99,9 @@ impl Server {
     }
 
     /// Starts Xwayland inside the guest; X11 apps can connect to :0 once it is ready.
-    pub fn start_xwayland(&mut self, guest: &xwayland::GuestLaunch, gpu: bool) -> std::io::Result<()> {
+    pub fn start_xwayland(&mut self, guest: &xwayland::GuestLaunch, driver: backend::Driver) -> std::io::Result<()> {
         let handle = self.event_loop.handle();
-        xwayland::start_xwayland(&mut self.state, &handle, guest, gpu)
+        xwayland::start_xwayland(&mut self.state, &handle, guest, driver)
     }
 
     pub fn signal(&self) -> LoopSignal {

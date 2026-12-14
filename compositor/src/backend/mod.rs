@@ -8,6 +8,57 @@ pub mod android;
 
 use crate::scene::Scene;
 
+/// What draws the guest's graphics this session: the app's one recorded choice (the `Driver` ordinals of the
+/// app's session package: software 0, Turnip 1, Venus 2). Anything else reads as software.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    Software,
+    Turnip,
+    Venus,
+}
+
+impl Driver {
+    pub fn from_ordinal(n: i32) -> Driver {
+        match n {
+            1 => Driver::Turnip,
+            2 => Driver::Venus,
+            _ => Driver::Software,
+        }
+    }
+
+    /// The device node whose `dev_t` `linux-dmabuf` feedback names for this driver: the KGSL device (Turnip's
+    /// dmabufs are allocated there); none for Venus and software: with the dma-heap as main device Mesa's EGL DRM
+    /// path fails and its fallback drops Zink, so a Venus session offers no `linux-dmabuf` global and clients
+    /// present through shm (Vulkan WSI `MESA_VK_WSI_DEBUG=sw`).
+    pub fn dmabuf_node(self) -> Option<&'static std::ffi::CStr> {
+        match self {
+            Driver::Turnip => Some(c"/dev/kgsl-3d0"),
+            Driver::Venus | Driver::Software => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Driver;
+
+    #[test]
+    fn ordinals_follow_the_app_enum() {
+        assert_eq!(Driver::from_ordinal(0), Driver::Software);
+        assert_eq!(Driver::from_ordinal(1), Driver::Turnip);
+        assert_eq!(Driver::from_ordinal(2), Driver::Venus);
+        assert_eq!(Driver::from_ordinal(7), Driver::Software);
+        assert_eq!(Driver::from_ordinal(-1), Driver::Software);
+    }
+
+    #[test]
+    fn dmabuf_node_per_driver() {
+        assert_eq!(Driver::Turnip.dmabuf_node().unwrap().to_bytes(), b"/dev/kgsl-3d0");
+        assert!(Driver::Venus.dmabuf_node().is_none());
+        assert!(Driver::Software.dmabuf_node().is_none());
+    }
+}
+
 /// What the compositor needs from whatever shows its output.
 pub trait Backend {
     /// Output size in physical pixels and refresh rate in mHz.

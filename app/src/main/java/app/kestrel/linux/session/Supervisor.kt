@@ -19,7 +19,7 @@ import kotlin.concurrent.thread
  * processes that are left, and nothing else (see [sweep]): other work of this app's uid, such as
  * a system being created, survives a stop.
  */
-class Supervisor(private val paths: Paths, private val tools: GuestTools? = null, private val mesa: GuestMesa? = null, private val catalog: CatalogStore? = null, private val listener: (State) -> Unit) {
+class Supervisor(private val paths: Paths, private val tools: GuestTools? = null, private val mesa: GuestMesa? = null, private val catalog: CatalogStore? = null, private val prefs: android.content.SharedPreferences? = null, private val listener: (State) -> Unit) {
     sealed class State {
         object Stopped : State()
         object Starting : State()
@@ -31,6 +31,8 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
 
     @Volatile private var proc: java.lang.Process? = null
     @Volatile private var stopping = false
+    /** The last launcher ended by itself with a non-zero code (a crash or kill): the Stop that follows is not a clean end. */
+    @Volatile private var endedUnclean = false
 
     /**
      * Marks every process of this session: it goes into the guest's environment (the launcher and
@@ -69,9 +71,33 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
     var recovering = false
         private set
 
-    /** GPU rendering: the user's setting, and only when the KGSL device exists. */
-    var gpuEnabled = true
+    /** What draws this session, as [beginStart] recorded it. */
+    @Volatile var driver = Driver.SOFTWARE
         private set
+
+    /**
+     * What [beginStart] hands to [start]: the attempt and token it generated, the ensured tools and Mesa
+     * folders (null where not available), and the one-time driver choice (already recorded in the run folder).
+     */
+    class Begun internal constructor(
+        val attempt: Int, val token: String, val toolsDir: File?, val mesaDir: File?, val choice: Choice,
+        /** Session-log lines about the choice, written at the top of the log by [start]. */
+        val notes: List<String>,
+    ) { val driver get() = choice.driver }
+
+    /**
+     * One Venus render server, owned by the attempt that spawned it ([ending] is that server's own "deliberate end"
+     * flag, so a late event of an old attempt never decides about a newer one).
+     */
+    private class ServerRef(val attempt: Int, val process: java.lang.Process, val pid: Int, val token: String) {
+        @Volatile var ending = false
+        /** Its socket has appeared: an exit before that is a probe failure, never a breaker trip. */
+        @Volatile var ready = false
+    }
+
+    /** The latest Venus render server (spawned by [beginStart]). */
+    @Volatile private var server: ServerRef? = null
+    @Volatile private var breaker: GpuBreaker? = null
 
     /** Root mode: the session runs through kestrel-run's root backend. */
     var root = false
@@ -160,17 +186,17 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         }
     }
 
-    /** [guestEnv]: `NAME=value` entries for kestrel-init's environment (the system's look, theme, name, shell switch). */
-    /** Unpacks/verifies the guest tools now, before the compositor starts processes of its own. */
-    fun prepareTools() {
-        try { tools?.ensure() } catch (e: Exception) { Log.w(TAG, "guest tools not available: $e") }
-        try { mesa?.ensure() } catch (e: Exception) { Log.w(TAG, "guest mesa not available: $e") }
-    }
-
-    fun start(dnsPort: Int, wantGpu: Boolean = true, guestEnv: List<String> = emptyList()) {
+    /**
+     * The start's first, synchronous part (the service runs it before the compositor starts): the attempt number
+     * and session token are made here, the guest tools and Mesa are ensured and returned (their folders, so the
+     * Venus manifest check reads the tree that will be mounted), and the driver is chosen once: switch, detection,
+     * and for Venus the render server spawned and probed. The result is recorded in the run folder
+     * (`session-driver`) before this returns. Null when a Stop ended the start meanwhile (the server is gone too).
+     */
+    fun beginStart(wantGpu: Boolean): Begun? {
         val mine: Int
         synchronized(lock) {
-            if (running) return
+            if (running) return null
             stopping = false
             starting = true
             mine = ++attempt
@@ -178,6 +204,242 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
             seen.clear()
             runRoot = paths.rootfs; runState = paths.state
             Paths.running = paths.system
+        }
+        fun gone() = synchronized(lock) { attempt != mine || stopping }
+        fun giveUp(): Begun? {
+            killServer(mine)
+            synchronized(lock) { if (attempt == mine) { starting = false; if (proc == null) Paths.running = null } }
+            return null
+        }
+        paths.run.mkdirs(); runState.mkdirs(); paths.logs.mkdirs()
+        val toolsDir = try { tools?.ensure() } catch (e: Exception) { Log.w(TAG, "guest tools not available: $e"); null }
+        val mesaDir = try { mesa?.ensure() } catch (e: Exception) { Log.w(TAG, "guest mesa not available: $e"); null }
+        if (gone()) return giveUp()
+        val brk = GpuBreaker.forState(runState)
+        breaker = brk
+        val notes = ArrayList<String>()
+        val c = chooseDriver(mine, wantGpu, mesaDir, brk, notes)
+        if (gone()) return giveUp()
+        driver = c.driver
+        if (!SessionMode.writeDriver(paths.run, c.driver, c.route)) Log.w(TAG, "session-driver not written")
+        val line = "gpu driver: ${c.driver.name.lowercase()}" + (c.route?.let { " (route ${it.name.lowercase()})" } ?: "") + " [${c.reason.name.lowercase()}]"
+        Log.i(TAG, line)
+        notes.add(0, line)
+        return Begun(mine, token, toolsDir, mesaDir, c, notes)
+    }
+
+    /** The Mesa tree holds the Venus ICD manifest (the virtio driver's `share/vulkan/icd.d/virtio_icd.*.json`). */
+    private fun venusManifest(mesaDir: File?): Boolean =
+        mesaDir != null && (File(mesaDir, "share/vulkan/icd.d").listFiles()?.any { it.name.startsWith("virtio_icd") && it.name.endsWith(".json") } == true)
+
+    /**
+     * The one-time choice. Detection signals feed [GpuDriver.shouldProbe]; when a probe is worth it, a stale
+     * render server is reaped, the server is spawned (it starts while the probe runs) and the two probe phases run.
+     * The cache is written only from a successful enumeration. A non-Venus result leaves no server behind.
+     */
+    private fun chooseDriver(mine: Int, wantGpu: Boolean, mesaDir: File?, brk: GpuBreaker, notes: MutableList<String>): Choice {
+        val hidden = prefs?.getBoolean(GpuDriver.PREF_HIDDEN, false) ?: false
+        val cached = GpuDriver.decodeCache(prefs?.getString(GpuDriver.PREF_CACHE, null))
+        val manifest = venusManifest(mesaDir)
+        val sig = GpuSignals(
+            adrenoNode = File("/dev/kgsl-3d0").exists(), familyNode = File("/dev/mali0").exists(), cached = cached,
+            gpuSwitch = wantGpu, hiddenSwitch = hidden, playBuild = BuildConfig.PLAY, breakerSet = brk.isSet, venusManifest = manifest,
+        )
+        if (!GpuDriver.shouldProbe(sig) || !manifest) return GpuDriver.choose(sig)
+        // a Venus start from here: reap what an earlier run left, mark the attempt, spawn the server, probe
+        File(paths.run, GpuDriver.SELFTEST_MARKER).delete() // the guest self-test's verdict is this session's only
+        reapStale()
+        brk.markAttempted()
+        val spawned = spawnServer(mine)
+        var enumeration: Enumeration = Enumeration.Failed
+        var routeTest: RouteTest? = null
+        if (spawned) {
+            val lines1 = runProbe("enum", ENUM_DEADLINE_MS) { it == "ANSWER" }
+            enumeration = parseEnumeration(lines1)
+            Log.i(TAG, "probe: enumeration ${enumeration}")
+            if (enumeration is Enumeration.Answered) notes.add("gpu devices: " + GpuDriver.describeDevices(enumeration.devices))
+            if (enumeration is Enumeration.Answered) {
+                val fam = GpuDriver.cacheAfter(cached, enumeration)
+                if (fam != cached) prefs?.edit()?.putString(GpuDriver.PREF_CACHE, GpuDriver.encodeCache(fam))?.apply()
+                if (GpuDriver.matchesFamily(enumeration.devices) != null) {
+                    val lines2 = runProbe("ahb", ROUTE_DEADLINE_MS) { it.startsWith("ROUTE ") }
+                    routeTest = parseRoute(lines2)
+                    Log.i(TAG, "probe: route test ${routeTest} ${lines2.lastOrNull() ?: "(no answer)"}")
+                    // the direct route stays off until the compositor's frame path can use it: the test is advisory, logged, and the session takes the fallback
+                    routeTest = GpuDriver.effectiveRouteTest(routeTest, DIRECT_ENABLED)
+                }
+            }
+        } else notes.add("render server did not start")
+        val c = GpuDriver.choose(sig.copy(enumeration = enumeration, routeTest = routeTest))
+        if (c.driver != Driver.VENUS) {
+            // no Venus session: no server, and the attempt marker goes (an attempt that never launched Venus is not a failed one)
+            killServer(mine)
+            brk.clearOnCleanEnd()
+        }
+        return c
+    }
+
+    private fun serverBinary() = File(paths.lib, "libkestrel_venus_server.so")
+    private fun renderBinary() = File(paths.lib, "libkestrel_venus_render.so")
+    private fun probeBinary() = File(paths.lib, "libkestrel_venus_probe.so")
+    private val venusSocket get() = File(paths.run, VENUS_SOCKET)
+    private val serverRecord get() = File(paths.run, "venus-server")
+
+    /** Another process of the app's uid whose command line starts with one of the render-server binaries (verified against /proc/<pid>/cmdline). */
+    private fun isRenderServerPid(pid: Int): Boolean = try {
+        val arg0 = File("/proc/$pid/cmdline").readBytes().toString(Charsets.ISO_8859_1).substringBefore('\u0000')
+        arg0.endsWith("/libkestrel_venus_server.so") || arg0.endsWith("/libkestrel_venus_render.so")
+    } catch (_: Exception) { false }
+
+    /**
+     * Ends a render server (and its workers) that an earlier run left: the recorded pid, then any process of
+     * this uid running the render-server binaries; every pid is verified against its command line first.
+     * The stale socket file goes with them.
+     */
+    private fun reapStale() {
+        val me = Process.myPid()
+        val uid = Process.myUid()
+        val victims = HashSet<Int>()
+        try {
+            serverRecord.takeIf { it.isFile }?.readLines()?.firstOrNull()?.trim()?.toIntOrNull()?.let { if (it != me && isRenderServerPid(it)) victims.add(it) }
+        } catch (_: Exception) {}
+        File("/proc").listFiles()?.forEach { d ->
+            val pid = d.name.toIntOrNull() ?: return@forEach
+            if (pid == me || !isRenderServerPid(pid)) return@forEach
+            val owner = try { File(d, "status").readLines().firstOrNull { it.startsWith("Uid:") }?.split(Regex("\\s+"))?.getOrNull(1)?.toInt() } catch (_: Exception) { null }
+            if (owner == uid) victims.add(pid)
+        }
+        for (pid in victims) try { Os.kill(pid, OsConstants.SIGKILL) } catch (_: Exception) {}
+        if (victims.isNotEmpty()) {
+            Log.w(TAG, "venus: reaped ${victims.size} stale render server process(es)")
+            val until = System.currentTimeMillis() + 1000
+            while (victims.any { File("/proc/$it").exists() } && System.currentTimeMillis() < until) Thread.sleep(20)
+        }
+        venusSocket.delete()
+        serverRecord.delete()
+    }
+
+    /**
+     * Debug aid (debuggable builds only): a file `debug-venus-substitute` in the app's files makes the render server and the
+     * probe workers load the Turnip-for-Android driver staged in `files/turnip/` (a shim `libvulkan.so` forwarding to
+     * `libvulkan_freedreno.so`, plus `libc++_shared.so`) instead of the device's own Vulkan driver, for proving the GL rows where
+     * that driver fails. Release builds never read it.
+     */
+    private fun substituteHost(env: MutableMap<String, String>) {
+        if (!paths.debuggable || !File(paths.files, "debug-venus-substitute").isFile) return
+        val dir = File(paths.files, "turnip")
+        if (!File(dir, "libvulkan.so").isFile) { Log.w(TAG, "venus: debug-venus-substitute set but $dir is not staged"); return }
+        env["LD_LIBRARY_PATH"] = dir.path
+        env["TURNIP_ICD_PATH"] = File(dir, "libvulkan_freedreno.so").path
+        Log.w(TAG, "venus: substitute host driver from $dir (debug)")
+    }
+
+    /** Starts the render server for this attempt; false when it could not start or ended at once. */
+    private fun spawnServer(mine: Int): Boolean {
+        if (!serverBinary().isFile || !renderBinary().isFile) { Log.w(TAG, "venus: render server binaries are missing"); return false }
+        val log = File(paths.logs, "venus-server.log")
+        if (log.exists()) log.renameTo(File(paths.logs, "venus-server.log.1"))
+        // the caps (per-client 1536 MiB, session total 3 GiB) are compiled into the server (runtime/venus/patches/0001); nothing is passed
+        val pb = ProcessBuilder(serverBinary().path, "--venus", "--no-virgl", "--socket-path", venusSocket.path)
+            .redirectErrorStream(true).redirectOutput(log).directory(paths.files)
+        pb.environment().apply {
+            clear()
+            put("PATH", "/system/bin")
+            put("TMPDIR", paths.files.path)
+            put("KESTREL_SESSION", token)
+            put("RENDER_SERVER_EXEC_PATH", renderBinary().path)
+            // the compositor's listener appears at its start, after this spawn: the server connects with retry
+            put("KESTREL_FRAME_SOCKET", File(paths.run, FRAME_SOCKET).path)
+            substituteHost(this)
+        }
+        val p = try { pb.start() } catch (e: Exception) { Log.w(TAG, "venus: render server did not start: $e"); return false }
+        val pid = pidOf(p)
+        val ref = ServerRef(mine, p, pid, token)
+        synchronized(lock) { server = ref }
+        try { serverRecord.writeText("$pid\n$token\n") } catch (_: Exception) {}
+        Log.i(TAG, "venus: render server pid $pid")
+        // the waiter: the server's death outside a stop path trips the breaker at once
+        thread(name = "kestrel-venus-wait") {
+            val code = p.waitFor()
+            // judged by this server's own flag: a Stop or kill of this very process sets it, nothing shared
+            val trips = GpuDriver.exitTripsBreaker(ref.ending, ref.ready, attempt == mine)
+            Log.i(TAG, "venus: render server exited $code" + if (ref.ending || attempt != mine) "" else if (ref.ready) " unexpectedly" else " before its socket existed (a probe failure)")
+            if (trips) breaker?.trip()
+        }
+        val until = System.currentTimeMillis() + SOCKET_WAIT_MS
+        while (System.currentTimeMillis() < until) {
+            if (venusSocket.exists()) { ref.ready = true; return true }
+            if (!p.isAlive) { Log.w(TAG, "venus: render server ended at once (see venus-server.log)"); return false }
+            Thread.sleep(20)
+        }
+        Log.w(TAG, "venus: no server socket after ${SOCKET_WAIT_MS} ms")
+        return false
+    }
+
+    /**
+     * Ends a render server on every stop path; its death after this is deliberate, not a breaker trip.
+     * [forAttempt] limits it to that attempt's own server (null = whichever runs: a Stop's sweep).
+     */
+    private fun killServer(forAttempt: Int? = null) {
+        val ref: ServerRef?
+        synchronized(lock) {
+            val cur = server
+            ref = if (cur != null && GpuDriver.killApplies(cur.attempt, forAttempt)) cur else null
+            if (ref != null) server = null
+        }
+        if (ref == null) {
+            if (forAttempt == null) try { venusSocket.delete(); serverRecord.delete() } catch (_: Exception) {}
+            return
+        }
+        ref.ending = true
+        if (ref.pid > 0 && isRenderServerPid(ref.pid)) try { Os.kill(ref.pid, OsConstants.SIGKILL) } catch (_: Exception) {}
+        ref.process.destroyForcibly()
+        // workers carry the session token: the sweep's token match ends them (the server's own children outlive a killed parent)
+        if (ref.token.isNotEmpty()) File("/proc").listFiles()?.forEach { d ->
+            val wp = d.name.toIntOrNull() ?: return@forEach
+            if (wp != Process.myPid() && isRenderServerPid(wp) && hasToken(wp, ref.token)) try { Os.kill(wp, OsConstants.SIGKILL) } catch (_: Exception) {}
+        }
+        try { venusSocket.delete(); serverRecord.delete() } catch (_: Exception) {}
+    }
+
+    /**
+     * One probe phase in its own process: its output lines until [done] matches one (the answer; a death
+     * after it does not matter), the process ends, or [deadlineMs] pass. The process is killed afterwards.
+     */
+    private fun runProbe(phase: String, deadlineMs: Long, done: (String) -> Boolean): List<String> {
+        val lines = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val bin = probeBinary()
+        if (!bin.isFile) { Log.w(TAG, "venus: probe binary missing"); return lines }
+        val pb = ProcessBuilder(bin.path, phase).redirectErrorStream(true).directory(paths.files)
+        pb.environment().apply { clear(); put("PATH", "/system/bin"); put("TMPDIR", paths.files.path); put("KESTREL_SESSION", token); substituteHost(this) }
+        val p = try { pb.start() } catch (e: Exception) { Log.w(TAG, "venus: probe $phase did not start: $e"); return lines }
+        val reader = thread(name = "kestrel-venus-probe-$phase") {
+            try { p.inputStream.bufferedReader().forEachLine { lines.add(it.trim()) } } catch (_: Exception) {}
+        }
+        val until = System.currentTimeMillis() + deadlineMs
+        while (System.currentTimeMillis() < until && lines.none(done) && reader.isAlive) Thread.sleep(10)
+        if (lines.none(done)) { // died before answering (give the reader a moment to drain what it printed) or timed out
+            reader.join(100)
+        }
+        val exited = !p.isAlive
+        p.destroyForcibly()
+        Log.i(TAG, "probe $phase: ${lines.size} line(s), ${if (exited) "worker had exited" else "worker stopped by the app"}")
+        return lines.toList()
+    }
+
+    /**
+     * Starts the guest through the launcher. [begun] is what [beginStart] made: this attempt's number and token
+     * (not generated again here), the tools and Mesa folders, and the recorded driver, which is passed on unchanged.
+     */
+    fun start(dnsPort: Int, begun: Begun, guestEnv: List<String> = emptyList(), extraNotes: List<String> = emptyList()) {
+        val mine = begun.attempt
+        val driver = begun.driver
+        // a Stop that came after beginStart: the attempt ends here (the server it spawned goes too)
+        if (synchronized(lock) { attempt != mine || stopping }) {
+            Log.w(TAG, "start was stopped before the launch: ending it")
+            killServer(mine)
+            synchronized(lock) { if (attempt == mine) { starting = false; if (proc == null) Paths.running = null } }
+            return
         }
         listener(State.Starting)
         paths.run.mkdirs(); runState.mkdirs(); paths.logs.mkdirs()
@@ -187,12 +449,11 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         synchronized(lock) { windowToken = win }
         val log = File(paths.logs, "session.log")
         if (log.exists()) log.renameTo(File(paths.logs, "session.log.1"))
-        gpuEnabled = wantGpu && File("/dev/kgsl-3d0").exists()
-        if (!gpuEnabled) Log.w(TAG, "GPU off (setting: $wantGpu): software rendering")
+        if (driver == Driver.SOFTWARE) Log.w(TAG, "software rendering (${begun.choice.reason.name.lowercase()})")
         // the Flatpak launcher's per-start state (files/run is the guests' /run/kestrel); the switch
         // value is read fresh here so a tap during the prepare joins above is not overwritten stale
         val fgNow = Systems(paths.files).get(paths.system)?.flatpakGpu ?: true
-        if (!SessionMode.writeStart(paths.run, gpuEnabled, root, runRoot.path)) Log.w(TAG, "session-mode not written")
+        if (!SessionMode.writeStart(paths.run, driver, root, runRoot.path)) Log.w(TAG, "session-mode not written")
         if (!SessionMode.writeFlatpakGpu(paths.run, fgNow)) Log.w(TAG, "flatpak-gpu not written")
         moveAptSource(runRoot)
         dropKestrelSource(runRoot)
@@ -202,7 +463,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         // after an unclean stop (app killed during apt/dpkg), finish interrupted package work first
         // Kestrel's guest tools from the APK, verified (and unpacked again when damaged), mounted
         // read-only at /opt/kestrel/tools; a failure leaves the system on the tools of its own packages
-        val toolsDir = try { tools?.ensure() } catch (e: Exception) { Log.w(TAG, "guest tools not available: $e"); null }
+        val toolsDir = begun.toolsDir
         mountedTools = toolsDir
         if (toolsDir == null) CatalogCheck.startWithoutCatalog(win) // no tools of ours: no catalog bind, no guest-ready signal
         // The catalog (Install apps): Linux's share/apps is a link to /opt/kestrel/catalog/current, so the catalog folder is bound
@@ -234,8 +495,8 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         }
         // Kestrel's Mesa likewise, at /opt/kestrel/mesa (the environment names its ICD and EGL files there); without it
         // a system runs the kestrel-mesa package it has, if any
-        val mesaDir = try { mesa?.ensure() } catch (e: Exception) { Log.w(TAG, "guest mesa not available: $e"); null }
-        if (mesaDir != null) Log.i(TAG, "Kestrel's Mesa ${GuestMesa.versionOf(mesaDir) ?: "(unknown version)"} at $MESA_MOUNT (GPU ${if (gpuEnabled) "on" else "off"})")
+        val mesaDir = begun.mesaDir
+        if (mesaDir != null) Log.i(TAG, "Kestrel's Mesa ${GuestMesa.versionOf(mesaDir) ?: "(unknown version)"} at $MESA_MOUNT (driver ${driver.name.lowercase()})")
         val init = if (toolsDir != null) "$TOOLS_MOUNT/sbin/kestrel-init" else "/usr/sbin/kestrel-init"
         val first = if (recovering) listOf(
             "/bin/sh", "-c",
@@ -276,12 +537,15 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
             (if (mesaDir != null) listOf("--bind-ro", "${mesaDir.path}:$MESA_MOUNT") else emptyList()) +
             // the Windows bundle's hand-over (Play): the app's own folder, which the guest can read but never change
             (if (handoverBound) listOf("--bind-ro", "${paths.handover.path}:$PACKS_MOUNT") else emptyList()) +
-            (if (gpuEnabled) listOf("--gpu") else emptyList()) + listOf(
+            // the launcher's GPU flag (the KGSL node and Turnip's environment) is Turnip's alone: Venus has no render node
+            (if (driver == Driver.TURNIP) listOf("--gpu") else emptyList()) +
+            // the video entry node (dma-heap as a render node) is for Venus sessions on the trap backend only
+            (if (driver == Driver.VENUS && !root) listOf("--va") else emptyList()) + listOf(
             "--",
             "/usr/bin/env", "-i", "HOME=/root", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "KESTREL_GPU=" + (if (gpuEnabled) "on" else "off"),
+            "KESTREL_GPU=" + (when (driver) { Driver.TURNIP -> "on"; Driver.VENUS -> "venus"; Driver.SOFTWARE -> "off" }),
             "KESTREL_BACKEND=" + (if (root) "root" else "trap"),
-            "KESTREL_SESSION=$token",
+            "KESTREL_SESSION=${begun.token}",
             // Android's language (kestrel-init passes LANG on); the time zone is
             // /etc/localtime, kept by HostRequests
             "LANG=" + app.kestrel.linux.integration.HostRequests.guestLang(paths),
@@ -289,15 +553,18 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         // Debug aid: a file `debug-start-delay` in the app's files holds seconds to stall here, to prove Stop works on a stuck start
         // (debuggable builds only)
         if (paths.debuggable) try { File(paths.files, "debug-start-delay").takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()?.let { Thread.sleep(it * 1000) } } catch (_: Exception) {}
-        val pb = ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(log).directory(paths.files)
+        // the driver choice and anything the service noted go first in the session log (appended: the launcher's output follows)
+        try { log.writeText((begun.notes + extraNotes).joinToString("") { "kestrel: $it\n" }) } catch (_: Exception) {}
+        val pb = ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(log)).directory(paths.files)
         pb.environment().apply {
             clear()
             put("PATH", "/system/bin")
             put("TMPDIR", paths.files.path)
-            put("KESTREL_SESSION", token)
+            put("KESTREL_SESSION", begun.token)
         }
         // not under the lock: forking can block for long, and a Stop must still get through
         val p = try { pb.start() } catch (e: Exception) {
+            killServer(mine)
             synchronized(lock) { if (attempt == mine) { starting = false; Paths.running = null } }
             catalog?.release(holder)
             if (attempt == mine) CatalogCheck.startEnded(win)
@@ -310,12 +577,14 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
                 Log.w(TAG, "start was stopped before it finished: ending the launcher")
                 try { Os.kill(pidOf(p), OsConstants.SIGKILL) } catch (_: Exception) {}
                 p.destroyForcibly()
+                killServer(mine)
                 if (attempt == mine) starting = false
                 catalog?.release(holder)
                 CatalogCheck.startEnded(win)
                 return
             }
             proc = p
+            endedUnclean = false
             starting = false
         }
         p.outputStream.close()
@@ -326,6 +595,19 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         listener(State.Running)
         // what runs under the launcher is remembered while it lives: once the launcher is gone,
         // its orphans no longer show whose they were
+        // the guest's Venus self-test says so through a marker in the run folder: the breaker trips at once, so the next start is software
+        if (driver == Driver.VENUS) thread(name = "kestrel-venus-selftest") {
+            val brk = breaker ?: return@thread
+            while (attempt == mine && proc === p && p.isAlive) {
+                val why = GpuDriver.selftestFailure(paths.run, brk)
+                if (why != null) {
+                    Log.w(TAG, "venus: guest self-test failed ($why): the GPU is paused for this system")
+                    try { log.appendText("venus self-test failed: $why (this session runs on software; GPU paused for the next start)\n") } catch (_: Exception) {}
+                    return@thread
+                }
+                Thread.sleep(SELFTEST_POLL_MS)
+            }
+        }
         thread(name = "kestrel-session-track") {
             while (proc === p && p.isAlive) { remember(); Thread.sleep(TRACK_MS) }
         }
@@ -333,7 +615,10 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
             val code = p.waitFor()
             Log.i(TAG, "launcher exited $code")
             // the guest shut down cleanly by itself (kestrel-init exits 0 after an ordered stop)
-            if (!stopping && code == 0) marker.delete()
+            if (!stopping && code == 0) { marker.delete(); breaker?.clearOnCleanEnd() }
+            if (!stopping && code != 0) endedUnclean = true
+            // the render server serves this session only: it goes with the launcher (its death here is deliberate)
+            killServer(mine)
             if (proc === p) { proc = null; Paths.running = null; launcherPid = -1; launcherStart = -1L }
             // this attempt's own holder goes with its launcher, whoever cleared proc (a Stop does, and releases it too: release is idempotent)
             catalog?.release(holder)
@@ -344,6 +629,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
 
     /** A start that a Stop ended before the launcher: gives back what it held and ends its window; `starting` clears only for this attempt. */
     private fun endAbandoned(mine: Int, holder: Any, win: Long) {
+        killServer(mine)
         synchronized(lock) { if (attempt == mine) { starting = false; if (proc == null) Paths.running = null } }
         catalog?.release(holder)
         CatalogCheck.startEnded(win)
@@ -357,6 +643,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         val stopHolder: Any?
         val stopWindow: Long
         synchronized(lock) { stopping = true; stopHolder = catalogHolder; stopWindow = windowToken }
+        server?.ending = true // the server's end from here is this Stop's, not a death
         // a start still preparing or launching: it ends itself when it sees the stop; one stuck for
         // more than a few seconds is given up on (it ends the launcher if it ever gets one)
         var abandoned = false
@@ -367,7 +654,8 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
             synchronized(lock) { if (starting) { attempt++; starting = false; abandoned = true } }
         }
         val p = proc
-        var clean = true
+        // a launcher that already died by itself left the session unclean: the repair marker and the GPU breaker stay
+        var clean = !endedUnclean
         if (p != null && p.isAlive) {
             listener(State.Stopping)
             val pid = pidOf(p)
@@ -390,6 +678,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
             // no launcher ever ran: nothing to repair at the next start (the marker goes with a clean stop below)
             if (hadStart) listener(State.Stopped)
         }
+        killServer()
         val left = sweep()
         if (left > 0) { Log.w(TAG, "killed $left leftover guest process(es)"); clean = false }
         proc = null
@@ -397,7 +686,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         stopHolder?.let { catalog?.release(it) }
         CatalogCheck.startEnded(stopWindow)
         // only an ordered stop counts as clean; otherwise the next start repairs packages
-        if (clean) marker.delete()
+        if (clean) { marker.delete(); breaker?.clearOnCleanEnd() }
     }
 
     /** pid → (parent pid, start time) of every process /proc shows. */
@@ -468,8 +757,8 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         r != "/" && (r == rootPath || r.startsWith("$rootPath/"))
     } catch (_: Exception) { false }
 
-    private fun hasToken(pid: Int): Boolean = token.isNotEmpty() && try {
-        File("/proc/$pid/environ").readBytes().toString(Charsets.ISO_8859_1).split('\u0000').contains("KESTREL_SESSION=$token")
+    private fun hasToken(pid: Int, tok: String = token): Boolean = tok.isNotEmpty() && try {
+        File("/proc/$pid/environ").readBytes().toString(Charsets.ISO_8859_1).split('\u0000').contains("KESTREL_SESSION=$tok")
     } catch (_: Exception) { false }
 
     companion object {
@@ -488,11 +777,42 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         /** The Google Play variant's shared folder: its name in Downloads and where Linux sees it. */
         const val SHARED_NAME = "Kestrel Shared"
         const val SHARED_MOUNT = "/media/kestrel-shared"
+        /** The Venus socket and the compositor's frame socket, both in the run folder (`/run/kestrel` in the guest). */
+        const val VENUS_SOCKET = "venus-vtest"
+        const val FRAME_SOCKET = "venus-frame"
+        /** The probe's first step answers within this, or the probe has failed. */
+        const val ENUM_DEADLINE_MS = 1000L
+        const val ROUTE_DEADLINE_MS = 2500L
+        const val SOCKET_WAIT_MS = 1500L
+        /** The direct (AHB frame) route is off until the compositor's frame path is proven: the probe's DIRECT answer records the fallback. */
+        const val DIRECT_ENABLED = false
+
+        /** The first step's output: `GPU <vendor hex> <type> <name>` lines, then `ANSWER`; no ANSWER line is a failed phase. */
+        fun parseEnumeration(lines: List<String>): Enumeration {
+            if (lines.none { it == "ANSWER" }) return Enumeration.Failed
+            val devs = lines.mapNotNull { l ->
+                if (!l.startsWith("GPU ")) return@mapNotNull null
+                val f = l.split(' ', limit = 4)
+                if (f.size < 4) return@mapNotNull null
+                val vendor = f[1].toIntOrNull(16) ?: return@mapNotNull null
+                val type = when (f[2].toIntOrNull()) { 1 -> DeviceType.INTEGRATED; 2 -> DeviceType.DISCRETE; 3 -> DeviceType.VIRTUAL; 4 -> DeviceType.CPU; else -> DeviceType.OTHER }
+                ProbeDevice(vendor, f[3], type)
+            }
+            return Enumeration.Answered(devs)
+        }
+
+        /** The second step's output: `ROUTE direct`, `ROUTE fallback <why>` or `ROUTE failed <why>`; no line (the worker died or hung) is a failure. */
+        fun parseRoute(lines: List<String>): RouteTest {
+            val l = lines.lastOrNull { it.startsWith("ROUTE ") } ?: return RouteTest.FAILED
+            return when (l.removePrefix("ROUTE ").substringBefore(' ')) { "direct" -> RouteTest.DIRECT; "fallback" -> RouteTest.FALLBACK; else -> RouteTest.FAILED }
+        }
+
         const val STOP_TIMEOUT_S = 10L
         /** How long a Stop waits for a start under way to end by itself before giving up on it. */
         const val START_ABORT_MS = 3000L
         const val ROOT_STOP_TIMEOUT_S = 30L
         private const val TRACK_MS = 2000L
+        private const val SELFTEST_POLL_MS = 500L
 
         /**
          * A command for the launcher in a system that is not running (account Set up, desktop checks):

@@ -9,7 +9,7 @@
 #     libexec/                         kestrel-launchd, kestrel-desktopd, kestrel-shell, kestrel-plasma, kestrel-gnome,
 #                                      kestrel-gnome-modes (follows a rotation in the Shell run nested), kestrel-icon-cache, kestrel-postponed (the shorter install, kestrel-desktopd's speed_setup), kestrel-shortcuts,
 #                                      kestrel-switcher (the window switcher's helper), kestrel-desktop-bg (the XFCE desktop's start: xfdesktop on Wayland or on X11),
-#                                      kestrel-im, kestrel-xim, kestrel-notifyd, kestrel-nested-recv, kestrel-bwrap, kestrel-bwrap.py and kestrel-bwrap-cap (Flatpak's bwrap and its root-mode trampoline),
+#                                      kestrel-im, kestrel-xim, kestrel-notifyd, kestrel-nested-recv, kestrel-venus-selftest (kestrel-init's check of a Venus session before the desktop), kestrel-bwrap, kestrel-bwrap.py and kestrel-bwrap-cap (Flatpak's bwrap and its root-mode trampoline),
 #                                      kestrel-install-apps (the Install apps window, guest/apps), kestrel-window-switcher (its options)
 #     bin/                             every program of guest/tools/bin (kestrel-app, kestrel-browser, kestrel-account), kestrel-open,
 #                                      kestrel-windows-offer (opens Windows programs and packages, offers Windows apps where it is missing)
@@ -55,7 +55,7 @@ fi
 # every guest binary built on this computer runs on Debian 13's glibc (2.41) or newer: a builder with a newer cross glibc
 # could otherwise make binaries that need symbols the oldest supported systems lack
 GLIBC_MAX=2.41
-for f in runtime/out/kestrel-init runtime/out/libkestrel-root.so runtime/out/kestrel-bwrap-cap runtime/out/kestrel-im runtime/out/kestrel-xim; do
+for f in runtime/out/kestrel-init runtime/out/libkestrel-root.so runtime/out/kestrel-bwrap-cap runtime/out/kestrel-venus-selftest runtime/out/kestrel-im runtime/out/kestrel-xim; do
   need=$(aarch64-linux-gnu-readelf -V --wide "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
   if [ -n "$need" ] && [ "$(printf '%s\n%s\n' "$need" "$GLIBC_MAX" | sort -V | tail -1)" != "$GLIBC_MAX" ]; then
     echo "guest tools: $f needs glibc $need, newer than Debian 13's $GLIBC_MAX (build it with an older cross glibc)" >&2; exit 1
@@ -87,6 +87,7 @@ install -D -m 644 runtime/out/bundle/kestrel_drv_video.so "$B/lib/dri/kestrel_dr
 aarch64-linux-gnu-gcc -O2 -Wall -Werror -shared -fPIC -o "$B/lib/libkestrel-devkit-min.so" guest/gnome/kestrel-devkit-min.c -ldl
 for f in kestrel-launchd kestrel-desktopd kestrel-plasma kestrel-gnome kestrel-gnome-modes kestrel-icon-cache kestrel-postponed kestrel-bwrap kestrel-shortcuts kestrel-switcher kestrel-desktop-bg; do install -D -m 755 "guest/session/bin/$f" "$B/libexec/$f"; done
 install -D -m 644 guest/session/bin/kestrel-bwrap.py "$B/libexec/kestrel-bwrap.py"   # run by kestrel-bwrap (python3 -I)
+install -D -m 755 runtime/out/kestrel-venus-selftest "$B/libexec/kestrel-venus-selftest"   # kestrel-init runs it in a Venus session before the desktop
 install -D -m 755 runtime/out/kestrel-bwrap-cap "$B/libexec/kestrel-bwrap-cap"   # root-mode trampoline: the root stage caps it per session
 install -D -m 755 guest/shell/kestrel-shell "$B/libexec/kestrel-shell"
 install -D -m 755 runtime/out/kestrel-im "$B/libexec/kestrel-im"
