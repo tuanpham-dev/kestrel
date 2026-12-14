@@ -281,6 +281,8 @@ val guestMesa = tasks.register<Exec>("buildGuestMesa") {
     environment("KESTREL_PLAY", if (play) "1" else "0")
     inputs.property("edition", full)
     inputs.property("play", play)
+    // KESTREL_MESA_LOCAL=1 packs an own build instead of the locked packages: a later build without it must repack
+    inputs.property("mesaLocal", System.getenv("KESTREL_MESA_LOCAL") ?: "0")
     inputs.files(root.resolve("tools/build-guest-mesa.sh"), root.resolve("tools/flatpak-needs.py"), root.resolve("mesa/version.sh"), root.resolve("mesa/package.lock"))
     inputs.files(fileTree(root.resolve("build/out")) { include("kestrel-mesa_*.deb", "kestrel-mesa-compat_*.deb") })
     outputs.files(root.resolve("app/src/main/assets/guest-mesa.tar.zst"), root.resolve("app/src/main/assets/guest-mesa.id"))
