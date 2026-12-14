@@ -1,0 +1,1 @@
+GPU drawing and hardware video decoding for Flatpak apps, with a switch in Settings, Display, Graphics. Linux programs spend less time in Kestrel's runtime. GNOME Software's packaging order is left to GNOME Software.

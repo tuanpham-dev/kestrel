@@ -3,7 +3,7 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
-## Unreleased
+## 0.2.3 — 2026-12-14
 
 ### Added
 - **GPU and hardware video for Flatpak apps.** Flatpak apps now draw on the Adreno GPU and decode video in
@@ -15,6 +15,8 @@ All notable changes to Kestrel are listed here, newest first. Releases and their
 ### Changed
 - GNOME Software's packaging order is no longer set by Kestrel. Where Kestrel had set it and the value is still
   exactly the list Kestrel wrote, it is reset to GNOME Software's default once.
+- Linux programs spend less time in Kestrel's runtime in Normal (no root) mode: fewer system calls are caught, and
+  file owners, working folders and open folders are remembered between calls.
 
 ## 0.2.2 — 2026-12-09
 
