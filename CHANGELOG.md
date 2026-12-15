@@ -3,6 +3,25 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
+## 0.3.0-beta1 — 2026-12-14
+
+A beta from the `venus-beta` branch, on GitHub only. Adreno devices behave as in 0.2.3.
+
+### Added
+- **GPU on non-Snapdragon devices (experimental).** On Mali, Xclipse and PowerVR GPUs, Linux programs draw
+  through Android's own Vulkan driver (Venus), and OpenGL works on top of it (Zink). That covers native apps,
+  X11 apps and Flatpak apps, and hardware video decoding in those sessions. Nothing has been tested on those
+  chips yet. Each session draws a small test image before the desktop opens: if Android's driver fails it, that
+  session draws in software and later sessions stay in software until GPU rendering is switched off and on in
+  Settings → Display, which then says the GPU is paused.
+- KDE Plasma (Debian) and GNOME run on these devices with their own compositing in software and their apps on
+  the GPU. KDE Plasma on Fedora and Arch Linux ARM needs a Snapdragon GPU: a session on these devices starts
+  XFCE instead and says why in its log.
+
+### Known limits
+- Frames are copied once on their way to the screen; a faster direct route is not enabled yet.
+- A Linux program asking for more GPU memory than Kestrel's limit waits instead of getting an error.
+
 ## 0.2.3 — 2026-12-14
 
 ### Added

@@ -1,0 +1,1 @@
+Beta: GPU on non-Snapdragon devices (Mali, Xclipse, PowerVR) through Android's own Vulkan driver, experimental and untested on those chips. Each session checks the driver first and draws in software if it fails. Adreno devices are unchanged.

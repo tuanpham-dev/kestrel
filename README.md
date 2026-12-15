@@ -40,7 +40,9 @@ desktop in an Android window, and a Mesa build that uses the device's Adreno GPU
 ## Supported devices
 
 - Android 12 (API 31) or later, on a 64-bit ARM (arm64) device.
-- GPU acceleration needs a Qualcomm Adreno GPU; elsewhere the desktop draws in software.
+- GPU acceleration: Qualcomm Adreno GPUs draw through Turnip. On Mali, Xclipse and PowerVR GPUs, the 0.3.0 beta
+  draws through Android's own Vulkan driver (Venus, experimental and not yet tested on those chips; reports
+  welcome). If that driver fails its check at the start of a session, the desktop draws in software.
 - Checked on a Samsung Galaxy Note10+ (Android 12, kernel 4.14) and a Samsung Galaxy Tab S9 Ultra (Android 14).
 - Image signatures are checked by the app's own Ed25519 verifier on every Android version (no dependence on the
   platform's crypto provider).
