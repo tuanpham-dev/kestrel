@@ -426,7 +426,7 @@ footer a{color:var(--mute)}
       <figure class="shot"><img loading="lazy" src="img/fastfetch.webp" width="888" height="300" alt="fastfetch in Konsole: GPU Qualcomm Turnip Adreno (TM) 740"><figcaption class="cap">fastfetch sees the Adreno 740 through Turnip</figcaption></figure>
       <figure class="shot"><img loading="lazy" src="img/supertux.webp" width="1600" height="1000" alt="SuperTux's world map, drawn on the GPU, with the on-screen game layout"><figcaption class="cap">SuperTux on the GPU, with an on-screen gamepad</figcaption></figure>
     </div>
-    <p class="dl" style="margin-top:14px">On a Galaxy Tab S9 Ultra (Adreno 740). Without an Adreno GPU the desktop draws in software; Settings → Display can switch GPU rendering off too.</p>
+    <p class="dl" style="margin-top:14px">On a Galaxy Tab S9 Ultra (Adreno 740). On Mali, Xclipse and PowerVR GPUs the <a href="https://github.com/tuanpham-dev/kestrel/releases/tag/v0.3.0-beta1">0.3.0 beta</a> draws through Android's own Vulkan driver (experimental, not yet tested on those chips); the regular release draws in software there. Settings → Display can switch GPU rendering off too.</p>
   </div>
 </section>
 
@@ -578,7 +578,7 @@ footer a{color:var(--mute)}
       <dl>
         <dt>Android</dt><dd>12 (API 31) or later</dd>
         <dt>Device</dt><dd>64-bit ARM (arm64)</dd>
-        <dt>GPU</dt><dd>Qualcomm Adreno for acceleration; others draw in software</dd>
+        <dt>GPU</dt><dd>Qualcomm Adreno for acceleration; Mali, Xclipse and PowerVR in the <a href="https://github.com/tuanpham-dev/kestrel/releases/tag/v0.3.0-beta1">0.3.0 beta</a> (experimental); others draw in software</dd>
         <dt>Tested on</dt><dd>Galaxy Tab S9 Ultra (Android 14) and Galaxy Note10+ (Android 12)</dd>
       </dl>
       <p style="margin-top:22px"><b>Android's process limit.</b> <span style="color:var(--mute)">A desktop runs many processes, and Android stops apps that run too many. On Android 14 and later, turn on Developer options → "Disable child process restrictions". On 12 to 13, run once from a computer:</span></p>
