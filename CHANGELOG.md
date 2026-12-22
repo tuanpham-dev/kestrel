@@ -20,6 +20,10 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
 ### Changed
 - In "New layout", the start "Gamepad defaults" is now called "Keys and mouse".
 
+### Fixed
+- **Title bar wider than the window.** A game that draws at the screen's full resolution but asks for a smaller window
+  (SuperTuxKart) had a title bar across the whole screen and opened in the corner.
+
 ### Known limits
 - Controllers need normal mode: they do not work in root mode. Web browsers do not see them.
 - Windows programs see controllers after Windows apps is updated in Install apps (11.16-k24 or newer).

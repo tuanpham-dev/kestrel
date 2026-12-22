@@ -1553,9 +1553,21 @@ impl Kestrel {
     }
 }
 
-/// The surface's size from its current buffer (logical units), or zero.
+/// The size the surface is shown at (logical units): what its viewport asks for, else that of its current buffer; zero
+/// without a buffer.
 pub(crate) fn surface_size(surface: &WlSurface) -> Size<i32, Logical> {
+    if !surface_has_buffer(surface) {
+        return Size::default();
+    }
     with_states(surface, |s| {
+        let (src, dst) = {
+            let mut v = s.cached_state.get::<ViewportCachedState>();
+            let v = v.current();
+            (v.src, v.dst)
+        };
+        if let Some(size) = dst.or(src.map(|r| r.size.to_i32_round())) {
+            return size;
+        }
         let scale = s.cached_state.get::<SurfaceAttributes>().current().buffer_scale.max(1);
         s.data_map.get::<SurfaceBuffer>().and_then(|b| b.0.lock().unwrap().as_ref().map(|e| e.2)).map(|sz| sz.to_f64().downscale(scale as f64).to_i32_round()).unwrap_or_default()
     })

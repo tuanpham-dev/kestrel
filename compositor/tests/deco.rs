@@ -460,3 +460,33 @@ fn x11_windows_get_the_bar_unless_they_draw_their_own_or_are_menus() {
     assert!(!bar_wanted(BarAsk::Wayland { server: false }, false));
     assert!(!bar_wanted(BarAsk::Wayland { server: true }, true));
 }
+
+/// A window whose buffer a viewport scales down (SuperTuxKart: 2240x1260 pixels shown at 1280x720) without a window
+/// geometry of its own has the shown size: its bar was as wide as its buffer.
+#[test]
+fn a_viewport_gives_the_window_its_size() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let t = map_ssd(&mut c, 600, 400);
+    let vp = c.viewporter.get_viewport(&t.surface, &c.qh, ());
+    vp.set_destination(300, 200);
+    t.surface.commit();
+    c.roundtrip();
+    let (tx, rx) = std::sync::mpsc::channel();
+    srv.run(move |k| {
+        let s = k.windows[0].wl_surface().unwrap();
+        tx.send(k.window_rect(&s).unwrap().size).unwrap();
+    });
+    assert_eq!(rx.recv().unwrap(), (300, 200).into());
+    // only a source: that part's size
+    vp.set_destination(-1, -1);
+    vp.set_source(0.0, 0.0, 120.0, 80.0);
+    t.surface.commit();
+    c.roundtrip();
+    let (tx, rx) = std::sync::mpsc::channel();
+    srv.run(move |k| {
+        let s = k.windows[0].wl_surface().unwrap();
+        tx.send(k.window_rect(&s).unwrap().size).unwrap();
+    });
+    assert_eq!(rx.recv().unwrap(), (120, 80).into());
+}
