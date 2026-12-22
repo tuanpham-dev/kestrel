@@ -10,6 +10,7 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
 ### Added
 - **Game controllers.** A Bluetooth or USB controller connected to Android works in Linux games, Flatpak games and
   Windows programs as an Xbox 360 controller, with vibration. It can be connected or disconnected while a game runs.
+  This works in normal mode and in root mode.
 - **On-screen game controller.** A new game layout can start from "Game controller": two analog sticks, D-pad, A, B, X, Y,
   shoulder buttons and triggers that games see as a real controller. Any control of a layout can be set to a controller
   button or stick.
@@ -35,9 +36,13 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
   bar back on the desktop.
 - **Chromium's address bar** did not open the keyboard on a tap when it had the focus since the window opened.
 - **Fedora XFCE:** the top-left desktop icon was partly under the panel.
+- **Recording a keyboard shortcut.** In XFCE's keyboard settings, pressing a shortcut that was already in use ran its
+  command instead of recording it.
+- **Touch shell:** letters and icons on the home screen could miss small pieces on Snapdragon devices.
+- **App windows (DeX):** a program that asked for its window to come forward could bring another program's window instead.
 
 ### Known limits
-- Controllers need normal mode: they do not work in root mode. Web browsers do not see them.
+- Web browsers do not see controllers.
 - Windows programs see controllers after Windows apps is updated in Install apps (11.16-k24 or newer). Direct3D 12 and
   .NET support need 11.16-k25.
 

@@ -26,13 +26,16 @@ use std::{
 };
 
 use smithay::{
+    input::Seat,
     reexports::{
         calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction},
-        wayland_server::protocol::wl_surface::WlSurface,
+        wayland_protocols::xwayland::keyboard_grab::zv1::server::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1,
+        wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle, Resource},
     },
     utils::{Logical, Rectangle},
     wayland::{
         selection::SelectionTarget,
+        xwayland_keyboard_grab::{XWaylandKeyboardGrab, XWaylandKeyboardGrabHandler, XWaylandKeyboardGrabState},
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
@@ -913,6 +916,35 @@ impl XwmHandler for Kestrel {
             self.raise(&s);
             self.focus(Some(&s));
         }
+    }
+}
+
+/// The keyboard grabs X11 programs hold (XGrabKeyboard), as Xwayland tells them. The focus is left alone, Xwayland hands the
+/// keys to the right program itself; they only keep the desktop's shortcuts off the keys (input.rs).
+pub(crate) struct X11Grabs {
+    _global: XWaylandKeyboardGrabState,
+    held: Vec<ZwpXwaylandKeyboardGrabV1>,
+}
+
+impl X11Grabs {
+    pub fn new(dh: &DisplayHandle) -> Self {
+        X11Grabs { _global: XWaylandKeyboardGrabState::new::<Kestrel>(dh), held: Vec::new() }
+    }
+
+    /// Whether an X11 program grabs the keys that go to `focus`.
+    pub fn hold(&mut self, focus: &WlSurface) -> bool {
+        self.held.retain(|g| g.is_alive());
+        self.held.iter().any(|g| g.id().same_client_as(&focus.id()))
+    }
+}
+
+impl XWaylandKeyboardGrabHandler for Kestrel {
+    fn grab(&mut self, _surface: WlSurface, _seat: Seat<Self>, grab: XWaylandKeyboardGrab<Self>) {
+        self.x11_grabs.held.retain(|g| g.is_alive());
+        self.x11_grabs.held.push(grab.grab().clone());
+    }
+    fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<WlSurface> {
+        Some(surface.clone())
     }
 }
 

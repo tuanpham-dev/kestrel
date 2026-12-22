@@ -83,6 +83,7 @@ pub struct Kestrel {
     _screencopy: (),
     pub xwayland: Option<crate::xwayland::XwaylandState>,
     pub xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState,
+    pub(crate) x11_grabs: crate::xwayland::X11Grabs,
     /// Bottom to top.
     pub windows: Vec<Window>,
     popups: Vec<Popup>,
@@ -329,6 +330,7 @@ impl Kestrel {
             _screencopy: crate::screencopy::init(dh),
             xwayland: None,
             xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState::new::<Kestrel>(dh),
+            x11_grabs: crate::xwayland::X11Grabs::new(dh),
             windows: Vec::new(),
             popups: Vec::new(),
             excl_layer: None,

@@ -1702,6 +1702,49 @@ fn desktop_shortcut_goes_to_its_helper() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A window that asked for every key (XFCE's dialog that records a shortcut) gets one the desktop bound, and Kestrel's
+/// own, until it lets go; the release of a key taken before it asked is still not its.
+#[test]
+fn a_window_that_records_a_shortcut_gets_a_bound_one() {
+    use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+    let dir = std::env::temp_dir().join(format!("kestrel-input-record-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shortcuts"), "v1\n<Super>t\n").unwrap();
+    let c_fifo = std::ffi::CString::new(dir.join("shortcut-run").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let fd = unsafe { libc::open(c_fifo.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+    assert!(fd >= 0);
+    let srv = TestServer::start();
+    let d = dir.clone();
+    srv.run(move |k| k.set_user_shortcuts_dir(Some(&d)));
+    let mut c = srv.connect();
+    let ki: ZwpKeyboardShortcutsInhibitManagerV1 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let t = c.map_toplevel(100, 100, 0);
+    let keys = |c: &mut common::Client, l: &[(u32, bool)]| {
+        for (code, pressed) in l {
+            send(&srv, InputEvent::Key { code: *code, pressed: *pressed, time: 1 });
+        }
+        c.roundtrip();
+        std::mem::take(&mut c.app.keys)
+    };
+    // the dialog opens while T is held
+    assert_eq!(keys(&mut c, &[(125, true), (20, true)]), vec![(125, true)]);
+    let inhibitor = ki.inhibit_shortcuts(&t.surface, &c.seat, &c.qh, ());
+    c.roundtrip();
+    assert_eq!(keys(&mut c, &[(20, false), (125, false)]), vec![(125, false)]);
+    let all = [(125, true), (20, true), (20, false), (103, true), (103, false), (125, false)];
+    assert_eq!(keys(&mut c, &all), all.to_vec());
+    inhibitor.destroy();
+    c.roundtrip();
+    assert_eq!(keys(&mut c, &all), vec![(125, true), (125, false)]);
+    let mut buf = [0u8; 64];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    assert_eq!(&buf[..n.max(0) as usize], b"<Super>t\n<Super>t\n");
+    unsafe { libc::close(fd) };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Wayland app that takes no touch (no wl_touch: Wine's Wayland driver) gets a one-finger drag
 /// as the mouse: a press where the finger landed, motion, a release. Before, the drag went out as
 /// touch and reached nobody, so a Windows program's title bar could not be dragged.

@@ -123,10 +123,10 @@ impl XdgActivationHandler for Kestrel {
                     self.activate_workspace(ws);
                 }
                 self.windows[i].minimized = false;
+                // its own Android window comes to the front (before the raise, which gives windows other indexes)
+                self.app_window_to_front(i, "xdg-activation");
                 self.raise(&surface);
                 self.focus(Some(&surface));
-                // its own Android window comes to the front
-                self.app_window_to_front(i, "xdg-activation");
             }
         }
     }
