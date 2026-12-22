@@ -1,0 +1,1 @@
+Beta: Bluetooth and USB game controllers work in Linux games and Windows programs, with vibration. New on-screen game controller layout with two analog sticks.

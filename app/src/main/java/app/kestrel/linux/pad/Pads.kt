@@ -2,8 +2,10 @@ package app.kestrel.linux.pad
 
 import android.content.Context
 import android.hardware.input.InputManager
+import android.os.CombinedVibration
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -70,12 +72,12 @@ object Pads : InputManager.InputDeviceListener {
         delete()
     }
 
-    private fun add(id: Int, what: String): PadDevice? {
+    private fun add(id: Int, what: String, rumble: ((Rumble) -> Unit)? = null): PadDevice? {
         val d = dir ?: return null
         pads[id]?.let { return it }
         val n = (0 until MAX).firstOrNull { i -> pads.values.none { it.n == i } } ?: return null
         return try {
-            PadDevice(d, n).also { pads[id] = it; Log.i(TAG, "controller $n: $what") }
+            PadDevice(d, n, rumble).also { pads[id] = it; Log.i(TAG, "controller $n: $what${if (rumble != null) ", vibration" else ""}") }
         } catch (e: Exception) { Log.w(TAG, "controller $n failed: $e"); null }
     }
 
@@ -86,11 +88,36 @@ object Pads : InputManager.InputDeviceListener {
         return d.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_1).any { it }
     }
 
+    /**
+     * Drives the motors of [d]; null when it has none. (The VIBRATE permission lint asks for is for the device's own motor: a
+     * controller's goes through the input service, which asks for none.)
+     */
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun motors(d: InputDevice): ((Rumble) -> Unit)? {
+        val m = d.vibratorManager
+        val ids = m.vibratorIds
+        if (ids.isEmpty()) return null
+        return { r ->
+            fun effect(v: Int) = VibrationEffect.createOneShot(r.ms, (v / 257).coerceIn(1, 255))
+            try {
+                when {
+                    r.strong == 0 && r.weak == 0 || r.ms <= 0 -> m.cancel()
+                    // the first motor is the strong one, as in the kernel's own order
+                    ids.size >= 2 -> m.vibrate(CombinedVibration.startParallel().apply {
+                        if (r.strong > 0) addVibrator(ids[0], effect(r.strong))
+                        if (r.weak > 0) addVibrator(ids[1], effect(r.weak))
+                    }.combine())
+                    else -> m.vibrate(CombinedVibration.createParallel(effect(maxOf(r.strong, r.weak))))
+                }
+            } catch (e: Exception) { Log.w(TAG, "vibration: $e") }
+        }
+    }
+
     @Synchronized
     override fun onInputDeviceAdded(id: Int) {
         if (dir == null || id in pads) return
         val d = InputDevice.getDevice(id) ?: return
-        if (isController(d)) add(id, d.name)
+        if (isController(d)) add(id, d.name, motors(d))
     }
 
     @Synchronized

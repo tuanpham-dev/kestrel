@@ -6,7 +6,6 @@ import android.net.LocalSocketAddress
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
-import android.system.StructPollfd
 import android.util.Log
 import java.io.File
 import java.io.FileDescriptor
@@ -18,9 +17,10 @@ import kotlin.concurrent.thread
 
 /**
  * Virtual controller [n], served to Linux from [dir] (bound into it by [Pads.binds]): `input/event<n>` is a socket that every
- * program opening /dev/input/event<n> is connected to, `info/event<n>` what the device's ioctls answer.
+ * program opening /dev/input/event<n> is connected to, `info/event<n>` what the device's ioctls answer. [rumble] drives the
+ * controller's motors, null when it has none.
  */
-class PadDevice(private val dir: File, val n: Int) {
+class PadDevice(private val dir: File, val n: Int, private val rumble: ((Rumble) -> Unit)? = null) {
     val state = PadState()
     private val sock = File(dir, "input/event$n")
     private val info: ByteBuffer
@@ -33,10 +33,10 @@ class PadDevice(private val dir: File, val n: Int) {
 
     init {
         removeFiles()
-        for ((p, t) in PadFormat.files(n)) File(dir, p).apply { parentFile!!.mkdirs() }.writeText(t)
+        for ((p, t) in PadFormat.files(n, rumble != null)) File(dir, p).apply { parentFile!!.mkdirs() }.writeText(t)
         for ((p, t) in PadFormat.links(n)) File(dir, p).apply { parentFile!!.mkdirs() }.let { Os.symlink(t, it.path) }
         val f = File(dir, "info/event$n")
-        f.writeBytes(PadFormat.info(n))
+        f.writeBytes(PadFormat.info(n, rumble != null))
         info = RandomAccessFile(f, "rw").use { it.channel.map(FileChannel.MapMode.READ_WRITE, 0, PadFormat.INFO_SIZE.toLong()) }.order(ByteOrder.LITTLE_ENDIAN)
         // last, as programs look when it appears; the change of its mode tells those that were faster than listen()
         bound.bind(LocalSocketAddress(sock.path, LocalSocketAddress.Namespace.FILESYSTEM))
@@ -48,19 +48,34 @@ class PadDevice(private val dir: File, val n: Int) {
     private fun accept() {
         while (true) {
             val c = try { server.accept() } catch (_: Exception) { break }
-            synchronized(clients) {
-                clients.removeAll { gone(it).also { g -> if (g) shut(it) } }
-                if (closed || clients.size >= MAX_CLIENTS) shut(Client(c)) else clients += Client(c)
-            }
+            val client = Client(c)
+            val taken = synchronized(clients) { (!closed && clients.size < MAX_CLIENTS).also { if (it) clients += client } }
+            if (taken) thread(name = "kestrel-pad$n-in", isDaemon = true) { listen(client) } else shut(client)
         }
     }
 
-    private fun gone(c: Client): Boolean = try {
-        val p = StructPollfd().apply { fd = c.fd; events = 0 }
-        Os.poll(arrayOf(p), 0) > 0 && p.revents.toInt() and (OsConstants.POLLHUP or OsConstants.POLLERR) != 0
-    } catch (_: ErrnoException) { true }
+    /** Reads what the program writes (vibration) until it closes the device. */
+    private fun listen(c: Client) {
+        val r = RumbleReader()
+        val b = ByteArray(24)
+        val buf = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+        try {
+            val s = java.io.DataInputStream(c.socket.inputStream)
+            while (true) {
+                s.readFully(b)
+                r.event(buf.getLong(0), buf.getShort(16).toInt() and 0xffff, buf.getShort(18).toInt() and 0xffff, buf.getInt(20))?.let { rumble?.invoke(it) }
+            }
+        } catch (_: java.io.IOException) {}
+        r.end()?.let { rumble?.invoke(it) }
+        synchronized(clients) { clients.remove(c) }
+        shut(c)
+    }
 
-    private fun shut(c: Client) { try { c.socket.close() } catch (_: Exception) {} }
+    // shutdown first: it wakes the reader, a close alone would not
+    private fun shut(c: Client) {
+        try { c.socket.shutdownInput() } catch (_: Exception) {}
+        try { c.socket.close() } catch (_: Exception) {}
+    }
 
     /** Sends [events] as one frame. Never blocks: a program that does not read misses events, and is told so with the next ones. */
     fun send(events: List<PadEvent>) {

@@ -14,9 +14,9 @@ pkgs.fedora	libxkbcommon libwayland-client libwayland-egl libglvnd-egl libglvnd-
 pkgs.arch	libxkbcommon wayland libglvnd vulkan-icd-loader freetype2 fontconfig gnutls dbus systemd-libs libpulse libx11 libxext libxcomposite libxcursor libxfixes libxi libxinerama libxrandr libxrender libxxf86vm zstd tar
 installed	/opt/kestrel-windows/VERSION
 launchers	app.kestrel.WindowsApps
-bundle-version	11.16-k23
-bundle-file	kestrel-windows_11.16-k23_arm64.tar.zst
-bundle-size	90116050
-bundle-unpacked	884725871
-bundle-sha256	1d934b45b93f58fb09c15b04c2f3339047f91f8d8267059ab22dfd547e835236
+bundle-version	11.16-k24
+bundle-file	kestrel-windows_11.16-k24_arm64.tar.zst
+bundle-size	90116157
+bundle-unpacked	884726362
+bundle-sha256	b8fffd7a16a044d30781b4985f6ac0be0ef008606002c5a4dbbbfa6ad128c0b6
 bundle-url	https://github.com/tuanpham-dev/kestrel-images/releases/download/windows

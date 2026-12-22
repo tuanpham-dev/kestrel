@@ -3,11 +3,13 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
-## Unreleased
+## 0.3.0-beta3 — unreleased
+
+A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game controllers.
 
 ### Added
 - **Game controllers.** A Bluetooth or USB controller connected to Android works in Linux games, Flatpak games and
-  Windows programs as an Xbox 360 controller, and can be plugged in or unplugged while a game runs.
+  Windows programs as an Xbox 360 controller, with vibration. It can be connected or disconnected while a game runs.
 - **On-screen game controller.** A new game layout can start from "Game controller": two analog sticks, D-pad, A, B, X, Y,
   shoulder buttons and triggers that games see as a real controller. Any control of a layout can be set to a controller
   button or stick.
@@ -16,8 +18,8 @@ All notable changes to Kestrel are listed here, newest first. Releases and their
 - In "New layout", the start "Gamepad defaults" is now called "Keys and mouse".
 
 ### Known limits
-- Controllers need normal mode: they do not work in root mode. There is no vibration, and web browsers do not see them.
-- Windows programs need the next update of the Windows apps bundle to see controllers.
+- Controllers need normal mode: they do not work in root mode. Web browsers do not see them.
+- Windows programs see controllers after Windows apps is updated in Install apps (11.16-k24 or newer).
 
 ## 0.3.0-beta2 — 2026-12-22
 

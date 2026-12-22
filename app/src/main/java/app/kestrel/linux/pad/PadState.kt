@@ -55,10 +55,54 @@ class PadState {
     companion object { const val TRIGGER_MAX = 255 }
 }
 
+/** The vibration a program asks for: the [strong] (left) and [weak] motor in 0..65535 for [ms]; all 0 is stop. */
+data class Rumble(val strong: Int, val weak: Int, val ms: Long) {
+    companion object { val STOP = Rumble(0, 0, 0) }
+}
+
+/** What one program's connection asks of the motors: its uploaded effects and the one it plays. Pure. */
+class RumbleReader {
+    private val effects = HashMap<Int, Rumble>()
+    private var playing = -1
+
+    /** One 24-byte event the program (or Burrow for it) wrote; what the motors are to do now, or null for no change. */
+    fun event(sec: Long, type: Int, code: Int, value: Int): Rumble? = when (type) {
+        EFFECT -> {
+            // length 0 is until stopped; the end of the connection stops it too
+            val ms = if (sec <= 0) MAX_MS else minOf(sec, MAX_MS)
+            val r = Rumble(value ushr 16, value and 0xffff, ms)
+            effects[code] = r
+            // an effect that plays takes its new strength at once
+            if (code == playing) r else null
+        }
+        FORGET -> { effects.remove(code); if (code == playing) stop() else null }
+        PLAY -> when {
+            // gain and autocentre are no effects
+            code >= 0x60 -> null
+            value > 0 -> effects[code]?.also { playing = code }
+            code == playing -> stop()
+            else -> null
+        }
+        else -> null
+    }
+
+    /** The connection ended: stop when it was playing. */
+    fun end(): Rumble? = if (playing >= 0) stop() else null
+
+    private fun stop(): Rumble { playing = -1; return Rumble.STOP }
+
+    companion object {
+        /** pad.c's PAD_EFFECT and PAD_FORGET, and evdev's EV_FF. */
+        const val EFFECT = 0xff01; const val FORGET = 0xff02; const val PLAY = 0x15
+        const val MAX_MS = 60_000L
+    }
+}
+
 /** The bytes and texts Burrow, SDL, udev and Wine read of a controller (runtime/upstream/src/pad.c has the other end). Pure. */
 object PadFormat {
     /** `struct pad_info` of pad.c. */
     const val INFO_SIZE = 1984
+    private const val EV_FF = 21; private const val FF_RUMBLE = 80
     private const val KEY = 224; private const val KEYS_NOW = 348; private const val AXES = 448
     const val NAME = "Microsoft X-Box 360 pad"
 
@@ -69,13 +113,14 @@ object PadFormat {
     }
 
     /** A controller at rest: what the EVIOCG* ioctls answer. */
-    fun info(n: Int): ByteArray {
+    fun info(n: Int, rumble: Boolean = false): ByteArray {
         val b = buffer(INFO_SIZE)
         for ((i, v) in listOf(3, 0x045e, 0x028e, 0x0114).withIndex()) b.putShort(i * 2, v.toShort())
         fun text(at: Int, s: String) { for ((i, c) in s.toByteArray().withIndex()) b.put(at + i, c) }
         text(8, NAME); text(88, "kestrel/input$n")
         for (t in listOf(0, 1, 3)) b.bit(220, t)
         for (k in PadCode.BUTTONS) b.bit(KEY, k)
+        if (rumble) { b.bit(220, EV_FF); b.bit(332, FF_RUMBLE) }
         for (a in PadCode.AXES) {
             b.bit(322, a)
             val v = when (a) {
@@ -114,16 +159,17 @@ object PadFormat {
      * The files that stand for controller [n] in the folder bound at /sys/devices/virtual/input ("devs/"), in the one at
      * /sys/class/input ("class/") and in udev's database ("udev/": ID_INPUT_JOYSTICK there is what makes Wine take the device).
      */
-    fun files(n: Int): Map<String, String> {
+    fun files(n: Int, rumble: Boolean = false): Map<String, String> {
         val d = "devs/input$n"; val e = "$d/event$n"
         val key = bits(PadCode.BUTTONS); val abs = bits(PadCode.AXES)
+        val ev = if (rumble) "20000b" else "b"; val ff = if (rumble) bits(listOf(FF_RUMBLE)) else "0"
         val udev = "I:1000000\nE:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_BUS=usb\nV:1\n"
         return linkedMapOf(
-            "$d/uevent" to "PRODUCT=3/45e/28e/114\nNAME=\"$NAME\"\nPHYS=\"kestrel/input$n\"\nPROP=0\nEV=b\nKEY=$key\nABS=$abs\n",
+            "$d/uevent" to "PRODUCT=3/45e/28e/114\nNAME=\"$NAME\"\nPHYS=\"kestrel/input$n\"\nPROP=0\nEV=$ev\nKEY=$key\nABS=$abs\n${if (rumble) "FF=$ff\n" else ""}",
             "$d/name" to "$NAME\n", "$d/phys" to "kestrel/input$n\n", "$d/uniq" to "\n", "$d/properties" to "0\n",
             "$d/id/bustype" to "0003\n", "$d/id/vendor" to "045e\n", "$d/id/product" to "028e\n", "$d/id/version" to "0114\n",
-            "$d/capabilities/ev" to "b\n", "$d/capabilities/key" to "$key\n", "$d/capabilities/abs" to "$abs\n",
-            "$d/capabilities/rel" to "0\n", "$d/capabilities/ff" to "0\n",
+            "$d/capabilities/ev" to "$ev\n", "$d/capabilities/key" to "$key\n", "$d/capabilities/abs" to "$abs\n",
+            "$d/capabilities/rel" to "0\n", "$d/capabilities/ff" to "$ff\n",
             "$e/uevent" to "MAJOR=13\nMINOR=${64 + n}\nDEVNAME=input/event$n\n", "$e/dev" to "13:${64 + n}\n",
             "udev/+input:input$n" to udev, "udev/c13:${64 + n}" to udev,
         )

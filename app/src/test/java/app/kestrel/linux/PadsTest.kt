@@ -78,6 +78,27 @@ class PadsTest {
         assertEquals(PadCode.SELECT, PadMap.button(KeyEvent.KEYCODE_BACK)); assertEquals(0, PadMap.button(KeyEvent.KEYCODE_VOLUME_UP))
     }
 
+    @Test fun `vibration plays, changes and stops`() {
+        val r = RumbleReader()
+        val v = (0x8000 shl 16) or 0x4000
+        assertNull(r.event(500, RumbleReader.EFFECT, 3, v))
+        assertEquals(Rumble(0x8000, 0x4000, 500), r.event(0, RumbleReader.PLAY, 3, 1))
+        assertEquals("a playing effect changes", Rumble(0xffff, 0, RumbleReader.MAX_MS), r.event(0, RumbleReader.EFFECT, 3, 0xffff shl 16))
+        assertNull("gain", r.event(0, RumbleReader.PLAY, 0x60, 0xffff))
+        assertNull("another effect's stop", r.event(0, RumbleReader.PLAY, 2, 0))
+        assertEquals(Rumble.STOP, r.event(0, RumbleReader.PLAY, 3, 0))
+        assertNull("nothing plays", r.end())
+        r.event(0, RumbleReader.PLAY, 3, 1); assertEquals("the program ended", Rumble.STOP, r.end())
+        r.event(0, RumbleReader.PLAY, 3, 1); assertEquals(Rumble.STOP, r.event(0, RumbleReader.FORGET, 3, 0))
+        assertNull("a removed effect", r.event(0, RumbleReader.PLAY, 3, 1))
+    }
+
+    @Test fun `only a controller with motors says it vibrates`() {
+        assertEquals(0b1011, le(PadFormat.info(0)).getInt(220)); assertEquals(0x20000b, le(PadFormat.info(0, true)).getInt(220))
+        assertEquals(1, PadFormat.info(0, true)[332 + 10].toInt())
+        assertTrue(PadFormat.files(0, true).getValue("devs/input0/uevent").contains("FF=10000 0\n"))
+    }
+
     // --- the layout
 
     @Test fun `the Game controller layout has every control once and is saved and read back`() {
