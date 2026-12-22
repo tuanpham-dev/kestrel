@@ -14,7 +14,7 @@
 //   the rootfs bound onto itself without nosuid; a tmpfs /dev with only the nodes a guest needs;
 //   real /proc and a read-only /sys; a fresh tmpfs /run with the session's run directory at
 //   /run/kestrel; a DNS relay
-//   from 127.0.0.53:53 to the app's DNS proxy; the guest's time zone from the run directory;
+//   from 127.0.0.53:53 to the app's DNS proxy; the app's game controllers as uinput devices (pads.c); the guest's time zone from the run directory;
 //   then the program, chrooted, in its own cgroup (so the whole guest can be killed: there is no
 //   PID namespace to do that), in Android's top-app cpuset, with a seccomp filter refusing
 //   kill(-1) (which would reach every Android process). No other system call is trapped.
@@ -265,6 +265,8 @@ static void dns_relay(int port) {
     }
 }
 
+#include "pads.c"
+
 static int write_str(const char *path, const char *s) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -449,7 +451,7 @@ fail:
 }
 
 static int root_stage(int argc, char **argv) {
-    const char *rootfs = NULL, *state = NULL, *run = NULL, *dns = NULL, *workdir = NULL;
+    const char *rootfs = NULL, *state = NULL, *run = NULL, *dns = NULL, *workdir = NULL, *controllers = NULL;
     const char *binds[64], *robinds[64]; int nbinds = 0, nro = 0, gpu = 0, i;
     for (i = 2; i < argc; i++) {
         const char *a = argv[i];
@@ -462,6 +464,7 @@ static int root_stage(int argc, char **argv) {
         else if (!strcmp(a, "--run")) run = argv[++i];
         else if (!strcmp(a, "--dns")) dns = argv[++i];
         else if (!strcmp(a, "--workdir")) workdir = argv[++i];
+        else if (!strcmp(a, "--pads")) controllers = argv[++i];
         else if (!strcmp(a, "--stats")) ++i; // nothing is trapped
         else if (!strcmp(a, "--bind")) { if (nbinds < 64) binds[nbinds++] = argv[++i]; else ++i; }
         else if (!strcmp(a, "--bind-ro") || !strcmp(a, "--bind-ro-guest")) { // a bind mount in the chroot: its links are guest paths already
@@ -543,6 +546,7 @@ static int root_stage(int argc, char **argv) {
     host[strcspn(host, " ")] = 0;
     sethostname(host, strlen(host));
     if (dns) dns_relay(atoi(dns));
+    if (controllers) pads_start(rootfs, controllers);
 
     // the guest's own cgroup (v2), named after this stage
     char *cg = NULL;

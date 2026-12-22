@@ -108,6 +108,9 @@ object PadFormat {
     private const val EV_FF = 21; private const val FF_RUMBLE = 80
     private const val KEY = 224; private const val KEYS_NOW = 348; private const val AXES = 448
     const val NAME = "Microsoft X-Box 360 pad"
+    /** What root mode's devices have after the name (PADS_OWN in runtime/launcher/pads.c). */
+    const val OWN = " (Kestrel)"
+    fun isOwn(name: String?) = name == NAME + OWN
 
     private fun buffer(size: Int) = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
     private fun ByteBuffer.bit(at: Int, n: Int, on: Boolean = true) {

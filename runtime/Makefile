@@ -22,7 +22,7 @@ FORCE:
 
 all: $(OUT)/libkestrel_run.so $(OUT)/libburrow.so $(OUT)/libkestrel_untar.so
 
-$(OUT)/libkestrel_run.so: launcher/kestrel-run.c launcher/root.c $(OUT)/.flags-android | $(OUT)
+$(OUT)/libkestrel_run.so: launcher/kestrel-run.c launcher/root.c launcher/pads.c $(OUT)/.flags-android | $(OUT)
 	$(CC_ANDROID) $(PREFIX_MAP) -O2 -Wall -Wextra -Werror -fPIE -pie -o $@ $<
 
 # static: it runs inside a root filesystem that has no libraries yet

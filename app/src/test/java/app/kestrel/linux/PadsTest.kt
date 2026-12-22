@@ -150,4 +150,11 @@ class PadsTest {
         assertTrue(st[2].y < -0.4f && st[2].y > -0.5f)
         assertEquals(GamePadState.Effect.PadStick(true, 0f, 0f), st.last())
     }
+
+    /** Root mode's kernel device comes back to Android as a controller: it must be known by its name, and a real one must not. */
+    @Test fun rootModesOwnDeviceIsKnown() {
+        assertTrue(PadFormat.isOwn(PadFormat.NAME + " (Kestrel)"))
+        assertFalse(PadFormat.isOwn(PadFormat.NAME))
+        assertFalse(PadFormat.isOwn(null))
+    }
 }

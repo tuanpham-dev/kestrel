@@ -15,6 +15,7 @@
 //   --stats FILE          Burrow trap statistics file
 //   --dns PORT            send guest DNS (127.0.0.53) to 127.0.0.1:PORT
 //   --workdir DIR         guest working directory
+//   --pads DIR            root mode: the app's game controllers (pads.c); the trap backend has them as bindings
 //
 // --state is a writable host directory owned by the app, outside the rootfs and not in the cache
 // directory (Android may clear that): shm, the fake render node tree, the path cache counter.
@@ -147,7 +148,7 @@ static void make_target(const char *rootfs, const char *guest) {
 
 static void usage(void) {
     fprintf(stderr, "usage: kestrel-run --backend trap|root --rootfs DIR --state DIR [--bind H[:G]]... [--bind-ro H[:G]]... [--bind-ro-guest H[:G]]... [--run DIR] "
-                    "[--gpu] [--va] [--stats FILE] [--dns PORT] [--workdir DIR] -- PROGRAM [ARG]...\n");
+                    "[--gpu] [--va] [--stats FILE] [--dns PORT] [--workdir DIR] [--pads DIR] -- PROGRAM [ARG]...\n");
     exit(2);
 }
 
@@ -170,6 +171,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--stats")) stats = argv[++i];
         else if (!strcmp(a, "--dns")) dns = argv[++i];
         else if (!strcmp(a, "--workdir")) workdir = argv[++i];
+        else if (!strcmp(a, "--pads")) ++i; // root mode's; here they are bindings
         else if (!strcmp(a, "--bind")) {
             if (nbinds >= 64) { fprintf(stderr, "kestrel-run: more than 64 --bind\n"); return 2; }
             binds[nbinds++] = argv[++i];

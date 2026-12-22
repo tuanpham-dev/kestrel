@@ -14,7 +14,8 @@ import java.io.File
 
 /**
  * Game controllers in Linux: each one connected to Android, and the on-screen gamepad's controller buttons, is a virtual Xbox 360
- * controller there ([PadDevice]). Normal mode only: Burrow turns the app's sockets into input devices, root mode has no Burrow.
+ * controller there ([PadDevice]). In normal mode Burrow shows the app's sockets as input devices; in root mode the launcher's
+ * root stage makes kernel devices of them (runtime/launcher/pads.c), which Android sees as well: [isOwn] tells those.
  */
 object Pads : InputManager.InputDeviceListener {
     const val TAG = "kestrel-pads"
@@ -43,9 +44,9 @@ object Pads : InputManager.InputDeviceListener {
         "--bind-ro-guest", "${root.path}/udev:/run/udev/data",
     )
 
-    /** A session of [token] starts: makes the folders and the connected controllers in [files]. The launcher arguments, none when it failed. */
+    /** A session of [token] starts, in [rootMode] or not: makes the folders and the connected controllers in [files]. The launcher arguments, none when it failed. */
     @Synchronized
-    fun start(files: File, token: Any): List<String> {
+    fun start(files: File, token: Any, rootMode: Boolean): List<String> {
         closeAll()
         // Burrow knows a controller by this folder's name (PAD_MARK in pad.c)
         val root = File(files, "pads")
@@ -55,7 +56,7 @@ object Pads : InputManager.InputDeviceListener {
         } catch (e: Exception) { Log.w(TAG, "no controllers in this session: $e"); return emptyList() }
         dir = root; session = token
         for (id in InputDevice.getDeviceIds()) onInputDeviceAdded(id)
-        return binds(root)
+        return if (rootMode) listOf("--pads", root.path) else binds(root)
     }
 
     /** The session of [token] ended (a newer one is left alone). */
@@ -117,7 +118,7 @@ object Pads : InputManager.InputDeviceListener {
     override fun onInputDeviceAdded(id: Int) {
         if (dir == null || id in pads) return
         val d = InputDevice.getDevice(id) ?: return
-        if (isController(d)) add(id, d.name, motors(d))
+        if (isController(d) && !isOwn(d)) add(id, d.name, motors(d))
     }
 
     @Synchronized
@@ -126,10 +127,13 @@ object Pads : InputManager.InputDeviceListener {
     // a change (a key layout, a new battery value) keeps the controller
     override fun onInputDeviceChanged(id: Int) = onInputDeviceAdded(id)
 
-    /** True when [e] was a controller's and went to Linux. */
+    /** Root mode's own device: what it sends came from here. */
+    private fun isOwn(d: InputDevice?) = d != null && PadFormat.isOwn(d.name)
+
+    /** True when [e] was a controller's and went to Linux (or came back from it). */
     @Synchronized
     fun key(e: KeyEvent): Boolean {
-        val p = pads[e.deviceId] ?: return false
+        val p = pads[e.deviceId] ?: return dir != null && isOwn(e.device)
         val code = PadMap.button(e.keyCode)
         if (code == 0) return false
         if (e.repeatCount > 0 || e.action != KeyEvent.ACTION_DOWN && e.action != KeyEvent.ACTION_UP) return true
@@ -145,7 +149,7 @@ object Pads : InputManager.InputDeviceListener {
     @Synchronized
     fun motion(e: MotionEvent): Boolean {
         if (!e.isFromSource(InputDevice.SOURCE_JOYSTICK) || e.actionMasked != MotionEvent.ACTION_MOVE) return false
-        val p = pads[e.deviceId] ?: return false
+        val p = pads[e.deviceId] ?: return dir != null && isOwn(e.device)
         val d = e.device
         val has = { axis: Int -> d != null && d.getMotionRange(axis, InputDevice.SOURCE_JOYSTICK) != null }
         p.send(PadMap.motion(p.state, has) { e.getAxisValue(it) })
@@ -158,7 +162,7 @@ object Pads : InputManager.InputDeviceListener {
 
     // --- the on-screen gamepad's controller; it stays until the session ends, so a game does not lose it when the keyboard closes
 
-    /** Makes the on-screen controller; false where Linux cannot have one (root mode, no session). */
+    /** Makes the on-screen controller; false where Linux cannot have one (no session, all taken). */
     @Synchronized
     fun showScreen(): Boolean = add(SCREEN, "on-screen") != null
 

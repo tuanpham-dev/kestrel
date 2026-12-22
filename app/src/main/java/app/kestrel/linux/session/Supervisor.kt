@@ -526,8 +526,8 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         // silently). An empty folder from an earlier bound start goes; one with files in it is made read-only.
         if (BuildConfig.PLAY && sharedFolder == null && !root) closeTarget(runRoot, SHARED_MOUNT.removePrefix("/"))
         val handoverBound = BuildConfig.PLAY && !root && (paths.handover.isDirectory || paths.handover.mkdirs())
-        // game controllers: input devices the app serves, which only Burrow can show to Linux
-        val padBinds = if (root) emptyList() else app.kestrel.linux.pad.Pads.start(paths.files, holder)
+        // game controllers: input devices the app serves
+        val padBinds = app.kestrel.linux.pad.Pads.start(paths.files, holder, root)
         val cmd = listOf(
             paths.launcher.path, "--backend", if (root) "root" else "trap",
             "--rootfs", runRoot.path, "--state", runState.path,

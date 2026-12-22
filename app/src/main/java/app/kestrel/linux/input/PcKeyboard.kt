@@ -447,7 +447,7 @@ class PcKeyboard(
         if (!open() || !game() || !PadDocs.usesPad(pad.doc)) { padTold = null; return }
         if (Pads.showScreen() || padTold == pad.doc.id) return
         padTold = pad.doc.id
-        android.widget.Toast.makeText(activity, "Controller buttons do not work in root mode. Use a layout with keys.", android.widget.Toast.LENGTH_LONG).show()
+        android.widget.Toast.makeText(activity, "Linux could not get a controller. Use a layout with keys, or restart Linux.", android.widget.Toast.LENGTH_LONG).show()
     }
 
     /** [doc] is drawn and drives the touches. */
