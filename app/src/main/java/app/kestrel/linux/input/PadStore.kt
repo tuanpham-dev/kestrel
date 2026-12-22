@@ -11,7 +11,7 @@ import java.util.Locale
  * current|<docId>
  * layout|<docId>|<nextId>|<name>                      name last, `%`, `|` and line breaks percent-escaped
  * g|<groupId>|<dpad|diamond|row>|<origin or ->|<count>|<h|v>
- * c|<itemId>|<stick|button|look>|<origin or ->|<group or ->|<slot>|<shape>|<key|combo|mouse|none|stick|look>|<codes>|<hold>|<extra>
+ * c|<itemId>|<stick|button|look>|<origin or ->|<group or ->|<slot>|<shape>|<key|combo|mouse|pad|none|stick|look>|<codes>|<hold>|<extra>
  * p|<arrangement>|<item or group id>|<x>|<y>|<size or ->|<aspect or ->|<pitch or ->
  * ```
  * `g`, `c` and `p` lines belong to the `layout` line before them.
@@ -76,13 +76,16 @@ object PadStore {
     private fun actionFields(i: PadItem): String {
         val a = i.assign
         return when (i.kind) {
-            Kind.STICK -> "stick||held|" + if (a.stickArrows) "arrows" else "wasd"
+            Kind.STICK -> "stick||held|" + when (a.stickPad) {
+                StickPad.LEFT -> "padl"; StickPad.RIGHT -> "padr"; StickPad.NONE -> if (a.stickArrows) "arrows" else "wasd"
+            }
             Kind.LOOK -> "look||held|" + speedText(a.lookSpeed)
             Kind.BUTTON -> {
                 val (tag, codes) = when (val act = a.action) {
                     is Action.Key -> "key" to listOf(act.code)
                     is Action.Combo -> "combo" to act.codes
                     is Action.Mouse -> "mouse" to listOf(act.button)
+                    is Action.Pad -> "pad" to listOf(act.code)
                     null -> "none" to emptyList()
                 }
                 tag + "|" + codes.joinToString(",") + "|" + a.hold.name.lowercase(Locale.ROOT) + "|"
@@ -185,7 +188,11 @@ object PadStore {
         val assign = when (kind) {
             Kind.STICK -> {
                 if (type != "stick" || codes.isNotEmpty() || hold != Hold.HELD) return null
-                Assign(stickArrows = when (f[10]) { "wasd" -> false; "arrows" -> true; else -> return null })
+                when (f[10]) {
+                    "wasd" -> Assign(); "arrows" -> Assign(stickArrows = true)
+                    "padl" -> Assign(stickPad = StickPad.LEFT); "padr" -> Assign(stickPad = StickPad.RIGHT)
+                    else -> return null
+                }
             }
             Kind.LOOK -> {
                 if (type != "look" || codes.isNotEmpty() || hold != Hold.HELD) return null
@@ -196,6 +203,7 @@ object PadStore {
                     "key" -> Action.Key(codes.singleOrNull()?.takeIf { it in GamePadStore.PICKABLE } ?: return null)
                     "combo" -> Action.Combo(codes.takeIf { it.size in 2..4 && it.distinct().size == it.size && it.all { c -> c in GamePadStore.PICKABLE } } ?: return null)
                     "mouse" -> Action.Mouse(codes.singleOrNull()?.takeIf { it in 272..274 } ?: return null)
+                    "pad" -> Action.Pad(codes.singleOrNull()?.takeIf { it in app.kestrel.linux.pad.PadCode.NAMES } ?: return null)
                     "none" -> if (codes.isEmpty()) null else return null
                     else -> return null
                 }

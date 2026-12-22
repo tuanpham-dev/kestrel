@@ -1,5 +1,6 @@
 package app.kestrel.linux.input
 
+import app.kestrel.linux.pad.Pads
 import android.app.Activity
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -293,6 +294,7 @@ class PcKeyboard(
         bubble.visibility = if (state == PcKeyboardPolicy.S.BUBBLE && !suspendedNow()) View.VISIBLE else View.GONE
         placeBubble()
         row.update()
+        padWanted()
         onChange()
         ImeBridge.pcStateChanged()
     }
@@ -405,6 +407,8 @@ class PcKeyboard(
             is GamePadState.Effect.KeyUp -> KeyRow.key(root, e.code, false)
             is GamePadState.Effect.ButtonDown -> padSend(Compositor.POINTER_BUTTON, e.button, 1)
             is GamePadState.Effect.ButtonUp -> padSend(Compositor.POINTER_BUTTON, e.button, 0)
+            is GamePadState.Effect.PadButton -> Pads.screenButton(e.code, e.down)
+            is GamePadState.Effect.PadStick -> Pads.screenStick(e.right, e.x, e.y)
             is GamePadState.Effect.Motion -> padSend(Compositor.POINTER_RELATIVE, x = e.dx, y = e.dy)
             is GamePadState.Effect.Tap -> padTap(e.x, e.y)
             GamePadState.Effect.Repaint -> pad.invalidate()
@@ -431,10 +435,22 @@ class PcKeyboard(
         padSend(Compositor.TOUCH_FRAME)
     }
 
+    /** The layout whose controller could not be made was told about ([padWanted]). */
+    private var padTold: String? = null
+
+    /** A shown layout with controller buttons has its controller in Linux before the first press, as games look for one at their start. */
+    private fun padWanted() {
+        if (!open() || !game() || !PadDocs.usesPad(pad.doc)) { padTold = null; return }
+        if (Pads.showScreen() || padTold == pad.doc.id) return
+        padTold = pad.doc.id
+        android.widget.Toast.makeText(activity, "Controller buttons do not work in root mode. Use a layout with keys.", android.widget.Toast.LENGTH_LONG).show()
+    }
+
     /** [doc] is drawn and drives the touches. */
     private fun showDoc(doc: PadDoc) {
         pad.doc = doc
         padState.assigns = PadDocs.assigns(doc)
+        padWanted()
     }
 
     /**

@@ -1,5 +1,6 @@
 package app.kestrel.linux.input
 
+import app.kestrel.linux.pad.PadCode
 import android.app.Activity
 import android.view.Gravity
 import android.view.View
@@ -153,6 +154,7 @@ class GamePadEdit(
             is Action.Key -> { kind = 0; picked.add(act.code) }
             is Action.Combo -> { kind = 1; picked.addAll(act.codes) }
             is Action.Mouse -> kind = 2
+            is Action.Pad -> kind = 3
             null -> kind = 0
         }
     }
@@ -180,8 +182,14 @@ class GamePadEdit(
         fun add(v: View, top: Int = 12) = body.addView(v, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
         when (c.kind) {
             Kind.BUTTON -> {
-                add(kit.segmented(listOf("Key", "Combination", "Mouse button"), kind) { i -> kind = i; later { render() } })
-                if (kind == 2) {
+                add(kit.segmented(listOf("Key", "Combination", "Mouse button", "Controller"), kind) { i -> kind = i; later { render() } })
+                if (kind == 3) {
+                    add(label("Controller button:"), 14)
+                    val sel = (cur.action as? Action.Pad)?.code
+                    for (line in PAD_ROWS) add(kit.segmented(line.map { PadCode.NAMES.getValue(it) }, line.indexOf(sel)) { i ->
+                        apply(cur.copy(action = Action.Pad(line[i]))); later { render() }
+                    }.also { seg -> for (i in line.indices) seg.getChildAt(i).contentDescription = PadCode.spoken(line[i]) }, 6)
+                } else if (kind == 2) {
                     val sel = (cur.action as? Action.Mouse)?.let { it.button - 272 } ?: -1
                     add(label("Mouse button:"), 14)
                     add(kit.segmented(listOf("Left", "Right", "Middle"), sel) { i ->
@@ -220,9 +228,14 @@ class GamePadEdit(
                     if (shapes != null) add(shapes, 14)
                 }
             }
-            Kind.STICK -> add(kit.segmented(listOf("W A S D", "Arrow keys"), if (cur.stickArrows) 1 else 0) { i ->
-                apply(cur.copy(stickArrows = i == 1)); later { render() }
-            })
+            Kind.STICK -> {
+                val sel = when (cur.stickPad) { StickPad.LEFT -> 2; StickPad.RIGHT -> 3; StickPad.NONE -> if (cur.stickArrows) 1 else 0 }
+                add(label("Keys, or a stick of a game controller:"), 4)
+                add(kit.segmented(listOf("W A S D", "Arrow keys", "Left stick", "Right stick"), sel) { i ->
+                    apply(cur.copy(stickArrows = i == 1, stickPad = when (i) { 2 -> StickPad.LEFT; 3 -> StickPad.RIGHT; else -> StickPad.NONE }))
+                    later { render() }
+                }, 6)
+            }
             Kind.LOOK -> {
                 add(label("Speed of the mouse movement:"), 4)
                 val speeds = listOf(0.5f, 1f, 2f)
@@ -274,6 +287,12 @@ class GamePadEdit(
         addView(label("$title:"))
         addView(v, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
     }
+
+    private val PAD_ROWS = listOf(
+        listOf(PadCode.A, PadCode.B, PadCode.X, PadCode.Y, PadCode.UP, PadCode.DOWN, PadCode.LEFT, PadCode.RIGHT),
+        listOf(PadCode.L1, PadCode.R1, PadCode.L2, PadCode.R2, PadCode.L3, PadCode.R3),
+        listOf(PadCode.SELECT, PadCode.START, PadCode.MODE),
+    )
 
     /** The Shape choice: five drawn shapes in a segmented row, each named for TalkBack. */
     private fun shapeRow(): LinearLayout {

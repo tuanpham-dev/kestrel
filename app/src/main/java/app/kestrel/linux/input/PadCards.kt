@@ -729,7 +729,7 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         val startBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         fun renderStart() {
             startBox.removeAllViews()
-            rows.remove("start_gamepad"); rows.remove("start_copy"); rows.remove("start_blank")
+            START_KEYS.forEach { rows.remove(it) }
             startBox.addView(caption("Start from").apply { typeface = medium }, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(if (portrait) 4 else 10) })
             if (portrait) {
                 for ((i, label) in START_NAMES.withIndex()) {
@@ -899,9 +899,9 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         private const val SHIFT = 42
         private const val SPACE = 57
         const val FULL_REASON = "20 layouts is the most. Delete one first."
-        private val START_NAMES = listOf("Gamepad defaults", "Copy of current", "Blank")
-        private val START_KEYS = listOf("start_gamepad", "start_copy", "start_blank")
-        private val START_VALUES = listOf(PadRepo.Start.GAMEPAD, PadRepo.Start.COPY, PadRepo.Start.BLANK)
+        private val START_NAMES = listOf("Keys and mouse", "Game controller", "Copy of current", "Blank")
+        private val START_KEYS = listOf("start_gamepad", "start_controller", "start_copy", "start_blank")
+        private val START_VALUES = listOf(PadRepo.Start.GAMEPAD, PadRepo.Start.CONTROLLER, PadRepo.Start.COPY, PadRepo.Start.BLANK)
 
         /** What the name card's key [code] reads: the typing table's character (upper case with [shift]), Shift, Backspace, Space; null for the rest. */
         fun nameKeyLabel(code: Int, shift: Boolean): String? = when (code) {

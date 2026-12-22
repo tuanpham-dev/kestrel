@@ -1,5 +1,7 @@
 package app.kestrel.linux.input
 
+import app.kestrel.linux.pad.PadCode
+
 /** What a group is: the D-pad's four buttons, four face buttons, or a row of 2 to 6 keys. */
 enum class GroupType { DPAD, DIAMOND, ROW }
 
@@ -92,6 +94,33 @@ object PadDocs {
         )
         return PadDoc(id, name, items, groups, emptyMap(), 1)
     }
+
+    private val PAD_OF = mapOf(
+        "dpad_up" to PadCode.UP, "dpad_left" to PadCode.LEFT, "dpad_right" to PadCode.RIGHT, "dpad_down" to PadCode.DOWN,
+        "a" to PadCode.A, "b" to PadCode.B, "x" to PadCode.X, "y" to PadCode.Y,
+        "l1" to PadCode.L1, "l2" to PadCode.L2, "l3" to PadCode.L3, "r1" to PadCode.R1, "r2" to PadCode.R2, "r3" to PadCode.R3,
+        "select" to PadCode.SELECT, "start" to PadCode.START,
+    )
+
+    /** The Game controller layout: a controller's own buttons and its two sticks, for games that know controllers. */
+    fun controller(id: String, name: String): PadDoc {
+        val d = gamepad(id, name)
+        val items = d.items.filter { it.id != "look" && it.id != "combo" } +
+            GamePadLayout.EXTRA_IDS.map { PadItem(it, GamePadLayout.kindOf(it)!!, it, null, 0, if (it == "rstick") Shape.RECT else Shape.CIRCLE, Assign()) }
+        return d.copy(items = items.map {
+            it.copy(assign = when (it.id) {
+                "stick" -> Assign(stickPad = StickPad.LEFT)
+                "rstick" -> Assign(stickPad = StickPad.RIGHT)
+                else -> Assign(Action.Pad(PAD_OF.getValue(it.id)))
+            })
+        })
+    }
+
+    /** [doc] sends to the virtual controller. */
+    fun usesPad(doc: PadDoc) = doc.items.any { it.assign.usesPad }
+
+    // the defaults [doc] was made from: the Game controller's while any of its controls is a controller's
+    private fun defaultsOf(doc: PadDoc) = if (usesPad(doc)) controller(doc.id, doc.name) else gamepad(doc.id, doc.name)
 
     fun blank(id: String, name: String): PadDoc = PadDoc(id, name, emptyList(), emptyList(), emptyMap(), 1)
 
@@ -202,13 +231,13 @@ object PadDocs {
         val item = doc.items.firstOrNull { it.id == itemId } ?: return doc
         val origin = item.origin ?: return doc
         if (item.group != null) return doc
-        val def = gamepad(doc.id, doc.name).items.firstOrNull { it.id == origin } ?: return doc
+        val def = defaultsOf(doc).items.firstOrNull { it.id == origin } ?: return doc
         val reset = mapItem(doc, itemId) { it.copy(assign = def.assign, shape = def.shape) }
         return reset.copy(geom = dropGeom(reset.geom, setOf(itemId)))
     }
 
-    /** The Gamepad defaults again, keeping the layout's id and name. */
-    fun resetAll(doc: PadDoc): PadDoc = gamepad(doc.id, doc.name)
+    /** The Gamepad (or Game controller) defaults again, keeping the layout's id and name. */
+    fun resetAll(doc: PadDoc): PadDoc = defaultsOf(doc)
 
     fun assigns(doc: PadDoc): Map<String, Assign> = doc.items.associate { it.id to it.assign }
 }

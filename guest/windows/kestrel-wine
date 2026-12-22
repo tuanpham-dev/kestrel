@@ -481,6 +481,9 @@ settings_behind() {
 settings_sync() {
     ss_rev=$(settings_behind) || return 0
     w_bounded regedit /S "$(zpath "$KW/share/kestrel-settings.reg")" > /dev/null 2>&1 || return 1
+    # Wine writes the registry to disk when it ends, and its services read their settings when they start: wait for that end,
+    # but not long, as other programs may be open
+    if command -v timeout >/dev/null 2>&1; then timeout 10 "$WINE_DIR/bin/wineserver" -w 9>&- || :; fi
     echo "$ss_rev" > "$PFX/.kestrel-settings-rev"
 }
 # one round: set up, check, update, settings

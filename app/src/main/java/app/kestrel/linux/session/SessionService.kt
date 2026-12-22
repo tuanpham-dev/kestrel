@@ -49,6 +49,7 @@ class SessionService : Service() {
         live = this
         paths = Paths(this)
         CatalogCheck.init(applicationContext)
+        app.kestrel.linux.pad.Pads.init(applicationContext)
         supervisor = Supervisor(paths, GuestTools(applicationContext, paths), GuestMesa(applicationContext, paths), CatalogStore.of(applicationContext, paths), applicationContext.getSharedPreferences("desktop", Context.MODE_PRIVATE)) { s -> onState(s) }
         audio = app.kestrel.linux.audio.AudioBridge(applicationContext, paths)
         host = app.kestrel.linux.integration.HostRequests(applicationContext, paths)

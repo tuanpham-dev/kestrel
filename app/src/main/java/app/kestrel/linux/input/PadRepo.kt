@@ -15,8 +15,8 @@ object PadRepo {
         fun remove(key: String)
     }
 
-    /** Where a new layout starts: the Gamepad defaults, a copy of the current layout, or nothing. */
-    enum class Start { GAMEPAD, COPY, BLANK }
+    /** Where a new layout starts: the Gamepad defaults, the Game controller, a copy of the current layout, or nothing. */
+    enum class Start { GAMEPAD, CONTROLLER, COPY, BLANK }
 
     /** Told after every change. [docId] is the changed layout (null: none in particular), [by] what asked for it (null: not an edit). */
     interface Listener {
@@ -128,6 +128,7 @@ object PadRepo {
         val id = newId()
         val d = when (start) {
             Start.GAMEPAD -> PadDocs.gamepad(id, n)
+            Start.CONTROLLER -> PadDocs.controller(id, n)
             Start.COPY -> current.copy(id = id, name = n)
             Start.BLANK -> PadDocs.blank(id, n)
         }

@@ -526,6 +526,8 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         // silently). An empty folder from an earlier bound start goes; one with files in it is made read-only.
         if (BuildConfig.PLAY && sharedFolder == null && !root) closeTarget(runRoot, SHARED_MOUNT.removePrefix("/"))
         val handoverBound = BuildConfig.PLAY && !root && (paths.handover.isDirectory || paths.handover.mkdirs())
+        // game controllers: input devices the app serves, which only Burrow can show to Linux
+        val padBinds = if (root) emptyList() else app.kestrel.linux.pad.Pads.start(paths.files, holder)
         val cmd = listOf(
             paths.launcher.path, "--backend", if (root) "root" else "trap",
             "--rootfs", runRoot.path, "--state", runState.path,
@@ -537,6 +539,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
             (if (mesaDir != null) listOf("--bind-ro", "${mesaDir.path}:$MESA_MOUNT") else emptyList()) +
             // the Windows bundle's hand-over (Play): the app's own folder, which the guest can read but never change
             (if (handoverBound) listOf("--bind-ro", "${paths.handover.path}:$PACKS_MOUNT") else emptyList()) +
+            padBinds +
             // the launcher's GPU flag (the KGSL node and Turnip's environment) is Turnip's alone: Venus has no render node
             (if (driver == Driver.TURNIP) listOf("--gpu") else emptyList()) +
             // the video entry node (dma-heap as a render node) is for Venus sessions on the trap backend only
@@ -567,6 +570,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
             killServer(mine)
             synchronized(lock) { if (attempt == mine) { starting = false; Paths.running = null } }
             catalog?.release(holder)
+            app.kestrel.linux.pad.Pads.end(holder)
             if (attempt == mine) CatalogCheck.startEnded(win)
             if (attempt == mine && !stopping) listener(State.Failed("could not start Linux: ${e.message}", log.path))
             return
@@ -580,6 +584,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
                 killServer(mine)
                 if (attempt == mine) starting = false
                 catalog?.release(holder)
+                app.kestrel.linux.pad.Pads.end(holder)
                 CatalogCheck.startEnded(win)
                 return
             }
@@ -622,6 +627,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
             if (proc === p) { proc = null; Paths.running = null; launcherPid = -1; launcherStart = -1L }
             // this attempt's own holder goes with its launcher, whoever cleared proc (a Stop does, and releases it too: release is idempotent)
             catalog?.release(holder)
+            app.kestrel.linux.pad.Pads.end(holder)
             if (attempt == mine) CatalogCheck.startEnded(win)
             listener(if (stopping || code == 0) State.Stopped else State.Failed("Linux exited with code $code", log.path, code, logTail(log)))
         }
@@ -632,6 +638,7 @@ class Supervisor(private val paths: Paths, private val tools: GuestTools? = null
         killServer(mine)
         synchronized(lock) { if (attempt == mine) { starting = false; if (proc == null) Paths.running = null } }
         catalog?.release(holder)
+        app.kestrel.linux.pad.Pads.end(holder)
         CatalogCheck.startEnded(win)
     }
 

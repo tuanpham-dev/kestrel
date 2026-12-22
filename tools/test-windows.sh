@@ -291,7 +291,7 @@ test_wine() {
     check "wine: a bad revision mark is behind" "2" "kfn settings_behind"
     echo 2 > "$PFX/.kestrel-settings-rev"
     # the real settings file: REGEDIT4 first, its revision second, TEMP and TMP as expandable strings of the user's folder
-    check "wine: settings file head" "REGEDIT4|; kestrel-settings 2" "head -n 2 '$GW/kestrel-settings.reg' | paste -s -d '|' -"
+    check "wine: settings file head" "REGEDIT4|; kestrel-settings 3" "head -n 2 '$GW/kestrel-settings.reg' | paste -s -d '|' -"
     check "wine: settings file temporary folder" '"TEMP" %USERPROFILE%\AppData\Local\Temp|"TMP" %USERPROFILE%\AppData\Local\Temp' \
         "python3 -I -c 'import sys
 for l in open(sys.argv[1]):

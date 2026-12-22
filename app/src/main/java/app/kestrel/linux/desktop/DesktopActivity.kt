@@ -879,6 +879,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         if (!hasFocus) {
             if (::bubble.isInitialized) bubble.hide()
             if (::panel.isInitialized) panel.hide()
+            app.kestrel.linux.pad.Pads.rest()
             input.focusLost()
             trackpad.cancel()
             app.kestrel.linux.input.PointerKeep.ctrlAlt.reset()
@@ -958,7 +959,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private val input = InputForwarder(0)
     private var padGesture = false
 
+    /** A game controller's sticks and triggers. */
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+        app.kestrel.linux.pad.Pads.motion(event) || super.dispatchGenericMotionEvent(event)
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // a game controller's buttons, before its Back button could be taken for Android's
+        if (app.kestrel.linux.pad.Pads.key(event)) return true
         back.onKey(event)?.let { return it }
         // a key press closes the bubble (the key still goes on)
         if (::bubble.isInitialized) bubble.hide()

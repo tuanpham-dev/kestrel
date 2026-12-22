@@ -1,5 +1,5 @@
 REGEDIT4
-; kestrel-settings 2
+; kestrel-settings 3
 ; Registry settings Kestrel relies on in every Windows folder. The launcher imports this file whenever the
 ; folder's .kestrel-settings-rev is below the number above; raise it whenever a value here changes.
 
@@ -17,3 +17,7 @@ REGEDIT4
 [HKEY_CURRENT_USER\Environment]
 "TEMP"=hex(2):25,55,53,45,52,50,52,4f,46,49,4c,45,25,5c,41,70,70,44,61,74,61,5c,4c,6f,63,61,6c,5c,54,65,6d,70,00
 "TMP"=hex(2):25,55,53,45,52,50,52,4f,46,49,4c,45,25,5c,41,70,70,44,61,74,61,5c,4c,6f,63,61,6c,5c,54,65,6d,70,00
+
+; Game controllers come and go while programs run: Wine watches /dev/input itself, as Linux has no udev service here.
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"DisableUdevd"=dword:00000001
