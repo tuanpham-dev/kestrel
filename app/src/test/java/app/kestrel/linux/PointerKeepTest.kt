@@ -85,10 +85,38 @@ class PointerKeepTest {
         assertFalse(c.key(lctrl, true)); assertFalse(c.key(lctrl, false))
     }
 
-    @Test fun mouseSpeedFollowsTheTouchpadSteps() {
-        assertEquals(1f, PointerKeep.mouseSpeed(0), 0f)
-        assertEquals(2.07f, PointerKeep.mouseSpeed(4), 0.0207f)
-        assertEquals(1 / 1.2f, PointerKeep.mouseSpeed(-1), 0.001f)
+    /** The gain after 100 ms of steady movement at [speed] counts per second, a sample every 8 ms. */
+    private fun steady(speed: Float, sdk: Int, step: Int = 0): Float {
+        val g = PointerKeep.MouseGain()
+        var last = 0f
+        for (i in 0..12) last = g.gain(speed * 0.008f, 0f, 1000L + i * 8, step, sdk)
+        return last
+    }
+
+    @Test fun capturedMouseIsAcceleratedAsAndroidDoesUpTo15() {
+        assertEquals(1f, steady(400f, 35), 0.01f)
+        assertEquals(2f, steady(1750f, 35), 0.01f)
+        assertEquals(3f, steady(5000f, 35), 0.01f)
+        assertEquals(2f, steady(200f, 35, 4), 0.01f) // the speed step alone, below the acceleration
+        assertEquals(6f, steady(5000f, 35, 4), 0.01f)
+    }
+
+    @Test fun capturedMouseFollowsAndroid16sCurve() {
+        assertEquals(2.04f, steady(500f, 36), 0.01f)
+        assertEquals(5.16f, steady(5000f, 36), 0.01f)
+        assertEquals(2 * 5.16f, steady(5000f, 36, 7), 0.02f)
+        assertEquals(2.25, PointerKeep.MouseGain.forSpeed(5000.0, 0, 36, accelerate = false), 0.001)
+    }
+
+    @Test fun aPauseEndsTheAcceleration() {
+        val g = PointerKeep.MouseGain()
+        assertEquals(1f, g.gain(40f, 0f, 1000, 0, 35), 0f) // no speed known yet
+        assertTrue(g.gain(40f, 0f, 1008, 0, 35) > 2.9f)
+        assertFalse(g.starts(1016))
+        assertTrue(g.starts(1100))
+        assertEquals(1f, g.gain(40f, 0f, 1100, 0, 35), 0f)
+        // a burst of samples at one time gives no speed
+        assertEquals(1f, g.gain(40f, 0f, 1101, 0, 35), 0f)
     }
 
     // ── Kestrel's own UI, an empty picture and the Ctrl+Alt chord ──

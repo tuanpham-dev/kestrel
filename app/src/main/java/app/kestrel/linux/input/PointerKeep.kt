@@ -30,8 +30,63 @@ object PointerKeep {
 
     fun mode(linuxLockHere: Boolean): Mode = if (linuxLockHere) Mode.RELATIVE else Mode.DRAWN
 
-    /** Android's pointer-speed step (-7 to 7) as a factor, the same steps as the touchpad's. */
-    fun mouseSpeed(androidStep: Int): Float = Math.pow(1.2, androidStep.toDouble()).toFloat()
+    /**
+     * The gain Android gives an uncaptured mouse. Capture switches Android's pointer speed and acceleration off and
+     * reports bare counts, so the drawn pointer has to apply them itself or it is several times slower than Android's.
+     * Fed with every sample of a mouse's movement; [step] is Android's pointer speed (-7 to 7).
+     */
+    class MouseGain {
+        /** One stretch of Android 16's curve: up to [max] mm/s the gain is [base] + [reciprocal] / speed. */
+        private class Segment(val max: Double, val base: Double, val reciprocal: Double)
+
+        private val times = ArrayDeque<Long>()
+        private val xs = ArrayDeque<Float>()
+        private val ys = ArrayDeque<Float>()
+
+        /** A sample at [time] (ms) starts a new movement: the mouse had stopped. */
+        fun starts(time: Long): Boolean = times.isEmpty() || time - times.last() > STOPPED_MS || time < times.last()
+
+        /** The factor for the sample ([dx], [dy]) at [time] ms; [accelerate] is Android 16's mouse acceleration switch. */
+        fun gain(dx: Float, dy: Float, time: Long, step: Int, sdk: Int, accelerate: Boolean = true): Float {
+            if (starts(time)) { times.clear(); xs.clear(); ys.clear() }
+            times.addLast(time); xs.addLast(dx); ys.addLast(dy)
+            while (time - times.first() > WINDOW_MS) { times.removeFirst(); xs.removeFirst(); ys.removeFirst() }
+            // the oldest sample's own delta came before the span measured
+            val span = time - times.first()
+            val speed = if (span < MIN_SPAN_MS) 0.0
+                else Math.hypot((xs.sum() - xs.first()).toDouble(), (ys.sum() - ys.first()).toDouble()) * 1000 / span
+            return forSpeed(speed, step.coerceIn(-7, 7), sdk, accelerate).toFloat()
+        }
+
+        companion object {
+            /** Android's own limit after which a pointer counts as stopped. */
+            private const val STOPPED_MS = 40L
+            private const val WINDOW_MS = 40L
+            /** Bluetooth mice deliver samples in bursts: a shorter span says nothing about the speed. */
+            private const val MIN_SPAN_MS = 5L
+
+            // AOSP libs/input/AccelerationCurve.cpp and VelocityControl.cpp (a mouse is taken as 800 counts per inch)
+            private const val MM_PER_COUNT = 25.4 / 800
+            private val SENSITIVITY = intArrayOf(1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20)
+            private val CURVE = listOf(
+                Segment(32.002, 3.19, 0.0), Segment(52.83, 4.79, -51.254),
+                Segment(119.124, 7.28, -182.737), Segment(Double.POSITIVE_INFINITY, 15.04, -1107.556),
+            )
+
+            /** The factor at [speed] counts per second. */
+            fun forSpeed(speed: Double, step: Int, sdk: Int, accelerate: Boolean = true): Double {
+                if (sdk >= 36) {
+                    if (!accelerate) return 1 + (step + 7) * 2.5 / 14
+                    val mm = speed * MM_PER_COUNT
+                    val s = CURVE.first { mm <= it.max }
+                    return 0.64 * SENSITIVITY[step + 7] / 10 * (s.base + if (s.reciprocal == 0.0) 0.0 else s.reciprocal / mm)
+                }
+                // up to Android 15: 1x to 500 counts/s, rising to 3x at 3000, after the speed step's scale
+                val scale = Math.pow(2.0, step / 4.0)
+                return scale * (1 + 2 * ((speed * scale - 500) / 2500).coerceIn(0.0, 1.0))
+            }
+        }
+    }
 
     /** The drawn pointer's position, kept inside a [w] x [h] picture. */
     class Pos(var w: Int, var h: Int) {
