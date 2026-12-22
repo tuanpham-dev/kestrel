@@ -43,7 +43,71 @@ pub(crate) struct Field {
     hint: u32,
 }
 
+/// How long a finger may stay down and how far it may move (logical pixels) to be a tap on a field, and how long the app
+/// then has to answer it itself.
+const TAP_HOLD_MS: u128 = 500;
+const TAP_MOVE: f64 = 12.0;
+const TAP_ANSWER_MS: u64 = 150;
+
+/// A field that was enabled without a press (it had the focus when the window opened) and is still the active one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Untapped {
+    field: Field,
+    /// The field told its text, with the cursor at its start (true) or further on.
+    at_start: Option<bool>,
+    /// The caret, relative to the focused surface.
+    caret: Option<Rectangle<i32, Logical>>,
+}
+
 impl Kestrel {
+    /// A finger went up at `p` after a touch that began at `start` and was given to the app as such; called before the
+    /// release is noted (see [`Self::ime_tap`]).
+    pub(crate) fn ime_touch_up(&mut self, start: smithay::utils::Point<f64, Logical>, p: smithay::utils::Point<f64, Logical>) {
+        let held = self.last_press.as_ref().map_or(u128::MAX, |(_, at, _)| at.elapsed().as_millis());
+        if held <= TAP_HOLD_MS && (p.x - start.x).hypot(p.y - start.y) <= TAP_MOVE {
+            self.ime_tap(p);
+        }
+    }
+
+    /// A tap at `p`, whether the app got it as a touch or as a click; its press is noted. An app whose field
+    /// has the focus already may say nothing when it is tapped (Chromium's address bar, focused when its window opens), so a
+    /// tap on the line of the field's caret, not left of a caret at the text's start (the buttons before an address bar),
+    /// counts as a tap on the field. It waits a moment: the app may close the field, or enable one itself.
+    pub(crate) fn ime_tap(&mut self, p: smithay::utils::Point<f64, Logical>) {
+        let Some(u) = self.ime_untapped else { return };
+        let (Some(at_start), Some(caret)) = (u.at_start, u.caret) else { return };
+        if !self.focus_tapped() {
+            return;
+        }
+        let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else { return };
+        let caret = self.caret_on_output(&focus, caret);
+        if !self.press_on_caret(caret) || (at_start && p.x < caret.loc.x - caret.size.h) {
+            return;
+        }
+        self.ime_tap_due = Some((std::time::Instant::now() + std::time::Duration::from_millis(TAP_ANSWER_MS), u.field));
+    }
+
+    /// The app had its moment to answer a tap on its field ([`Self::ime_tap`]); the field still stands as it was.
+    fn ime_tap_answered(&mut self) {
+        let Some((due, field)) = self.ime_tap_due else { return };
+        if std::time::Instant::now() < due {
+            return;
+        }
+        self.ime_tap_due = None;
+        if self.ime_on && self.ime_untapped.is_some_and(|now| now.field == field) {
+            self.show_field(field, true);
+        }
+    }
+
+    /// A caret of `focus`, relative to that surface, in output coordinates.
+    fn caret_on_output(&self, focus: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface, rect: Rectangle<i32, Logical>) -> Rectangle<f64, Logical> {
+        let origin = self.windows.iter().find(|w| w.is(focus)).map(|w| w.loc - w.geometry_offset()).unwrap_or_default();
+        Rectangle::new(
+            ((origin.x + rect.loc.x) as f64, (origin.y + rect.loc.y) as f64).into(),
+            (rect.size.w as f64, rect.size.h as f64).into(),
+        )
+    }
+
     /// A press or release at `p` (touch, mouse button, pen tip): its app may enable a text field
     /// in answer (see [`ImeEvent::Show`]).
     pub(crate) fn note_press(&mut self, p: smithay::utils::Point<f64, Logical>) {
@@ -413,6 +477,8 @@ impl Kestrel {
 impl Kestrel {
     fn show_field(&mut self, f: Field, tapped: bool) {
         self.ime_on = true;
+        let touch = self.seat.get_keyboard().and_then(|k| k.current_focus()).is_some_and(|s| self.client_takes_touch(&s));
+        self.ime_untapped = (!tapped && touch).then_some(Untapped { field: f, at_start: None, caret: None });
         self.ime_event(ImeEvent::Show { root: f.root, purpose: f.purpose, hint: f.hint, tapped });
     }
 
@@ -442,6 +508,7 @@ impl Kestrel {
     /// the program's .exe name), the field is held back as for Wine on Kestrel's own display, so
     /// focus moving to a button of an installer's next page brings no keyboard.
     pub fn ime_flush(&mut self) {
+        self.ime_tap_answered();
         if let Some(f) = self.ime_pending.take() {
             let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
             if focus.is_some_and(|s| self.client_takes_touch(&s)) && !self.nested_front_is_windows_program() {
@@ -458,6 +525,8 @@ impl Kestrel {
     pub(crate) fn ime_forget(&mut self) {
         self.ime_pending = None;
         self.ime_bare = None;
+        self.ime_untapped = None;
+        self.ime_tap_due = None;
     }
 }
 
@@ -481,6 +550,9 @@ impl TextInputActivation for Kestrel {
 
     fn surrounding_text(&mut self, text: &str, cursor: u32, anchor: u32) {
         self.field_located(None);
+        if let Some(u) = &mut self.ime_untapped {
+            u.at_start = Some(cursor.min(anchor) == 0);
+        }
         self.ime_event(ImeEvent::Surrounding { text: text.to_string(), cursor, anchor });
     }
 
@@ -491,11 +563,10 @@ impl TextInputActivation for Kestrel {
         };
         // surface-local → output, then relative to its host window
         let origin = self.windows.iter().find(|w| w.is(&focus)).map(|w| w.loc - w.geometry_offset()).unwrap_or_default();
-        let caret = Rectangle::new(
-            ((origin.x + rect.loc.x) as f64, (origin.y + rect.loc.y) as f64).into(),
-            (rect.size.w as f64, rect.size.h as f64).into(),
-        );
-        self.field_located(Some(caret));
+        self.field_located(Some(self.caret_on_output(&focus, rect)));
+        if let Some(u) = &mut self.ime_untapped {
+            u.caret = Some(rect);
+        }
         let k = self.scale();
         let px = |v: i32| (v as f64 * k).round() as i32;
         let root = self.focused_root();

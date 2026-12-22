@@ -67,7 +67,10 @@ pub struct Protocols {
     /// commit (the icon is double-buffered).
     pub icon_pending: Vec<(WlSurface, Option<crate::window::OwnIcon>)>,
     /// KDE decoration objects, told the mode again when per-app mode changes.
-    pub kde_decorations: Vec<OrgKdeKwinServerDecoration>,
+    pub kde_decorations: Vec<KdeDeco>,
+    /// Clients whose first KDE decoration asked for the server's frame in app windows (true) or not. GTK 3 chooses once,
+    /// from the default mode it got when it connected, and keeps to it for every later window.
+    pub kde_first_ask: Vec<(smithay::reexports::wayland_server::backend::ClientId, bool)>,
     /// Surfaces asking the screen to stay on (the Android screen stays awake while any).
     pub idle_inhibitors: Vec<WlSurface>,
 }
@@ -79,6 +82,7 @@ impl Protocols {
             xdg_decoration: XdgDecorationState::new::<Kestrel>(dh),
             kde_decoration: KdeDecorationState::new::<Kestrel>(dh, KdeMode::Client),
             kde_decorations: Vec::new(),
+            kde_first_ask: Vec::new(),
             dialog: smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<Kestrel>(dh),
             fractional_scale: FractionalScaleManagerState::new::<Kestrel>(dh),
             cursor_shape: CursorShapeManagerState::new::<Kestrel>(dh),
@@ -141,9 +145,11 @@ impl Kestrel {
         }
         let (default, kde) = if self.per_app { (KdeMode::Server, KdeDecoMode::Server) } else { (KdeMode::Client, KdeDecoMode::Client) };
         self.protocols.kde_decoration.set_default_mode(default);
-        self.protocols.kde_decorations.retain(|d| d.is_alive());
+        self.protocols.kde_decorations.retain(|d| d.object.is_alive());
+        let bars = self.ssd_enabled();
         for d in &self.protocols.kde_decorations {
-            d.mode(kde);
+            // a window without a frame of its own keeps the server's: Kestrel's bar on the desktop
+            d.object.mode(if d.frameless && bars { KdeDecoMode::Server } else { kde });
         }
         let tops: Vec<ToplevelSurface> = self.windows.iter().filter_map(|w| w.toplevel().cloned()).collect();
         for t in tops {
@@ -214,24 +220,57 @@ impl smithay::wayland::shell::xdg::dialog::XdgDialogHandler for Kestrel {
     }
 }
 
+/// A client's KDE decoration object and the surface it is for.
+pub struct KdeDeco {
+    object: OrgKdeKwinServerDecoration,
+    surface: WlSurface,
+    /// The client draws no frame here because the server's was the default (app windows, where Android has one): GTK 3
+    /// decides that when it makes a window and does not go back, so on the desktop the window gets Kestrel's bar.
+    frameless: bool,
+}
+
+impl Kestrel {
+    /// Whether `surface`'s client left its frame to the server for good (see [`KdeDeco::frameless`]).
+    pub(crate) fn kde_frameless(&self, surface: &WlSurface) -> bool {
+        self.protocols.kde_decorations.iter().any(|d| d.frameless && d.surface == *surface && d.object.is_alive())
+    }
+}
+
 impl KdeDecorationHandler for Kestrel {
     fn kde_decoration_state(&self) -> &KdeDecorationState {
         &self.protocols.kde_decoration
     }
-    fn new_decoration(&mut self, _surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration) {
-        self.protocols.kde_decorations.retain(|d| d.is_alive());
-        self.protocols.kde_decorations.push(decoration.clone());
+    fn new_decoration(&mut self, surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration) {
+        self.protocols.kde_decorations.retain(|d| d.object.is_alive());
+        self.protocols.kde_decorations.push(KdeDeco { object: decoration.clone(), surface: surface.clone(), frameless: false });
     }
     /// The compositor's policy wins; the client is told it (no reply to a matching request, so
     /// there is no loop).
-    fn request_mode(&mut self, _surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration, mode: WEnum<KdeDecoMode>) {
-        let want = if self.per_app { KdeDecoMode::Server } else { KdeDecoMode::Client };
+    fn request_mode(&mut self, surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration, mode: WEnum<KdeDecoMode>) {
+        let server = mode == WEnum::Value(KdeDecoMode::Server);
+        let from_app_windows = self.dh.get_client(surface.id()).is_ok_and(|c| {
+            let asks = &mut self.protocols.kde_first_ask;
+            asks.retain(|(id, _)| self.dh.backend_handle().get_client_data(id.clone()).is_ok());
+            match asks.iter().find(|(id, _)| *id == c.id()) {
+                Some((_, first)) => *first,
+                None => {
+                    asks.push((c.id(), server && self.per_app));
+                    server && self.per_app
+                }
+            }
+        });
+        // (a window without a frame in a program that draws its frames otherwise is meant to have none)
+        let frameless = server && from_app_windows;
+        if let Some(d) = self.protocols.kde_decorations.iter_mut().find(|d| d.object == *decoration) {
+            d.frameless = frameless;
+        }
+        let want = if self.per_app || (frameless && self.ssd_enabled()) { KdeDecoMode::Server } else { KdeDecoMode::Client };
         if mode != WEnum::Value(want) {
             decoration.mode(want);
         }
     }
     fn release(&mut self, decoration: &OrgKdeKwinServerDecoration, _surface: &WlSurface) {
-        self.protocols.kde_decorations.retain(|d| d != decoration && d.is_alive());
+        self.protocols.kde_decorations.retain(|d| d.object != *decoration && d.object.is_alive());
     }
 }
 

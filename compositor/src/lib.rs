@@ -119,6 +119,7 @@ impl Server {
         self.event_loop.dispatch(timeout, &mut self.state)?;
         // a text field enabled bare in this dispatch is shown now (ime.rs)
         self.state.ime_flush();
+        self.state.sync_x11_work_area();
         // a pointer constraint removed in this dispatch (pointer_lock.rs)
         self.state.constraint_flush();
         // the window bookkeeping reads every window's title and state: at once when windows come

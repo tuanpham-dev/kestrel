@@ -57,6 +57,8 @@ pub struct GuestLaunch {
 }
 
 pub struct XwaylandState {
+    /// The usable area X11 programs were told last (`_NET_WORKAREA`).
+    work_area: Option<Rectangle<i32, Logical>>,
     pub child: Option<Child>,
     pub wm: Option<X11Wm>,
     /// The X display's socket on the host's side of the guest's /tmp (typing opens its own connection).
@@ -101,6 +103,29 @@ pub struct XFocus {
     wm_protocols: u32,
     wm_take_focus: u32,
     net_wm_icon: u32,
+}
+
+impl XFocus {
+    /// Tells X11 programs the area the panels leave (`_NET_WORKAREA`; X and Kestrel's logical pixels are the same): an X11
+    /// xfdesktop (Fedora's) places its icons there, GTK its menus. GTK reads it only when `_NET_SUPPORTED` names it.
+    /// `first`: it is not named there yet.
+    fn set_work_area(&self, r: Rectangle<i32, Logical>, first: bool) -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::reexports::x11rb::{
+            connection::Connection,
+            protocol::xproto::{AtomEnum, ConnectionExt, PropMode},
+            wrapper::ConnectionExt as _,
+        };
+        let root = self.conn.setup().roots.first().ok_or("no screen")?.root;
+        let area = self.conn.intern_atom(false, b"_NET_WORKAREA")?.reply()?.atom;
+        if first {
+            let supported = self.conn.intern_atom(false, b"_NET_SUPPORTED")?.reply()?.atom;
+            self.conn.change_property32(PropMode::APPEND, root, supported, AtomEnum::ATOM, &[area])?;
+        }
+        let v = [r.loc.x, r.loc.y, r.size.w, r.size.h].map(|n| n.max(0) as u32);
+        self.conn.change_property32(PropMode::REPLACE, root, area, AtomEnum::CARDINAL, &v)?;
+        self.conn.flush()?;
+        Ok(())
+    }
 }
 
 fn no_cloexec(fd: RawFd) -> std::io::Result<()> {
@@ -233,7 +258,7 @@ pub fn start_xwayland(state: &mut Kestrel, handle: &LoopHandle<'static, Kestrel>
     }
 
     let client = state.dh.insert_client(wl_me, Arc::new(XWaylandClientData::new(Default::default()))).map_err(std::io::Error::other)?;
-    state.xwayland = Some(XwaylandState { child: Some(child), wm: None, sock: sock.clone(), override_redirect: Vec::new(), focus: None, focused: None, full_desktop: Vec::new(), early_state: Vec::new(), icon_due: Vec::new() });
+    state.xwayland = Some(XwaylandState { child: Some(child), wm: None, sock: sock.clone(), override_redirect: Vec::new(), focus: None, focused: None, full_desktop: Vec::new(), early_state: Vec::new(), icon_due: Vec::new(), work_area: None });
 
     // ready: Xwayland writes the display number to -displayfd
     let mut wm_me = Some(wm_me);
@@ -583,6 +608,19 @@ impl Kestrel {
             w.loc = full.loc;
             if let Kind::X11(x) = &w.kind {
                 let _ = x.configure(full);
+            }
+        }
+    }
+
+    /// After each dispatch: X11 programs hear of a changed usable area (a panel came, went or grew, the output changed).
+    pub(crate) fn sync_x11_work_area(&mut self) {
+        let area = self.usable_area();
+        let Some(x) = self.xwayland.as_mut().filter(|x| x.wm.is_some() && x.work_area != Some(area)) else { return };
+        // (noted before it is tried: a failure is not tried again on every dispatch)
+        let first = x.work_area.replace(area).is_none();
+        if x.connect() {
+            if let Some(Err(e)) = x.focus.as_ref().map(|f| f.set_work_area(area, first)) {
+                log::warn!("x11 work area: {e}");
             }
         }
     }

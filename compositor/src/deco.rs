@@ -211,7 +211,7 @@ impl Kestrel {
     pub fn window_ssd(&self, i: usize) -> bool {
         let w = &self.windows[i];
         let ask = match &w.kind {
-            Kind::Wayland(_) => BarAsk::Wayland { server: w.deco_server },
+            Kind::Wayland(t) => BarAsk::Wayland { server: w.deco_server || (!w.deco_client_asked && self.kde_frameless(t.wl_surface())) },
             Kind::X11(x) => x11_bar_ask(x),
         };
         self.ssd_enabled() && bar_wanted(ask, w.has_state(TState::Fullscreen))

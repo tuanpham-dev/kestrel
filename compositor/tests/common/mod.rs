@@ -612,6 +612,8 @@ impl Dispatch<zwp_tablet_tool_v2::ZwpTabletToolV2, ()> for App {
 }
 wayland_client::delegate_noop!(App: ignore zwp_tablet_v2::ZwpTabletV2);
 wayland_client::delegate_noop!(App: ignore zwp_tablet_pad_v2::ZwpTabletPadV2);
+wayland_client::delegate_noop!(App: ignore wayland_protocols_misc::server_decoration::client::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager);
+wayland_client::delegate_noop!(App: ignore wayland_protocols_misc::server_decoration::client::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration);
 wayland_client::delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 wayland_client::delegate_noop!(App: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 wayland_client::delegate_noop!(App: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);

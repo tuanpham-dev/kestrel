@@ -140,6 +140,10 @@ pub struct Kestrel {
     pub(crate) ime_pending: Option<crate::ime::Field>,
     /// The field shown untapped because it came with neither text nor cursor (ime.rs).
     pub(crate) ime_bare: Option<crate::ime::Field>,
+    /// A field shown untapped whose app takes touch, with what is known of its text and caret (see `Kestrel::ime_tap`).
+    pub(crate) ime_untapped: Option<crate::ime::Untapped>,
+    /// When such a field that was tapped counts as tapped, unless the app answers before.
+    pub(crate) ime_tap_due: Option<(std::time::Instant, crate::ime::Field)>,
     /// The app of the last press or release (touch, click, pen tip) and when (ime.rs `note_press`).
     pub(crate) last_press: Option<(smithay::reexports::wayland_server::backend::ClientId, std::time::Instant, smithay::utils::Point<f64, smithay::utils::Logical>)>,
     /// Keycodes lent to X11 clients for typing characters the layout lacks (see `type_text`), and which typing call
@@ -354,6 +358,8 @@ impl Kestrel {
             ime_on: false,
             ime_pending: None,
             ime_bare: None,
+            ime_untapped: None,
+            ime_tap_due: None,
             last_press: None,
             typing_x: None,
             typing_gen: 0,
@@ -525,9 +531,9 @@ impl Kestrel {
     }
 
     /// A scene is waiting for the backend (it re-checks readiness on a timer, in case a latch
-    /// notification is lost).
+    /// notification is lost), a closed app window is about to be opened again, or a tapped field is about to count.
     pub fn waiting(&self) -> bool {
-        (self.dirty && self.backend.presenting() && !self.backend.ready()) || !self.pending_reopen.is_empty()
+        (self.dirty && self.backend.presenting() && !self.backend.ready()) || !self.pending_reopen.is_empty() || self.ime_tap_due.is_some()
     }
 
     /// Lets the backend handle its own events: buffer releases, latched transactions, vsync.

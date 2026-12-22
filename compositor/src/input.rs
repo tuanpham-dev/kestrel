@@ -696,6 +696,7 @@ impl Kestrel {
                 self.gesture_pointer(double_at.unwrap_or(at).into(), now);
                 self.pointer_button(BTN_LEFT, true, now);
                 self.pointer_button(BTN_LEFT, false, now);
+                self.ime_tap(at.into());
             }
             Action::RightClick { at } => {
                 self.gesture_pointer(at.into(), now);
@@ -821,8 +822,11 @@ impl Kestrel {
                 if self.deco_release(Some(id)) {
                     return;
                 }
-                if let Some((_, at)) = self.app_touch.iter().find(|(i, _)| *i == id) {
-                    self.note_press(*at);
+                if let Some((_, at)) = self.app_touch.iter().find(|(i, _)| *i == id).copied() {
+                    if let ([_], Some((_, start))) = (&self.app_touch[..], self.app_touch_start.iter().find(|(i, _)| *i == id).copied()) {
+                        self.ime_touch_up(start, at);
+                    }
+                    self.note_press(at);
                 }
                 touch.up(self, &UpEvent { slot, serial: SERIAL_COUNTER.next_serial(), time: t });
                 self.touch_dirty = true;
