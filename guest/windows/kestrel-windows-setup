@@ -11,6 +11,9 @@
 #   kestrel-windows-setup ask FILE           "Run this Windows program?" with the file's name in bold and its folder below;
 #                                            Cancel or Run (the main button and the default; Escape and the close button
 #                                            cancel). Exit 0 for Run, 1 otherwise
+#   kestrel-windows-setup dotnet [NAME]      "NAME needs .NET": offers the download of Wine Mono; Cancel or Download (exit 0).
+#                                            Without NAME: "Add .NET support?"
+#   kestrel-windows-setup dotnet-failed [DETAIL]  ".NET support could not be added": Close or Try again (exit 0)
 #   kestrel-windows-setup banner NAME FILE   "Opening NAME..." in a small window without a title bar, with the Windows apps
 #                                            icon and a spinner, while a program starts. It closes when FILE is gone (the
 #                                            launcher removes it), when another window comes to the front after it was in
@@ -49,6 +52,9 @@ EXIT_DELETE = 3  # Delete all, confirmed
 # the question's buttons, left to right: (label, style class, exit status); the action is the main (blue) one and the default
 ASK_BUTTONS = (("Cancel", None, EXIT_NO), ("Run", "suggested-action", EXIT_YES))
 ASK_DEFAULT = "Run"
+DOTNET_BODY = ("Kestrel can download Wine Mono, a free replacement for Microsoft's .NET Framework, from winehq.org: "
+               "43 MB, and 245 MB on disk. Most .NET Framework programs work with it, but not all.")
+DOTNET_FAILED = ".NET support could not be added"
 
 
 # ---- the model: no GTK in it ----
@@ -76,6 +82,12 @@ def banner_text(name):
     if len(name) > 60:
         name = name[:40] + "..." + name[-17:]
     return "Opening %s..." % name
+
+
+def dotnet_title(name):
+    """The title of the .NET question: which program needs it, or none (asked for in Settings)."""
+    name = " ".join(name.split())
+    return "%s needs .NET" % (name if len(name) <= 60 else name[:40] + "..." + name[-17:]) if name else "Add .NET support?"
 
 
 def banner_over(file_there, seconds, was_front, front):
@@ -118,6 +130,9 @@ def selftest():
     eq(banner_text("  Notepad++ \n"), "Opening Notepad++...", "banner line: spaces")
     eq(banner_text(""), "Opening the program...", "banner line: no name")
     eq(len(banner_text("x" * 200)), len("Opening ...") + 60, "banner line: a long name cut")
+    eq(dotnet_title("Paint.exe"), "Paint.exe needs .NET", ".NET question")
+    eq(dotnet_title(""), "Add .NET support?", ".NET question without a program")
+    eq(len(dotnet_title("x" * 200)), len(" needs .NET") + 60, ".NET question: a long name cut")
     eq(banner_over(True, 3, False, False), False, "banner stays: never in front yet")
     eq(banner_over(True, 3, False, True), False, "banner stays: in front")
     eq(banner_over(True, 3, True, False), True, "banner closes: another window in front")
@@ -157,7 +172,8 @@ def load_look():
 
 
 def usage():
-    print("usage: kestrel-windows-setup progress [TITLE] | error [DETAIL] | ask FILE | banner NAME FILE | --selftest",
+    print("usage: kestrel-windows-setup progress [TITLE] | error [DETAIL] | ask FILE | dotnet [NAME] | "
+          "dotnet-failed [DETAIL] | banner NAME FILE | --selftest",
           file=sys.stderr)
     return 2
 
@@ -175,14 +191,14 @@ def main(argv):
     if argv[:1] == ["--selftest"]:
         selftest()
         return 0
-    if not argv or argv[0] not in ("progress", "error", "ask", "banner"):
+    if not argv or argv[0] not in ("progress", "error", "ask", "banner", "dotnet", "dotnet-failed"):
         return usage()
     mode, args = argv[0], argv[1:]
     if mode == "ask" and len(args) != 1:
         return usage()
     if mode == "banner" and len(args) != 2:
         return usage()
-    if mode in ("progress", "error") and len(args) > 1:
+    if mode in ("progress", "error", "dotnet", "dotnet-failed") and len(args) > 1:
         return usage()
 
     # GTK's cairo renderer: its GL renderers garble glyphs and leave checkered tiles on Kestrel's GPU
@@ -273,7 +289,7 @@ def main(argv):
             ctl.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"), Gtk.CallbackAction.new(self.escape)))
             self.win.add_controller(ctl)
             self.win.connect("close-request", self.on_close_request)
-            getattr(self, "build_" + mode)()
+            getattr(self, "build_" + mode.replace("-", "_"))()
             self.win.present()
 
         def box(self):
@@ -456,6 +472,31 @@ def main(argv):
             b.append(row)
             self.win.set_child(b)
             cancel.grab_focus()
+
+        # .NET
+        def build_dotnet(self):
+            self.question(dotnet_title(args[0] if args else ""), DOTNET_BODY, "Cancel", "Download")
+
+        def build_dotnet_failed(self):
+            self.question(DOTNET_FAILED, args[0].strip()[:CUT] if args else "", "Close", "Try again")
+
+        def question(self, title, body, no, yes):
+            self.win.set_title(TITLE)
+            b = self.box()
+            b.append(bold(label(title), 1.15))
+            if body:
+                b.append(dim(label(body)))
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+            row.set_margin_top(6)
+            left, right = button(no), button(yes, "suggested-action")
+            left.connect("clicked", lambda *_: self.finish(EXIT_NO))
+            right.connect("clicked", lambda *_: self.finish(EXIT_YES))
+            row.append(left)
+            row.append(right)
+            b.append(row)
+            self.win.set_child(b)
+            self.win.set_default_widget(right)
+            right.grab_focus()
 
         # ask
         def build_ask(self):

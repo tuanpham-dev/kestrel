@@ -66,6 +66,9 @@ case $1 in
     progress) m=; [ ! -s "$HOME/.config/kestrel/windows/setup-ui" ] || m=" (named)"
         printf 'ui|progress %s|%s%s\n' "$2" "$(paste -s -d ';' -)" "$m" >> "$KW_TEST_LOG" ;;
     ask) printf 'ui|ask %s\n' "$2" >> "$KW_TEST_LOG"; exit "${KW_TEST_ASK:-1}" ;;
+    dotnet|dotnet-failed) printf 'ui|%s\n' "$*" >> "$KW_TEST_LOG"
+        [ "$1" = dotnet ] || [ "$(grep -c '^ui|dotnet-failed' "$KW_TEST_LOG")" -le "${KW_TEST_AGAIN:-0}" ] || exit 1
+        exit "${KW_TEST_DOTNET:-1}" ;;
     error)
         n=$(grep -c '^ui|error' "$KW_TEST_LOG")
         printf 'ui|error\n' >> "$KW_TEST_LOG"
@@ -186,18 +189,18 @@ test_wine() {
     rm -f "$CONF/options.tsv"
     envlines() { kfn env_for "$@" | grep -v '^PATH=' | paste -s -d '|' -; }
     base="WINEPREFIX=$PFX"
-    check "wine: env dxvk" "$base|WINEDLLOVERRIDES=mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi=n,b|WINEDEBUG=-all|-WINE_THEME_COLOR|-DISPLAY" \
+    check "wine: env dxvk" "$base|WINEDLLOVERRIDES=mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n,b|WINEDEBUG=-all|-WINE_THEME_COLOR|-DISPLAY" \
         "envlines dxvk"
-    check "wine: env opengl" "$base|WINEDLLOVERRIDES=mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi=b|WINEDEBUG=-all|-WINE_THEME_COLOR|-DISPLAY" \
+    check "wine: env opengl" "$base|WINEDLLOVERRIDES=mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=b|WINEDEBUG=-all|-WINE_THEME_COLOR|-DISPLAY" \
         "envlines opengl"
-    check "wine: env never keeps an X11 display" "$base|WINEDLLOVERRIDES=mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi=n,b|WINEDEBUG=-all|-WINE_THEME_COLOR|-DISPLAY" \
+    check "wine: env never keeps an X11 display" "$base|WINEDLLOVERRIDES=mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n,b|WINEDEBUG=-all|-WINE_THEME_COLOR|-DISPLAY" \
         "DISPLAY=:0 envlines dxvk"
-    check "wine: env light theme" "$base|WINEDLLOVERRIDES=mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi=n,b|WINEDEBUG=-all|WINE_THEME_COLOR=Light|-DISPLAY" \
+    check "wine: env light theme" "$base|WINEDLLOVERRIDES=mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n,b|WINEDEBUG=-all|WINE_THEME_COLOR=Light|-DISPLAY" \
         "envlines dxvk light"
     check "wine: env applied: light theme, and none left from outside" "Light|unset" \
         "WINE_THEME_COLOR=Dark kfn sh -c '. \"$GW/kestrel-wine\"; paths; (apply_env dxvk light; echo \"\$WINE_THEME_COLOR\"); apply_env dxvk auto; echo \"\${WINE_THEME_COLOR-unset}\"' | paste -s -d '|' -"
     check "wine: env PATH has Wine first" "PATH=$T/kw/wine/bin:/usr/bin" "PATH=/usr/bin kfn env_for dxvk | grep '^PATH='"
-    check "wine: env applied" "unset|$PFX|mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi=b" \
+    check "wine: env applied" "unset|$PFX|mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=b" \
         "DISPLAY=:0 kfn sh -c '. \"$GW/kestrel-wine\"; paths; apply_env opengl; echo \"\${DISPLAY-unset}|\$WINEPREFIX|\$WINEDLLOVERRIDES\"'"
 
     # the .copies list: one cp per folder, renamed files one by one, nothing outside the folder
@@ -242,7 +245,7 @@ test_wine() {
     winpath=$(printf 'Z:%s' "$T/setup.exe" | tr / '\\')
     check "wine: DPI written once, then the installer" \
         "$(printf '%s\n' "regedit /S Z:TMP" "wineserver -w" \
-            "$winpath|$T|$PFX|mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi=n,b|unset")" \
+            "$winpath|$T|$PFX|mscoree,mshtml=;d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n,b|unset")" \
         "sed -e 's/^wine|\\(regedit \\/S Z:\\).*/\\1TMP/' -e 's/^wineserver|/wineserver /' -e 's/^wine|//' '$T/wine.log' | grep -v '^menu|'"
     check "wine: DPI 168 (1.75) for the desktop and the fonts" \
         "$(printf '%s\n' '[HKEY_CURRENT_USER\Control Panel\Desktop]' '"LogPixels"=dword:000000a8' \
@@ -367,6 +370,48 @@ EOF2
     check "wine: Windows theme file written" "MZ|PE" \
         "$tenv '$GW/kestrel-wine-theme' msstyles 240 '$T/theme/k.msstyles' && { head -c 2 '$T/theme/k.msstyles'; echo; dd if='$T/theme/k.msstyles' bs=1 skip=64 count=2 2>/dev/null; echo; } | paste -s -d '|' -"
     checkrc "wine: Windows theme refuses a bad DPI" 2 "$tenv '$GW/kestrel-wine-theme' reg 12"
+
+    # .NET Framework programs (kestrel-wine-dotnet, here a stub: every .exe named net*.exe is one; unpack makes the runtime's
+    # file, or fails with KW_TEST_UNPACK=fail): asked before the first one starts, added once, then started with Wine's mscoree
+    check "wine: .NET helper self-test" "selftest ok" "python3 -I '$GW/kestrel-wine-dotnet' --selftest"
+    cat > "$T/dotnet" <<'EOF'
+#!/bin/sh
+case $1 in
+    version) echo 9.9 ;;
+    check) case $2 in */net*.exe) exit 0 ;; esac; exit 1 ;;
+    unpack) printf 'unpack|%s\n' "${3#"$HOME"/}" >> "$KW_TEST_LOG"; echo "50 Downloading"
+        [ "${KW_TEST_UNPACK:-}" != fail ] || { echo "The download stopped." >&2; exit 1; }
+        mkdir -p "$2/drive_c/windows/mono/mono-2.0/bin"; : > "$2/drive_c/windows/mono/mono-2.0/bin/libmono-2.0-arm64.dll" ;;
+esac
+EOF
+    chmod 755 "$T/dotnet"; echo MZ > "$T/netapp.exe"
+    net() { : > "$T/wine.log"; KW_NO_UI='' KESTREL_WINE_NO_BANNER=1 KESTREL_WINE_DOTNET_CMD="$T/dotnet" kwine "$@" >/dev/null 2>&1; }
+    # what a start did: the windows, the steps, and for Wine's programs their name and whether mscoree is off
+    netlog() { grep -E '^(ui|unpack|wine)\|' "$T/wine.log" | grep -v '|regedit' |
+        sed -E 's/^wine\|(rundll32 [^|]*|[^|]*\\([^|\\]*))\|.*\|(mscoree,)?mshtml=;.*/wine|\1|\3/; s/\|Z:[^|]*\\/|/' | paste -s -d '#' -; }
+    net installer "$T/setup.exe"
+    check "wine: another program is not asked about .NET" 'wine|setup.exe|mscoree,' netlog
+    net installer "$T/netapp.exe"
+    check "wine: .NET declined starts nothing" "ui|dotnet netapp.exe" netlog
+    KW_TEST_DOTNET=0 KW_TEST_UNPACK=fail net installer "$T/netapp.exe"
+    check "wine: a failed .NET download says why, starts nothing" \
+        "ui|dotnet netapp.exe#unpack|.cache/kestrel/dotnet#ui|progress Adding .NET support|50 Downloading (named)#ui|dotnet-failed The download stopped." netlog
+    check "wine: a failed .NET download leaves no mark" "" "ls -A '$PFX' | grep dotnet"
+    KW_TEST_DOTNET=0 KW_TEST_UNPACK=fail KW_TEST_AGAIN=1 net installer "$T/netapp.exe"
+    check "wine: a failed .NET download tried again" "2" "grep -c '^unpack' '$T/wine.log'"
+    KW_TEST_DOTNET=0 net installer "$T/netapp.exe"
+    check "wine: .NET added, then the program starts with it" \
+        "ui|dotnet netapp.exe#unpack|.cache/kestrel/dotnet#wine|rundll32 mscoree.dll,DllRegisterServer|#ui|progress Adding .NET support|50 Downloading;90 Adding .NET to the Windows folder;100 Done (named)#wine|netapp.exe|" netlog
+    check "wine: .NET's version noted" "9.9" "cat '$PFX/.kestrel-dotnet'"
+    net installer "$T/netapp.exe"
+    check "wine: .NET is asked for once" "wine|netapp.exe|" netlog
+    rm "$PFX/.kestrel-dotnet"
+    KW_TEST_DOTNET=0 net dotnet
+    check "wine: .NET from Settings: files that are there are only registered" \
+        "ui|dotnet#wine|rundll32 mscoree.dll,DllRegisterServer|#ui|progress Adding .NET support|90 Adding .NET to the Windows folder;100 Done (named)" netlog
+    net dotnet
+    check "wine: .NET from Settings when it is there does nothing" "" netlog
+    rm -rf "$PFX/.kestrel-dotnet" "$PFX/drive_c/windows/mono"
 
     # a damaged folder: no start, the error (here on stderr: no display)
     mv "$PFX/system.reg" "$PFX/system.reg.away"

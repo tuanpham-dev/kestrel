@@ -1,0 +1,260 @@
+#!/usr/bin/python3
+# .NET Framework programs in Windows apps: whether a program is one, and Wine Mono (the free .NET Framework Wine is made
+# for), which is not in the bundle: kestrel-wine offers the download the first time a .NET program is opened.
+#
+#   kestrel-wine-dotnet check FILE     exit 0 when FILE is an .exe for the .NET Framework (its PE header has a CLR header),
+#                                      1 when it is not or cannot be read. (Programs of .NET 5 and later start through an
+#                                      ordinary .exe and bring or ask for their own runtime: not these.)
+#   kestrel-wine-dotnet unpack PREFIX CACHE
+#                                      downloads Wine Mono into the folder CACHE (resumed from a .part file), checks its
+#                                      sha256 and unpacks it to PREFIX/drive_c/windows/mono/mono-2.0, where Wine looks
+#                                      first. Prints "N TEXT" lines for the progress window; exit 1 with a sentence on
+#                                      stderr when it fails (nothing half-made is left in the folder)
+#   kestrel-wine-dotnet version        the Wine Mono version
+#   kestrel-wine-dotnet --selftest     the checks that need no network
+#
+# The version is the one the bundle's Wine asks for (WINE_MONO_VERSION in dlls/appwiz.cpl/addons.c): change it with Wine.
+# The file is WineHQ's own, with the x86, x86_64 and ARM64 runtimes. Python's standard library only.
+
+import errno
+import hashlib
+import io
+import os
+import shutil
+import struct
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+VERSION = "11.3.0"
+NAME = "wine-mono-%s" % VERSION
+URL = "https://dl.winehq.org/wine/wine-mono/%s/%s-arm64.tar.xz" % (VERSION, NAME)
+SIZE = 42809104
+SHA256 = "227cbeef943c71d9bbcbd9d00ea026decbc4ecfb758346f13d2a34a7fd8ecfcf"
+UNPACKED = 245000000  # bytes on disk, about
+TIMEOUT = 30  # seconds without an answer or data
+
+
+class Failed(Exception):
+    """A sentence for the person."""
+
+
+def is_dotnet(path):
+    try:
+        with open(path, "rb") as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return False
+            f.seek(struct.unpack_from("<I", dos, 60)[0])
+            head = f.read(24)
+            if len(head) < 24 or head[:4] != b"PE\0\0":
+                return False
+            opt = f.read(struct.unpack_from("<H", head, 20)[0])
+            # the data directories follow the optional header's fixed part: PE32 or PE32+
+            at = {0x10B: 96, 0x20B: 112}.get(struct.unpack_from("<H", opt)[0])
+            if at is None or struct.unpack_from("<I", opt, at - 4)[0] < 15:
+                return False
+            rva, size = struct.unpack_from("<II", opt, at + 14 * 8)
+            return rva != 0 and size != 0
+    except (OSError, struct.error):
+        return False
+
+
+def say(percent, text):
+    try:
+        print(percent, text, flush=True)
+    except OSError:
+        pass  # (the progress window is gone: the work goes on)
+
+
+def sha_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1 << 20):
+            h.update(block)
+    return h.hexdigest()
+
+
+def fetch(url, path, size, sha):
+    """URL as PATH, resumed from PATH.part; the size and checksum decide whether it is the file."""
+    if os.path.isfile(path) and os.path.getsize(path) == size and sha_of(path) == sha:
+        return
+    part = path + ".part"
+    have = os.path.getsize(part) if os.path.isfile(part) else 0
+    if have > size:
+        os.unlink(part)
+        have = 0
+    if have < size:
+        req = urllib.request.Request(url, headers={"Range": "bytes=%d-" % have} if have else {})
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                if have and getattr(r, "status", None) != 206:
+                    have = 0  # (the server sends the whole file)
+                with open(part, "ab" if have else "wb") as out:
+                    while have < size and (block := r.read(1 << 18)):
+                        out.write(block)
+                        have += len(block)
+                        say(have * 70 // size, "Downloading: %d of %d MB" % (round(have / 1e6), round(size / 1e6)))
+        except OSError as e:
+            if e.errno == errno.ENOSPC:
+                raise Failed("There is not enough free space.")
+            raise Failed("The download stopped. Check the internet connection.")
+    if have != size:
+        raise Failed("The download stopped. Check the internet connection.")
+    if sha_of(part) != sha:
+        os.unlink(part)
+        raise Failed("The download did not match Kestrel's list.")
+    os.replace(part, path)
+
+
+def unpack(archive, name, prefix):
+    windows = os.path.join(prefix, "drive_c", "windows")
+    new = tempfile.mkdtemp(prefix="mono.new.", dir=windows)
+    try:
+        os.chmod(new, 0o755)
+        total = os.path.getsize(archive)
+        shown = -1
+        with open(archive, "rb") as raw, tarfile.open(fileobj=raw, mode="r:xz") as t:
+            for m in t:
+                # files, folders and links that stay below NAME/ only (the checksum already says it is WineHQ's file)
+                parts = m.name.split("/")
+                good = parts[0] == name and ".." not in parts and (m.isreg() or m.isdir() or m.issym())
+                if good and m.issym():
+                    to = os.path.normpath(os.path.join(os.path.dirname(m.name), m.linkname))
+                    good = not m.linkname.startswith("/") and to.startswith(name + "/")
+                if not good:
+                    raise Failed("The download holds something unexpected.")
+                m.mode = 0o755 if m.isdir() else 0o644
+                m.uid = m.gid = os.getuid()
+                m.uname = m.gname = ""
+                t.extract(m, new, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+                n = 70 + raw.tell() * 20 // total
+                if n != shown:
+                    say(n, "Unpacking")
+                    shown = n
+        if not os.path.isfile(os.path.join(new, name, "bin", "libmono-2.0-arm64.dll")):
+            raise Failed("The download holds something unexpected.")
+        os.makedirs(os.path.join(windows, "mono"), exist_ok=True)
+        dest = os.path.join(windows, "mono", "mono-2.0")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.rename(os.path.join(new, name), dest)
+    except (OSError, EOFError, tarfile.TarError) as e:
+        if getattr(e, "errno", None) == errno.ENOSPC:
+            raise Failed("There is not enough free space.")
+        raise Failed("The files could not be unpacked.")
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+
+
+def install(prefix, cache, url=URL, size=SIZE, sha=SHA256, name=NAME, unpacked=UNPACKED):
+    os.makedirs(cache, exist_ok=True)
+    if shutil.disk_usage(cache).free < size + unpacked:
+        raise Failed("There is not enough free space: .NET support needs about %d MB." % ((size + unpacked) // 1000000))
+    archive = os.path.join(cache, name + ".tar.xz")
+    say(0, "Downloading")
+    fetch(url, archive, size, sha)
+    say(70, "Unpacking")
+    unpack(archive, name, prefix)
+    shutil.rmtree(cache, ignore_errors=True)
+
+
+def selftest():
+    def eq(what, a, b):
+        if a != b:
+            print("selftest FAILED: %s: %r != %r" % (what, a, b), file=sys.stderr)
+            sys.exit(1)
+
+    def pe(magic, clr, count=16):
+        fixed = 96 if magic == 0x10B else 112
+        opt = bytearray(fixed + 16 * 8)
+        struct.pack_into("<H", opt, 0, magic)
+        struct.pack_into("<I", opt, fixed - 4, count)
+        struct.pack_into("<II", opt, fixed + 14 * 8, *clr)
+        return b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0" + bytes(16) + struct.pack("<HH", len(opt), 0) + bytes(opt)
+
+    def error_of(f, *a, **kw):
+        try:
+            f(*a, **kw)
+        except Failed as e:
+            return str(e)
+        return None
+
+    def tar(path, entries, link="/etc"):
+        with tarfile.open(path, "w:xz") as t:
+            for name, kind in entries:
+                m = tarfile.TarInfo(name)
+                m.type = kind
+                m.size = 4 if kind == tarfile.REGTYPE else 0
+                m.linkname = link if kind == tarfile.SYMTYPE else ""
+                t.addfile(m, io.BytesIO(b"data") if m.size else None)
+
+    d = tempfile.mkdtemp()
+    out, sys.stdout = sys.stdout, io.StringIO()
+    try:
+        f = os.path.join(d, "a.exe")
+        for what, data, want in (("32-bit .NET", pe(0x10B, (8200, 72)), True), ("64-bit .NET", pe(0x20B, (8200, 72)), True),
+                                 ("native", pe(0x20B, (0, 0)), False), ("few directories", pe(0x10B, (8200, 72), 10), False),
+                                 ("cut short", pe(0x20B, (8200, 72))[:120], False), ("not a program", b"#!/bin/sh\n", False),
+                                 ("empty", b"", False), ("a wild offset", b"MZ" + bytes(58) + b"\xff" * 4, False)):
+            with open(f, "wb") as o:
+                o.write(data)
+            eq(what, is_dotnet(f), want)
+        eq("no file", is_dotnet(os.path.join(d, "none")), False)
+
+        win = os.path.join(d, "p", "drive_c", "windows")
+        mono = os.path.join(win, "mono", "mono-2.0")
+        os.makedirs(win)
+        src, cache = os.path.join(d, "src.tar.xz"), os.path.join(d, "cache")
+        lib = "m/bin/libmono-2.0-arm64.dll"
+        tar(src, [("m", tarfile.DIRTYPE), ("m/bin", tarfile.DIRTYPE), (lib, tarfile.REGTYPE), ("m/bin/l.dll", tarfile.SYMTYPE)],
+            "../bin/libmono-2.0-arm64.dll")
+        good = dict(url="file://" + src, size=os.path.getsize(src), sha=sha_of(src), name="m", unpacked=0)
+        eq("a wrong checksum", error_of(install, d + "/p", cache, **dict(good, sha="0" * 64)), "The download did not match Kestrel's list.")
+        eq("nothing left of it", (os.listdir(win), os.listdir(cache)), ([], []))
+        eq("a short file", error_of(install, d + "/p", cache, **dict(good, size=good["size"] + 1)),
+           "The download stopped. Check the internet connection.")
+        eq("the part is kept", os.listdir(cache), ["m.tar.xz.part"])
+        eq("no space", error_of(install, d + "/p", cache, **dict(good, unpacked=1 << 62))[:32], "There is not enough free space: ")
+        eq("installed", error_of(install, d + "/p", cache, **good), None)
+        eq("a link inside the folder", os.path.isfile(mono + "/bin/l.dll"), True)
+        eq("in place, nothing else", (os.listdir(win), os.path.isfile(mono + "/bin/libmono-2.0-arm64.dll"), os.path.exists(cache)),
+           (["mono"], True, False))
+        for what, bad in (("a link out of the folder", [(lib, tarfile.REGTYPE), ("m/x", tarfile.SYMTYPE)]), ("..", [("m/../../x", tarfile.REGTYPE)]),
+                          ("another folder", [("n/x", tarfile.REGTYPE)]), ("no runtime", [("m/x", tarfile.REGTYPE)])):
+            tar(src, bad)
+            eq(what, error_of(unpack, src, "m", d + "/p"), "The download holds something unexpected.")
+        with open(src, "wb") as o:
+            o.write(b"nonsense")
+        eq("damaged", error_of(unpack, src, "m", d + "/p"), "The files could not be unpacked.")
+        eq("a failure keeps what was there", (os.listdir(win), os.path.isfile(mono + "/bin/libmono-2.0-arm64.dll")), (["mono"], True))
+    finally:
+        sys.stdout = out
+        shutil.rmtree(d, ignore_errors=True)
+    print("selftest ok")
+
+
+def main(argv):
+    if argv == ["--selftest"]:
+        selftest()
+    elif argv == ["version"]:
+        print(VERSION)
+    elif len(argv) == 2 and argv[0] == "check":
+        return 0 if is_dotnet(argv[1]) else 1
+    elif len(argv) == 3 and argv[0] == "unpack":
+        try:
+            install(argv[1], argv[2])
+        except Failed as e:
+            print(e, file=sys.stderr)
+            return 1
+        except OSError as e:
+            print("The files could not be written: %s." % (e.strerror or e), file=sys.stderr)
+            return 1
+    else:
+        print("usage: kestrel-wine-dotnet check FILE | unpack PREFIX CACHE | version | --selftest", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

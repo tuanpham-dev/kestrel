@@ -65,6 +65,9 @@ TITLE = "Windows apps"
 EMPTY_TEXT = "No Windows programs yet. Run an installer here, or open an .exe file in the file manager."
 FROM_FILES = "Opened from files"
 RESTART_LINE = "Applies after Windows programs are restarted"
+DOTNET_NONE = ("Programs for Microsoft's .NET Framework need a free replacement, Wine Mono: 43 MB from winehq.org. Kestrel "
+               "also offers it when such a program is opened.")
+DOTNET_THERE = "Support for .NET Framework programs is added (Wine Mono)."
 RESTART_TO_APPLY = "Restart to apply"
 DELETE_LABEL = "Delete all Windows programs and data"
 # the bundle's licence texts: share/licenses beside this program's bin/
@@ -275,6 +278,14 @@ def write_size_setting(path, value):
     except OSError:
         pass
     menu.write_atomic(path, "\n".join(lines + ["size " + value]) + "\n")
+
+
+def dotnet_added(prefix):
+    """Whether .NET support is in the Windows folder (the mark kestrel-wine writes)."""
+    try:
+        return os.path.getsize(os.path.join(prefix, ".kestrel-dotnet")) > 0
+    except OSError:
+        return False
 
 
 def setting_label(v):
@@ -654,8 +665,9 @@ def read_uninstall_entries(prefix):
 
 # ---- licences ----
 # the bundle's components by their folder in share/licenses (a part of one, such as fex/External/fmt, is "FEX: fmt")
-LICENCE_NAMES = {"wine": "Wine", "fex": "FEX", "box64": "Box64", "dxvk": "DXVK", "llvm-mingw": "LLVM MinGW runtime"}
-LICENCE_ORDER = ("wine", "fex", "box64", "dxvk", "llvm-mingw")
+LICENCE_NAMES = {"wine": "Wine", "fex": "FEX", "box64": "Box64", "dxvk": "DXVK", "vkd3d-proton": "VKD3D-Proton",
+                 "llvm-mingw": "LLVM MinGW runtime"}
+LICENCE_ORDER = ("wine", "fex", "box64", "dxvk", "vkd3d-proton", "llvm-mingw")
 LICENCE_CAP = 1 << 20  # a licence file is shown up to this many bytes
 
 
@@ -1747,6 +1759,14 @@ def main(argv):
             set_a11y(self.size_drop, "Size of Windows programs")
             sbody.append(self.size_drop)
             sbody.append(Gtk.Separator())
+            sbody.append(bold(label(".NET programs")))
+            self.dotnet_text = label("")
+            sbody.append(self.dotnet_text)
+            self.dotnet_btn = button("Add .NET support")
+            self.dotnet_btn.set_halign(Gtk.Align.START)
+            self.dotnet_btn.connect("clicked", lambda *a: app.add_dotnet())
+            sbody.append(self.dotnet_btn)
+            sbody.append(Gtk.Separator())
             folder = button("Open Windows folder")
             folder.set_halign(Gtk.Align.START)
             folder.connect("clicked", lambda *a: app.open_folder())
@@ -1755,9 +1775,9 @@ def main(argv):
             lic = button("Licences")
             lic.set_halign(Gtk.Align.START)
             lic.connect("clicked", lambda *a: app.open_licences())
-            set_a11y(lic, "Licences of Wine, FEX, Box64, DXVK and the libraries they hold")
+            set_a11y(lic, "Licences of Wine, FEX, Box64, DXVK, VKD3D-Proton and the libraries they hold")
             sbody.append(lic)
-            sbody.append(label("Wine, FEX, Box64, DXVK and the libraries they hold."))
+            sbody.append(label("Wine, FEX, Box64, DXVK, VKD3D-Proton and the libraries they hold."))
             sbody.append(Gtk.Separator())
             self.delete_btn = button(DELETE_LABEL, "destructive-action")
             self.delete_btn.set_halign(Gtk.Align.START)
@@ -1840,10 +1860,14 @@ def main(argv):
             self.settings_btn.set_visible(not m.empty() or folder)
             self.size_label.set_text(m.footer())
             self.stale_row.set_visible(m.restart_offered())
+            dotnet = dotnet_added(self.app.places.prefix)
+            self.dotnet_text.set_text(DOTNET_THERE if dotnet else DOTNET_NONE)
+            self.dotnet_btn.set_visible(not dotnet)
             busy = self.app.busy
             self.busy.set_text(busy)
             self.busy.set_visible(bool(busy))
-            for b in (self.run_btn, self.stop_btn, self.settings_btn, self.delete_btn, self.restart_btn):
+            for b in (self.run_btn, self.stop_btn, self.settings_btn, self.delete_btn, self.restart_btn,
+                      self.dotnet_btn):
                 b.set_sensitive(not busy)
             self.choosing = True
             self.size_drop.set_selected(SETTING_VALUES.index(m.setting))
@@ -2149,6 +2173,15 @@ def main(argv):
         def restart(self):
             self.model.pending.clear()
             self.spawn([KESTREL_WINE, "restart"], lambda *a: self.tick_now())
+
+        def add_dotnet(self):
+            self.busy = "Adding .NET support..."
+            self.win.refresh()
+
+            def done(*a):
+                self.busy = ""
+                self.tick_now()
+            self.spawn([KESTREL_WINE, "dotnet"], done)
 
         def open_folder(self):
             d = os.path.join(self.places.prefix, "drive_c")
