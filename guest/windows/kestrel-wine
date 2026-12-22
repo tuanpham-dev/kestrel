@@ -535,33 +535,54 @@ dotnet_help() {
     python3 -I "$DOTNET" "$@"
 }
 dotnet_there() { [ -s "$PFX/.kestrel-dotnet" ]; }
+DOTNET_NDP='HKLM\Software\Microsoft\NET Framework Setup\NDP\v4\Full'
+dotnet_fetch() { dotnet_help fetch "$PFX" "$HOME/.cache/kestrel/dotnet" >&3 2> "$DOTNET_ERR"; }
+# with the lock held: unpacks and registers it. Other Windows programs may be open: nothing here ends them
 dotnet_add() {
     da_v=$(dotnet_help version) && [ -n "$da_v" ] || return 1
-    # (files that are there from a try that only failed to register are not downloaded again)
+    # (files that are there from a try that only failed to register are used as they are)
     if [ ! -f "$PFX/drive_c/windows/mono/mono-2.0/bin/libmono-2.0-arm64.dll" ]; then
         dotnet_help unpack "$PFX" "$HOME/.cache/kestrel/dotnet" >&3 2> "$DOTNET_ERR" 9>&- || return 1
     fi
     step 90 "Adding .NET to the Windows folder"
     # (without a display, as folder_update: nothing of Wine's shows. Wine's mscoree installs Mono's own small package)
-    ( WAYLAND_DISPLAY=/nonexistent/kestrel-no-display; WINEDLLOVERRIDES="mshtml=;$DLLS_D3D=n,b"
-      export WAYLAND_DISPLAY WINEDLLOVERRIDES
-      w_bounded rundll32 mscoree.dll,DllRegisterServer ) > /dev/null 2>&1 || return 1
-    if command -v timeout >/dev/null 2>&1; then timeout 10 "$WINE_DIR/bin/wineserver" -w 9>&- || :; fi
+    (
+        WAYLAND_DISPLAY=/nonexistent/kestrel-no-display; WINEDLLOVERRIDES="mshtml=;$DLLS_D3D=n,b"
+        export WAYLAND_DISPLAY WINEDLLOVERRIDES
+        if command -v timeout >/dev/null 2>&1; then
+            timeout "$STEP_WAIT" "$WINE_DIR/bin/wine" rundll32 mscoree.dll,DllRegisterServer 9>&-
+        else
+            w rundll32 mscoree.dll,DllRegisterServer
+        fi
+        # (its status does not tell whether the package went in: the .NET version it registers does)
+        w reg query "$DOTNET_NDP" /v Release
+    ) > /dev/null 2>&1 || { echo "Wine Mono could not be registered." > "$DOTNET_ERR"; return 1; }
     echo "$da_v" > "$PFX/.kestrel-dotnet"
     step 100 "Done"
 }
-# with the lock held and the folder ready: asks and adds it; 1 when the person said no or it failed
+dotnet_try() {
+    with_progress dotnet_fetch || return 1
+    # (from here as every start: another one may have set up the folder, deleted it or added .NET meanwhile)
+    lock_take || { echo "Another Windows program is being set up." > "$DOTNET_ERR"; return 1; }
+    folder_ready || return 1
+    dotnet_there || with_progress dotnet_add
+}
+# asks and adds it, without the lock while it waits for the person or the network; 0 with the lock held, 1 without it when the
+# person said no or it failed
 dotnet_offer() { # [NAME]
+    lock_drop
+    do_name=${BANNER_NAME:-}
     ui_dotnet dotnet "$@" || return 1
     DOTNET_ERR=$(mktemp) || return 1
+    BANNER_NAME= PROGRESS_TITLE="Adding .NET support"
     while :; do
         : > "$DOTNET_ERR"
-        PROGRESS_TITLE="Adding .NET support"
-        with_progress dotnet_add; do_rc=$?
-        PROGRESS_TITLE=
+        dotnet_try; do_rc=$?
         [ "$do_rc" != 0 ] || break
+        lock_drop
         ui_dotnet dotnet-failed "$(tail -n 1 "$DOTNET_ERR")" || break
     done
+    BANNER_NAME=$do_name PROGRESS_TITLE=
     rm -f "$DOTNET_ERR"
     return "$do_rc"
 }
@@ -758,7 +779,7 @@ start_program() { # KEY WINPATH KIND (exe|msi) RUNHASH ARGFILE [ARGS...]
     sp_key=$1 sp_win=$2 sp_kind=$3 sp_hash=$4 sp_argf=$5
     shift 5
     if [ "$sp_kind" = exe ] && ! dotnet_there && dotnet_help check "$(unix_path "$sp_win")" 2>/dev/null; then
-        dotnet_offer "${sp_win##*\\}" || { BANNER_NAME=; lock_drop; return 1; }
+        dotnet_offer "${sp_win##*\\}" || { BANNER_NAME=; return 1; }
     fi
     set -- $(options_of "$sp_key") "$@"
     sp_size=$1 sp_rend=$2 sp_theme=$3
@@ -916,10 +937,9 @@ cmd_restart() {
 }
 cmd_dotnet() {
     ! dotnet_there || return 0
-    lock_take || die "the lock in $CONF could not be taken"
     base_env
-    folder_ready || exit 1
-    dotnet_there || dotnet_offer
+    dotnet_offer || return 1
+    lock_drop
 }
 cmd_dpi() { echo "$(wanted_dpi) $(written_dpi)"; }
 cmd_status() {

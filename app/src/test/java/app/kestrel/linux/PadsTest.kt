@@ -91,6 +91,8 @@ class PadsTest {
         r.event(0, RumbleReader.PLAY, 3, 1); assertEquals("the program ended", Rumble.STOP, r.end())
         r.event(0, RumbleReader.PLAY, 3, 1); assertEquals(Rumble.STOP, r.event(0, RumbleReader.FORGET, 3, 0))
         assertNull("a removed effect", r.event(0, RumbleReader.PLAY, 3, 1))
+        assertNull(r.event(500, RumbleReader.EFFECT, RumbleReader.MAX_EFFECTS, v))
+        assertNull("an id Burrow does not give is not kept", r.event(0, RumbleReader.PLAY, RumbleReader.MAX_EFFECTS, 1))
     }
 
     @Test fun `only a controller with motors says it vibrates`() {

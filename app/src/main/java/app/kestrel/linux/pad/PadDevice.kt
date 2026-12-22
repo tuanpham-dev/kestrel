@@ -32,16 +32,23 @@ class PadDevice(private val dir: File, val n: Int, private val rumble: ((Rumble)
     private var closed = false
 
     init {
-        removeFiles()
-        for ((p, t) in PadFormat.files(n, rumble != null)) File(dir, p).apply { parentFile!!.mkdirs() }.writeText(t)
-        for ((p, t) in PadFormat.links(n)) File(dir, p).apply { parentFile!!.mkdirs() }.let { Os.symlink(t, it.path) }
-        val f = File(dir, "info/event$n")
-        f.writeBytes(PadFormat.info(n, rumble != null))
-        info = RandomAccessFile(f, "rw").use { it.channel.map(FileChannel.MapMode.READ_WRITE, 0, PadFormat.INFO_SIZE.toLong()) }.order(ByteOrder.LITTLE_ENDIAN)
-        // last, as programs look when it appears; the change of its mode tells those that were faster than listen()
-        bound.bind(LocalSocketAddress(sock.path, LocalSocketAddress.Namespace.FILESYSTEM))
-        server = LocalServerSocket(bound.fileDescriptor)
-        Os.chmod(sock.path, 432) // 0660
+        try {
+            removeFiles()
+            for ((p, t) in PadFormat.files(n, rumble != null)) File(dir, p).apply { parentFile!!.mkdirs() }.writeText(t)
+            for ((p, t) in PadFormat.links(n)) File(dir, p).apply { parentFile!!.mkdirs() }.let { Os.symlink(t, it.path) }
+            val f = File(dir, "info/event$n")
+            f.writeBytes(PadFormat.info(n, rumble != null))
+            info = RandomAccessFile(f, "rw").use { it.channel.map(FileChannel.MapMode.READ_WRITE, 0, PadFormat.INFO_SIZE.toLong()) }.order(ByteOrder.LITTLE_ENDIAN)
+            // last, as programs look when it appears; the change of its mode tells those that were faster than listen()
+            bound.bind(LocalSocketAddress(sock.path, LocalSocketAddress.Namespace.FILESYSTEM))
+            server = LocalServerSocket(bound.fileDescriptor)
+            Os.chmod(sock.path, 432) // 0660
+        } catch (e: Exception) {
+            // no half of a controller: neither its files, which games would list, nor the socket
+            try { bound.close() } catch (_: Exception) {}
+            removeFiles()
+            throw e
+        }
         thread(name = "kestrel-pad$n", isDaemon = true) { accept() }
     }
 
@@ -63,7 +70,11 @@ class PadDevice(private val dir: File, val n: Int, private val rumble: ((Rumble)
             val s = java.io.DataInputStream(c.socket.inputStream)
             while (true) {
                 s.readFully(b)
-                r.event(buf.getLong(0), buf.getShort(16).toInt() and 0xffff, buf.getShort(18).toInt() and 0xffff, buf.getInt(20))?.let { rumble?.invoke(it) }
+                r.event(buf.getLong(0), buf.getShort(16).toInt() and 0xffff, buf.getShort(18).toInt() and 0xffff, buf.getInt(20))?.let {
+                    rumble?.invoke(it)
+                    // a program that floods the motors waits for them; nothing is dropped, so a stop always arrives
+                    if (rumble != null) Thread.sleep(RUMBLE_GAP_MS)
+                }
             }
         } catch (_: java.io.IOException) {}
         r.end()?.let { rumble?.invoke(it) }
@@ -125,6 +136,7 @@ class PadDevice(private val dir: File, val n: Int, private val rumble: ((Rumble)
     private companion object {
         const val MAX_CLIENTS = 32
         const val LINGER_MS = 1000L
+        const val RUMBLE_GAP_MS = 4L
         const val MSG_DONTWAIT = 0x40
         const val MSG_NOSIGNAL = 0x4000
     }

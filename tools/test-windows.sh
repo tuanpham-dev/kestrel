@@ -371,44 +371,49 @@ EOF2
         "$tenv '$GW/kestrel-wine-theme' msstyles 240 '$T/theme/k.msstyles' && { head -c 2 '$T/theme/k.msstyles'; echo; dd if='$T/theme/k.msstyles' bs=1 skip=64 count=2 2>/dev/null; echo; } | paste -s -d '|' -"
     checkrc "wine: Windows theme refuses a bad DPI" 2 "$tenv '$GW/kestrel-wine-theme' reg 12"
 
-    # .NET Framework programs (kestrel-wine-dotnet, here a stub: every .exe named net*.exe is one; unpack makes the runtime's
-    # file, or fails with KW_TEST_UNPACK=fail): asked before the first one starts, added once, then started with Wine's mscoree
+    # .NET Framework programs (kestrel-wine-dotnet, here a stub: every .exe named net*.exe is one; fetch fails
+    # with KW_TEST_FETCH=fail, unpack makes the runtime's file): asked before the first one starts, added once, then started with Wine's mscoree
     check "wine: .NET helper self-test" "selftest ok" "python3 -I '$GW/kestrel-wine-dotnet' --selftest"
     cat > "$T/dotnet" <<'EOF'
 #!/bin/sh
 case $1 in
     version) echo 9.9 ;;
     check) case $2 in */net*.exe) exit 0 ;; esac; exit 1 ;;
-    unpack) printf 'unpack|%s\n' "${3#"$HOME"/}" >> "$KW_TEST_LOG"; echo "50 Downloading"
-        [ "${KW_TEST_UNPACK:-}" != fail ] || { echo "The download stopped." >&2; exit 1; }
+    fetch) l=free; flock -n "$HOME/.config/kestrel/windows/lock" true || l=held
+        printf 'fetch|%s|lock %s\n' "${3#"$HOME"/}" "$l" >> "$KW_TEST_LOG"; echo "50 Downloading"
+        [ "${KW_TEST_FETCH:-}" != fail ] || { echo "The download stopped." >&2; exit 1; } ;;
+    unpack) l=free; flock -n "$HOME/.config/kestrel/windows/lock" true || l=held; echo "unpack|lock $l" >> "$KW_TEST_LOG"
         mkdir -p "$2/drive_c/windows/mono/mono-2.0/bin"; : > "$2/drive_c/windows/mono/mono-2.0/bin/libmono-2.0-arm64.dll" ;;
 esac
 EOF
     chmod 755 "$T/dotnet"; echo MZ > "$T/netapp.exe"
     net() { : > "$T/wine.log"; KW_NO_UI='' KESTREL_WINE_NO_BANNER=1 KESTREL_WINE_DOTNET_CMD="$T/dotnet" kwine "$@" >/dev/null 2>&1; }
     # what a start did: the windows, the steps, and for Wine's programs their name and whether mscoree is off
-    netlog() { grep -E '^(ui|unpack|wine)\|' "$T/wine.log" | grep -v '|regedit' |
+    netlog() { grep -E '^(ui|fetch|unpack|wine)\|' "$T/wine.log" | grep -v '|regedit' | grep -v 'wine|reg query' |
         sed -E 's/^wine\|(rundll32 [^|]*|[^|]*\\([^|\\]*))\|.*\|(mscoree,)?mshtml=;.*/wine|\1|\3/; s/\|Z:[^|]*\\/|/' | paste -s -d '#' -; }
     net installer "$T/setup.exe"
     check "wine: another program is not asked about .NET" 'wine|setup.exe|mscoree,' netlog
     net installer "$T/netapp.exe"
     check "wine: .NET declined starts nothing" "ui|dotnet netapp.exe" netlog
-    KW_TEST_DOTNET=0 KW_TEST_UNPACK=fail net installer "$T/netapp.exe"
+    KW_TEST_DOTNET=0 KW_TEST_FETCH=fail net installer "$T/netapp.exe"
     check "wine: a failed .NET download says why, starts nothing" \
-        "ui|dotnet netapp.exe#unpack|.cache/kestrel/dotnet#ui|progress Adding .NET support|50 Downloading (named)#ui|dotnet-failed The download stopped." netlog
+        "ui|dotnet netapp.exe#fetch|.cache/kestrel/dotnet|lock free#ui|progress Adding .NET support|50 Downloading#ui|dotnet-failed The download stopped." netlog
     check "wine: a failed .NET download leaves no mark" "" "ls -A '$PFX' | grep dotnet"
-    KW_TEST_DOTNET=0 KW_TEST_UNPACK=fail KW_TEST_AGAIN=1 net installer "$T/netapp.exe"
-    check "wine: a failed .NET download tried again" "2" "grep -c '^unpack' '$T/wine.log'"
+    KW_TEST_DOTNET=0 KW_TEST_FETCH=fail KW_TEST_AGAIN=1 net installer "$T/netapp.exe"
+    check "wine: a failed .NET download tried again" "2" "grep -c '^fetch' '$T/wine.log'"
     KW_TEST_DOTNET=0 net installer "$T/netapp.exe"
     check "wine: .NET added, then the program starts with it" \
-        "ui|dotnet netapp.exe#unpack|.cache/kestrel/dotnet#wine|rundll32 mscoree.dll,DllRegisterServer|#ui|progress Adding .NET support|50 Downloading;90 Adding .NET to the Windows folder;100 Done (named)#wine|netapp.exe|" netlog
+        "ui|dotnet netapp.exe#fetch|.cache/kestrel/dotnet|lock free#ui|progress Adding .NET support|50 Downloading#unpack|lock held#wine|rundll32 mscoree.dll,DllRegisterServer|#ui|progress Adding .NET support|90 Adding .NET to the Windows folder;100 Done (named)#wine|netapp.exe|" netlog
     check "wine: .NET's version noted" "9.9" "cat '$PFX/.kestrel-dotnet'"
     net installer "$T/netapp.exe"
     check "wine: .NET is asked for once" "wine|netapp.exe|" netlog
     rm "$PFX/.kestrel-dotnet"
+    KW_TEST_DOTNET=0 KW_TEST_REG_GONE=1 net dotnet
+    check "wine: .NET that did not register is a failure, without a mark" "ui|dotnet-failed Wine Mono could not be registered.|none|0" \
+        "{ grep dotnet-failed '$T/wine.log'; [ -e '$PFX/.kestrel-dotnet' ] || echo none; grep -c 'wineserver|-k' '$T/wine.log'; } | paste -s -d '|' -"
     KW_TEST_DOTNET=0 net dotnet
     check "wine: .NET from Settings: files that are there are only registered" \
-        "ui|dotnet#wine|rundll32 mscoree.dll,DllRegisterServer|#ui|progress Adding .NET support|90 Adding .NET to the Windows folder;100 Done (named)" netlog
+        "ui|dotnet#fetch|.cache/kestrel/dotnet|lock free#ui|progress Adding .NET support|50 Downloading#wine|rundll32 mscoree.dll,DllRegisterServer|#ui|progress Adding .NET support|90 Adding .NET to the Windows folder;100 Done (named)" netlog
     net dotnet
     check "wine: .NET from Settings when it is there does nothing" "" netlog
     rm -rf "$PFX/.kestrel-dotnet" "$PFX/drive_c/windows/mono"

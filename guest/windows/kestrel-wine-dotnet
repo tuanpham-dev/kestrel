@@ -5,11 +5,14 @@
 #   kestrel-wine-dotnet check FILE     exit 0 when FILE is an .exe for the .NET Framework (its PE header has a CLR header),
 #                                      1 when it is not or cannot be read. (Programs of .NET 5 and later start through an
 #                                      ordinary .exe and bring or ask for their own runtime: not these.)
+#   kestrel-wine-dotnet fetch PREFIX CACHE
+#                                      downloads Wine Mono into the folder CACHE (resumed from a .part file) and checks its
+#                                      sha256; nothing to do when PREFIX has it. One at a time (a second one waits)
 #   kestrel-wine-dotnet unpack PREFIX CACHE
-#                                      downloads Wine Mono into the folder CACHE (resumed from a .part file), checks its
-#                                      sha256 and unpacks it to PREFIX/drive_c/windows/mono/mono-2.0, where Wine looks
-#                                      first. Prints "N TEXT" lines for the progress window; exit 1 with a sentence on
-#                                      stderr when it fails (nothing half-made is left in the folder)
+#                                      unpacks it to PREFIX/drive_c/windows/mono/mono-2.0, where Wine looks first, and
+#                                      removes CACHE. The caller holds the Windows folder's lock. A try that fails leaves
+#                                      nothing half-made; what a killed one left (mono.new.*) goes with the next try
+#   (both print "N TEXT" lines for the progress window; exit 1 with a sentence on stderr when they fail)
 #   kestrel-wine-dotnet version        the Wine Mono version
 #   kestrel-wine-dotnet --selftest     the checks that need no network
 #
@@ -17,7 +20,11 @@
 # The file is WineHQ's own, with the x86, x86_64 and ARM64 runtimes. Python's standard library only.
 
 import errno
+import fcntl
+import glob
 import hashlib
+import http.client
+import http.server
 import io
 import os
 import shutil
@@ -25,6 +32,7 @@ import struct
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.request
 
 VERSION = "11.3.0"
@@ -40,8 +48,29 @@ class Failed(Exception):
     """A sentence for the person."""
 
 
+STOPPED = "The download stopped. Check the internet connection."
+
+
+def on_disk(path):
+    """PATH as it is on disk when only its letters' case differs (Windows paths in shortcuts), else PATH."""
+    if os.path.exists(path):
+        return path
+    at = "/"
+    for part in os.path.abspath(path).split("/")[1:]:
+        if not os.path.exists(os.path.join(at, part)):
+            try:
+                part = next((n for n in sorted(os.listdir(at)) if n.lower() == part.lower()), None)
+            except OSError:
+                part = None
+            if part is None:
+                return path
+        at = os.path.join(at, part)
+    return at
+
+
 def is_dotnet(path):
     try:
+        path = on_disk(path)
         with open(path, "rb") as f:
             dos = f.read(64)
             if len(dos) < 64 or dos[:2] != b"MZ":
@@ -89,19 +118,22 @@ def fetch(url, path, size, sha):
         req = urllib.request.Request(url, headers={"Range": "bytes=%d-" % have} if have else {})
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                if have and getattr(r, "status", None) != 206:
+                if have and not (r.status == 206 and (r.headers.get("Content-Range") or "").startswith("bytes %d-" % have)):
                     have = 0  # (the server sends the whole file)
+                # (an error or sign-in page is not kept as the file's beginning)
+                if r.headers.get("Content-Length") != str(size - have):
+                    raise Failed(STOPPED)
                 with open(part, "ab" if have else "wb") as out:
                     while have < size and (block := r.read(1 << 18)):
                         out.write(block)
                         have += len(block)
                         say(have * 70 // size, "Downloading: %d of %d MB" % (round(have / 1e6), round(size / 1e6)))
-        except OSError as e:
-            if e.errno == errno.ENOSPC:
+        except (OSError, http.client.HTTPException) as e:
+            if getattr(e, "errno", None) == errno.ENOSPC:
                 raise Failed("There is not enough free space.")
-            raise Failed("The download stopped. Check the internet connection.")
+            raise Failed(STOPPED)
     if have != size:
-        raise Failed("The download stopped. Check the internet connection.")
+        raise Failed(STOPPED)
     if sha_of(part) != sha:
         os.unlink(part)
         raise Failed("The download did not match Kestrel's list.")
@@ -110,6 +142,8 @@ def fetch(url, path, size, sha):
 
 def unpack(archive, name, prefix):
     windows = os.path.join(prefix, "drive_c", "windows")
+    for left in glob.glob(os.path.join(glob.escape(windows), "mono.new.*")):
+        shutil.rmtree(left, ignore_errors=True)
     new = tempfile.mkdtemp(prefix="mono.new.", dir=windows)
     try:
         os.chmod(new, 0o755)
@@ -147,15 +181,32 @@ def unpack(archive, name, prefix):
         shutil.rmtree(new, ignore_errors=True)
 
 
-def install(prefix, cache, url=URL, size=SIZE, sha=SHA256, name=NAME, unpacked=UNPACKED):
+def in_place(prefix):
+    return os.path.isfile(os.path.join(prefix, "drive_c", "windows", "mono", "mono-2.0", "bin", "libmono-2.0-arm64.dll"))
+
+
+def get(prefix, cache, url=URL, size=SIZE, sha=SHA256, name=NAME, unpacked=UNPACKED):
     os.makedirs(cache, exist_ok=True)
+    lock = os.open(cache, os.O_RDONLY)  # (held to the end of the program or of this function)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not in_place(prefix):
+            os.makedirs(cache, exist_ok=True)  # (the one before may have used and removed it)
+            download(cache, url, size, sha, name, unpacked)
+    finally:
+        os.close(lock)
+
+
+def download(cache, url, size, sha, name, unpacked):
     if shutil.disk_usage(cache).free < size + unpacked:
         raise Failed("There is not enough free space: .NET support needs about %d MB." % ((size + unpacked) // 1000000))
-    archive = os.path.join(cache, name + ".tar.xz")
     say(0, "Downloading")
-    fetch(url, archive, size, sha)
+    fetch(url, os.path.join(cache, name + ".tar.xz"), size, sha)
+
+
+def put(prefix, cache, name=NAME):
     say(70, "Unpacking")
-    unpack(archive, name, prefix)
+    unpack(os.path.join(cache, name + ".tar.xz"), name, prefix)
     shutil.rmtree(cache, ignore_errors=True)
 
 
@@ -209,17 +260,59 @@ def selftest():
         lib = "m/bin/libmono-2.0-arm64.dll"
         tar(src, [("m", tarfile.DIRTYPE), ("m/bin", tarfile.DIRTYPE), (lib, tarfile.REGTYPE), ("m/bin/l.dll", tarfile.SYMTYPE)],
             "../bin/libmono-2.0-arm64.dll")
-        good = dict(url="file://" + src, size=os.path.getsize(src), sha=sha_of(src), name="m", unpacked=0)
+        body = open(src, "rb").read()
+        seen = []
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            """/ok answers ranges, /whole ignores them, /cut stops in the middle, /page is another page."""
+            def do_GET(self):
+                at = int((self.headers.get("Range") or "bytes=0-")[6:-1])
+                seen.append((self.path, at))
+                at = 0 if self.path in ("/whole", "/page") else at
+                data = b"<html>sign in</html>" if self.path == "/page" else body[at:]
+                self.send_response(206 if at else 200)
+                if at:
+                    self.send_header("Content-Range", "bytes %d-%d/%d" % (at, len(body) - 1, len(body)))
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data[:len(data) // 2] if self.path == "/cut" else data)
+
+            def log_message(self, *a):
+                pass
+
+        os.environ["no_proxy"] = "*"
+        web = http.server.HTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % web.server_port
+
+        def install(prefix, cache, **kw):
+            get(prefix, cache, **kw)
+            put(prefix, cache, kw["name"])
+
+        good = dict(url=base + "/ok", size=os.path.getsize(src), sha=sha_of(src), name="m", unpacked=0)
         eq("a wrong checksum", error_of(install, d + "/p", cache, **dict(good, sha="0" * 64)), "The download did not match Kestrel's list.")
         eq("nothing left of it", (os.listdir(win), os.listdir(cache)), ([], []))
-        eq("a short file", error_of(install, d + "/p", cache, **dict(good, size=good["size"] + 1)),
-           "The download stopped. Check the internet connection.")
+        eq("another page", error_of(install, d + "/p", cache, **dict(good, url=base + "/page")), STOPPED)
+        eq("another page is not kept", os.listdir(cache), [])
+        eq("no server", error_of(install, d + "/p", cache, **dict(good, url="http://127.0.0.1:1/")), STOPPED)
+        eq("cut off", error_of(install, d + "/p", cache, **dict(good, url=base + "/cut")), STOPPED)
         eq("the part is kept", os.listdir(cache), ["m.tar.xz.part"])
+        part = os.path.join(cache, "m.tar.xz.part")
+        eq("resumed", (error_of(get, d + "/p", cache, **good), seen[-1]), (None, ("/ok", len(body) // 2)))
+        os.unlink(os.path.join(cache, "m.tar.xz"))
+        with open(part, "wb") as o:
+            o.write(b"xx")
+        eq("a server without ranges", error_of(get, d + "/p", cache, **dict(good, url=base + "/whole")), None)
+        os.unlink(os.path.join(cache, "m.tar.xz"))
+        os.mkdir(os.path.join(win, "mono.new.killed"))
         eq("no space", error_of(install, d + "/p", cache, **dict(good, unpacked=1 << 62))[:32], "There is not enough free space: ")
         eq("installed", error_of(install, d + "/p", cache, **good), None)
         eq("a link inside the folder", os.path.isfile(mono + "/bin/l.dll"), True)
         eq("in place, nothing else", (os.listdir(win), os.path.isfile(mono + "/bin/libmono-2.0-arm64.dll"), os.path.exists(cache)),
            (["mono"], True, False))
+        n = len(seen)
+        eq("there already: nothing is downloaded", (error_of(get, d + "/p", cache, **good), len(seen)), (None, n))
+        eq("a path in another case", (on_disk(win.replace("drive_c", "DRIVE_C")), on_disk(d + "/none")), (win, d + "/none"))
         for what, bad in (("a link out of the folder", [(lib, tarfile.REGTYPE), ("m/x", tarfile.SYMTYPE)]), ("..", [("m/../../x", tarfile.REGTYPE)]),
                           ("another folder", [("n/x", tarfile.REGTYPE)]), ("no runtime", [("m/x", tarfile.REGTYPE)])):
             tar(src, bad)
@@ -241,9 +334,9 @@ def main(argv):
         print(VERSION)
     elif len(argv) == 2 and argv[0] == "check":
         return 0 if is_dotnet(argv[1]) else 1
-    elif len(argv) == 3 and argv[0] == "unpack":
+    elif len(argv) == 3 and argv[0] in ("fetch", "unpack"):
         try:
-            install(argv[1], argv[2])
+            (get if argv[0] == "fetch" else put)(argv[1], argv[2])
         except Failed as e:
             print(e, file=sys.stderr)
             return 1
@@ -251,7 +344,7 @@ def main(argv):
             print("The files could not be written: %s." % (e.strerror or e), file=sys.stderr)
             return 1
     else:
-        print("usage: kestrel-wine-dotnet check FILE | unpack PREFIX CACHE | version | --selftest", file=sys.stderr)
+        print("usage: kestrel-wine-dotnet check FILE | fetch PREFIX CACHE | unpack PREFIX CACHE | version | --selftest", file=sys.stderr)
         return 2
     return 0
 

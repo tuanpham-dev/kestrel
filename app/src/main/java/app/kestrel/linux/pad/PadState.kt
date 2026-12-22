@@ -67,7 +67,8 @@ class RumbleReader {
 
     /** One 24-byte event the program (or Burrow for it) wrote; what the motors are to do now, or null for no change. */
     fun event(sec: Long, type: Int, code: Int, value: Int): Rumble? = when (type) {
-        EFFECT -> {
+        // (a program can write anything: only the ids Burrow gives are kept)
+        EFFECT -> if (code >= MAX_EFFECTS) null else {
             // length 0 is until stopped; the end of the connection stops it too
             val ms = if (sec <= 0) MAX_MS else minOf(sec, MAX_MS)
             val r = Rumble(value ushr 16, value and 0xffff, ms)
@@ -94,6 +95,8 @@ class RumbleReader {
     companion object {
         /** pad.c's PAD_EFFECT and PAD_FORGET, and evdev's EV_FF. */
         const val EFFECT = 0xff01; const val FORGET = 0xff02; const val PLAY = 0x15
+        /** pad.c's PAD_EFFECTS. */
+        const val MAX_EFFECTS = 16
         const val MAX_MS = 60_000L
     }
 }
