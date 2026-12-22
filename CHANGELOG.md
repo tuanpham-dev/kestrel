@@ -3,6 +3,14 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
+## 0.3.0-beta2 — 2026-12-22
+
+A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta1 with the fix of 0.2.4.
+
+### Fixed
+- **Slow mouse with "Keep pointer in Linux".** The pointer of an external mouse now moves at Android's own speed,
+  with the same pointer speed setting and acceleration. Fast movements were up to three times slower before.
+
 ## 0.3.0-beta1 — 2026-12-14
 
 A beta from the `venus-beta` branch, on GitHub only. Adreno devices behave as in 0.2.3.
@@ -21,6 +29,12 @@ A beta from the `venus-beta` branch, on GitHub only. Adreno devices behave as in
 ### Known limits
 - Frames are copied once on their way to the screen; a faster direct route is not enabled yet.
 - A Linux program asking for more GPU memory than Kestrel's limit waits instead of getting an error.
+
+## 0.2.4 — 2026-12-22
+
+### Fixed
+- **Slow mouse with "Keep pointer in Linux".** The pointer of an external mouse now moves at Android's own speed,
+  with the same pointer speed setting and acceleration. Fast movements were up to three times slower before.
 
 ## 0.2.3 — 2026-12-14
 
