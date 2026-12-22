@@ -208,6 +208,7 @@ class PcKeyboard(
                 releaseHeld()
                 all -= this@PcKeyboard
                 PadRepo.removeListener(padListener)
+                PadRepo.hold(this@PcKeyboard, false)
                 ImeBridge.pcOpenChanged(root, false)
             }
         })
@@ -354,6 +355,7 @@ class PcKeyboard(
         }
         pad.editing = want
         refreshStrip()
+        PadRepo.hold(this, editing || covered())
         apply()
     }
 
@@ -382,6 +384,8 @@ class PcKeyboard(
      *, so only the card can be reached.
      */
     private fun coverChanged() {
+        // a layout must not change under an open card or while it is edited because another app came to the front
+        PadRepo.hold(this, editing || cards.isOpen || edit.isOpen)
         val v = if (covered()) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         pad.importantForAccessibility = v
         box.importantForAccessibility = v
@@ -537,6 +541,7 @@ class PcKeyboard(
 
     private fun openLayoutList() {
         val all = PadRepo.layouts
+        layoutActions.app() // starts the look-up of its name for the row menus
         cards.openList(all, PadRepo.current.id, all.size < PadStore.MAX_LAYOUTS, editing && strip.resetHidden, layoutActions)
     }
 
@@ -566,6 +571,19 @@ class PcKeyboard(
             try { PadRepo.delete(id) } finally { ownDelete = false }
             history.clear(id)
             refreshStrip()
+            reopen()
+        }
+
+        override fun app(): Pair<String, String>? {
+            // the desktop itself (its panel, its icons) is no app
+            val f = app.kestrel.linux.Compositor.focusApp?.takeIf { it.appId.isNotEmpty() && !it.appId.startsWith("desktop:") } ?: return null
+            val sys = app.kestrel.linux.session.SessionService.stateSystem ?: app.kestrel.linux.session.Paths(activity).system
+            return f.appId to app.kestrel.linux.desktop.AppNames.short(activity, sys, f)
+        }
+
+        override fun ownLayout(id: String, on: Boolean) {
+            val (appId, name) = app() ?: return
+            PadRepo.assignApp(appId, name, if (on) id else null, this@PcKeyboard)
             reopen()
         }
 

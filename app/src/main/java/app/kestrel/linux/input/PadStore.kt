@@ -19,6 +19,8 @@ import java.util.Locale
 object PadStore {
     const val PREF = "pc_kbd_pads"
     const val PREF_BAK = "pc_kbd_pads_bak"
+    /** Which Linux app opens which layout: a line `<layout id>\t<app id>\t<the app's name>` each. */
+    const val PREF_APPS = "pc_kbd_pad_apps"
     const val MAX_LAYOUTS = 20
     const val NAME_MAX = 24
     private const val VERSION = "v2"

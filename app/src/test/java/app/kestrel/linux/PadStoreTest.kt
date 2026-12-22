@@ -436,4 +436,71 @@ class PadStoreTest {
         assertTrue(PadRepo.current.geom.isEmpty())
         assertFalse(hist.canUndo("l1"))
     }
+
+    // --- a layout per app
+
+    private fun threeLayouts() {
+        PadRepo.init(prefs); PadRepo.addListener(listener)
+        PadRepo.create("Racing", PadRepo.Start.CONTROLLER); PadRepo.create("Strategy", PadRepo.Start.BLANK)
+        heard.clear()
+    }
+    private fun byName(n: String) = PadRepo.layouts.first { it.name == n }.id
+
+    @Test fun `an app opens its own layout and the general one comes back`() {
+        threeLayouts()
+        val general = PadRepo.current.id
+        PadRepo.appFocused("race.exe")
+        PadRepo.assignApp("race.exe", "Race", byName("Racing"))
+        assertEquals(byName("Racing"), PadRepo.current.id)
+        PadRepo.appFocused("") // a window without a name
+        assertEquals(byName("Racing"), PadRepo.current.id)
+        PadRepo.appFocused("firefox"); assertEquals(general, PadRepo.current.id)
+        PadRepo.appFocused("race.exe"); assertEquals(byName("Racing"), PadRepo.current.id)
+        assertEquals(3, heard.count { it.second })
+        PadRepo.assignApp("race.exe", "Race", null); assertEquals(general, PadRepo.current.id)
+        assertNull(prefs.m[PadStore.PREF_APPS])
+    }
+
+    @Test fun `a pick in an app with its own layout lasts until the focus leaves it`() {
+        threeLayouts()
+        val general = PadRepo.current.id
+        PadRepo.appFocused("race.exe"); PadRepo.assignApp("race.exe", "Race", byName("Racing"))
+        PadRepo.use(byName("Strategy")); assertEquals(byName("Strategy"), PadRepo.current.id)
+        PadRepo.appFocused("race.exe"); assertEquals("the same app", byName("Strategy"), PadRepo.current.id)
+        PadRepo.appFocused("firefox"); assertEquals(general, PadRepo.current.id)
+        PadRepo.use(byName("Strategy")) // a general pick
+        PadRepo.appFocused("race.exe"); PadRepo.appFocused("gimp"); assertEquals(byName("Strategy"), PadRepo.current.id)
+    }
+
+    @Test fun `app layouts survive a restart and the general one is what is saved`() {
+        threeLayouts()
+        val general = PadRepo.current.id; val racing = byName("Racing")
+        PadRepo.assignApp("race.exe", "Race\tme", racing); PadRepo.appFocused("race.exe")
+        PadRepo.edit(racing, this) { it.copy(name = "Racing 2") }
+        PadRepo.clearForTest(); PadRepo.init(prefs)
+        assertEquals(general, PadRepo.current.id)
+        assertEquals("Race me", PadRepo.appsOf(racing).single().name)
+        PadRepo.appFocused("race.exe"); assertEquals(racing, PadRepo.current.id)
+        // the app was in front before the layouts were read
+        PadRepo.clearForTest(); PadRepo.appFocused("race.exe"); PadRepo.init(prefs); assertEquals(racing, PadRepo.current.id)
+    }
+
+    @Test fun `a deleted layout goes from its apps`() {
+        threeLayouts()
+        val general = PadRepo.current.id; val racing = byName("Racing")
+        PadRepo.assignApp("race.exe", "Race", racing); PadRepo.appFocused("race.exe")
+        assertTrue(PadRepo.delete(racing)); assertEquals(general, PadRepo.current.id)
+        assertNull(prefs.m[PadStore.PREF_APPS])
+        PadRepo.appFocused("x"); PadRepo.appFocused("race.exe"); assertEquals(general, PadRepo.current.id)
+    }
+
+    @Test fun `a switch waits while a window edits`() {
+        threeLayouts()
+        val general = PadRepo.current.id; val racing = byName("Racing")
+        PadRepo.assignApp("race.exe", "Race", racing)
+        PadRepo.hold(this, true); PadRepo.appFocused("race.exe"); assertEquals(general, PadRepo.current.id)
+        PadRepo.hold(this, false); assertEquals(racing, PadRepo.current.id)
+        PadRepo.hold(this, true); PadRepo.appFocused("x"); PadRepo.use(byName("Strategy")); PadRepo.hold(this, false)
+        assertEquals("a pick made meanwhile wins", byName("Strategy"), PadRepo.current.id)
+    }
 }

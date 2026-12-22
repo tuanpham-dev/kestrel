@@ -127,31 +127,8 @@ class QuickActions(private val host: Host, private val prefs: Store = Prefs(host
             TouchChoices.Choice.KESTREL -> "Kestrel's gestures"
             TouchChoices.Choice.PLAIN -> "Plain touch"
         }
-        // a short name: the launcher's, else the window title, else the app id (GIMP's title is a whole sentence)
-        val shortName = listOfNotNull(launcherName(focus.appId), focus.title).firstOrNull { it.isNotEmpty() && it.length <= 20 } ?: focus.appId
-        return shortName to hint
+        return AppNames.short(host.ctx, system(), focus) to hint
     }
-
-    /**
-     * The launcher's name of app [appId] from [launcherNames]; never scans the `.desktop` files on the calling (UI)
-     * thread: a first ask starts one background lookup and answers null until it is done (the panel's poll then sees the new name).
-     */
-    private fun launcherName(appId: String): String? {
-        val key = "${system()}/$appId"
-        launcherNames[key]?.let { return it.orElse(null) }
-        if (lookups.add(key)) {
-            val ctx = host.ctx
-            Thread {
-                val name = try { app.kestrel.linux.window.GuestApps(Paths(ctx)).forAppId(appId)?.name } catch (_: Throwable) { null }
-                launcherNames[key] = java.util.Optional.ofNullable(name)
-                lookups.remove(key)
-            }.apply { isDaemon = true }.start()
-        }
-        return null
-    }
-
-    private val launcherNames = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<String>>()
-    private val lookups = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** The choice alone, for the panel's small state line. */
     fun touchChoiceState(): String? {

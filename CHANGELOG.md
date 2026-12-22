@@ -14,6 +14,9 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
   shoulder buttons and triggers that games see as a real controller. Any control of a layout can be set to a controller
   button or stick.
 
+- **A game layout per app.** In the game layout list, a layout's menu has "Open with" the app in front. That app then always
+  brings its own layout, and the other apps keep the one picked last.
+
 ### Changed
 - In "New layout", the start "Gamepad defaults" is now called "Keys and mouse".
 

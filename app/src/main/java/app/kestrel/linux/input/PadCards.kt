@@ -454,6 +454,10 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         fun rename(id: String, name: String)
         /** Delete, after the question. */
         fun delete(id: String)
+        /** The Linux app in front (its id and what to call it), which can get a layout of its own; null: none is. */
+        fun app(): Pair<String, String>?
+        /** The app in front opens layout [id] from now on, or ([on] false) no longer does. */
+        fun ownLayout(id: String, on: Boolean)
         /** Reset all (offered here only when the Edit-mode strip had no room for it); the list is closed first. */
         fun resetAll()
     }
@@ -540,7 +544,9 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
                 typeface = if (cur) android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, 600, false) else medium
                 maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
             })
-            if (cur) texts.addView(caption("current", t.muted).apply { textSize = 12f }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(3) })
+            val apps = PadRepo.appsOf(l.id).joinToString(", ") { it.name }
+            val sub = listOfNotNull(if (cur) "current" else null, if (apps.isEmpty()) null else "opens with $apps").joinToString(", ")
+            if (sub.isNotEmpty()) texts.addView(caption(sub, t.muted).apply { textSize = 12f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(3) })
             r.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
             val more = ImageView(activity).apply {
                 setImageDrawable(dots(t.text2))
@@ -551,7 +557,7 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
             }
             more.setOnClickListener { if (which == "list") openMenu(i, more) }
             r.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(4) })
-            r.contentDescription = if (cur) "${l.name}, current" else l.name
+            r.contentDescription = if (sub.isEmpty()) l.name else "${l.name}, $sub"
             r.isSelected = cur
             r.isClickable = true; r.isFocusable = true
             r.setOnClickListener { if (which == "list") { close(notify = false); cb.use(l.id); onClosed() } }
@@ -620,6 +626,10 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
             rows[key] = v
             m.addView(v, LinearLayout.LayoutParams(-1, -2))
         }
+        a.cb.app()?.let { (id, name) ->
+            val own = PadRepo.appsOf(l.id).any { it.appId == id }
+            item("app", if (own) "Do not open with $name" else "Open with $name", null, false) { close(notify = false); a.cb.ownLayout(l.id, !own); if (!isOpen) onClosed() }
+        }
         item("dup", "Duplicate", if (a.canCreate) null else FULL_REASON, false) { close(notify = false); a.cb.duplicate(l.id); if (!isOpen) onClosed() }
         item("rename", "Rename", null, false) { openName("Rename", l.name, false) { n, _ -> a.cb.rename(l.id, n) } }
         item("delete", "Delete", if (a.layouts.size > 1) null else "The only layout cannot be deleted", true) { openConfirm(l) }
@@ -640,7 +650,7 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         val sh = menuShade ?: return
         menuShade = null; menuAt = null
         card.scrim?.let { it.removeView(sh); it.getChildAt(0)?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO }
-        rows.remove("dup"); rows.remove("rename"); rows.remove("delete")
+        rows.remove("app"); rows.remove("dup"); rows.remove("rename"); rows.remove("delete")
         if (which == "menu") which = "list"
     }
 

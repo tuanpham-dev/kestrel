@@ -535,6 +535,7 @@ object Compositor {
     /** Called from the compositor thread: keyboard focus moved to a window of this app (kind 0 Wayland, 1 X11). */
     @JvmStatic fun onFocusApp(appId: String?, title: String?, kind: Int) {
         focusApp = FocusApp(appId ?: "", title ?: "", kind == 1)
+        mainHandler.post { app.kestrel.linux.input.PadRepo.appFocused(appId ?: "") }
     }
 
     /** Called from the compositor thread. */

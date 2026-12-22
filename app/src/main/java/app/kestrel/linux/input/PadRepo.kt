@@ -33,6 +33,63 @@ object PadRepo {
     val layouts: List<PadDoc> get() = docs
     val current: PadDoc get() = docs.first { it.id == currentId }
 
+    /** A Linux app with a layout of its own; [name] is what the list calls it. The same app in another system has the same one. */
+    data class AppLayout(val appId: String, val name: String, val layoutId: String)
+
+    private var appLayouts: List<AppLayout> = emptyList()
+    /** The layout of the apps that have none of their own: the one the person picked last; this one is saved as current. */
+    private var generalId: String = ""
+    /** The app with the keyboard focus. */
+    private var app: String = ""
+    /** A window edits or shows a card: the app's layout waits until [hold] is off. */
+    private val holders = HashSet<Any>()
+    private var waiting = false
+
+    fun appsOf(layoutId: String): List<AppLayout> = appLayouts.filter { it.layoutId == layoutId }
+
+    private fun ofApp(): String? = appLayouts.firstOrNull { it.appId == app }?.layoutId
+
+    /**
+     * The keyboard focus went to [appId]: its own layout, or the general one, becomes current. Only a change of app does this, so
+     * another layout picked while an app is in front stays until the focus leaves it. An unnamed window changes nothing.
+     */
+    fun appFocused(appId: String) {
+        if (appId.isEmpty() || appId == app) return
+        app = appId
+        if (prefs == null) return
+        if (holders.isNotEmpty()) waiting = true else follow(null)
+    }
+
+    /** [who] is in the middle of something a switch would disturb ([on]), or done with it. */
+    fun hold(who: Any, on: Boolean) {
+        if (on) { holders += who; return }
+        if (holders.remove(who) && holders.isEmpty() && waiting) follow(null)
+    }
+
+    private fun follow(by: Any?) {
+        waiting = false
+        val to = ofApp() ?: generalId
+        if (to == currentId) return
+        currentId = to
+        notify(to, true, by)
+    }
+
+    /** App [appId] opens layout [layoutId] from now on; null: the general one again. */
+    fun assignApp(appId: String, name: String, layoutId: String?, by: Any? = null) {
+        if (appId.isEmpty() || layoutId != null && docs.none { it.id == layoutId }) return
+        fun clean(s: String) = s.map { if (it < ' ') ' ' else it }.joinToString("")
+        if (clean(appId) != appId) return
+        appLayouts = appLayouts.filter { it.appId != appId } + listOfNotNull(layoutId?.let { AppLayout(appId, clean(name).trim().ifEmpty { appId }, it) })
+        persistApps()
+        if (appId == app) follow(by)
+    }
+
+    private fun persistApps() {
+        val p = prefs ?: return
+        if (appLayouts.isEmpty()) p.remove(PadStore.PREF_APPS)
+        else p.put(PadStore.PREF_APPS, appLayouts.joinToString("\n") { "${it.layoutId}\t${it.appId}\t${it.name}" })
+    }
+
     /** Once per process; later calls do nothing. */
     fun init(p: SharedPreferences): Unit = init(adapt(p))
 
@@ -52,13 +109,19 @@ object PadRepo {
             currentId = l.current
         }
         seq = docs.maxOf { numberOf(it.id) }
+        generalId = currentId
+        appLayouts = (p.get(PadStore.PREF_APPS) ?: "").lines().mapNotNull { l ->
+            val f = l.split('\t')
+            if (f.size == 3 && f[1].isNotEmpty() && docs.any { it.id == f[0] }) AppLayout(f[1], f[2], f[0]) else null
+        }.distinctBy { it.appId }
+        currentId = ofApp() ?: generalId
     }
 
     /** For the debug receiver: forgets the saved layouts (and their backup) and starts again as on a first run. */
     fun resetForTest(p: SharedPreferences): Unit = resetForTest(adapt(p))
 
     internal fun resetForTest(p: Prefs) {
-        p.remove(PadStore.PREF); p.remove(PadStore.PREF_BAK)
+        p.remove(PadStore.PREF); p.remove(PadStore.PREF_BAK); p.remove(PadStore.PREF_APPS)
         prefs = null
         foreign = false
         init(p)
@@ -76,6 +139,7 @@ object PadRepo {
     /** Drops all state, listeners included: unit tests only. */
     internal fun clearForTest() {
         prefs = null; foreign = false; docs = emptyList(); currentId = ""; seq = 0; listeners.clear()
+        appLayouts = emptyList(); generalId = ""; app = ""; holders.clear(); waiting = false
     }
 
     private fun adapt(p: SharedPreferences) = object : Prefs {
@@ -98,7 +162,7 @@ object PadRepo {
             val old = p.get(PadStore.PREF)
             if (old != null && old.isNotBlank()) p.put(PadStore.PREF_BAK, old)
         }
-        p.put(PadStore.PREF, PadStore.save(docs, currentId))
+        p.put(PadStore.PREF, PadStore.save(docs, generalId.ifEmpty { currentId }))
     }
 
     private fun notify(docId: String?, currentChanged: Boolean, by: Any?) {
@@ -108,10 +172,13 @@ object PadRepo {
     fun addListener(l: Listener) { if (l !in listeners) listeners += l }
     fun removeListener(l: Listener) { listeners -= l }
 
+    /** Picked by the person: in an app with a layout of its own until the focus leaves it, anywhere else for good. */
     fun use(id: String, by: Any? = null) {
-        if (id == currentId || docs.none { it.id == id }) return
+        if (docs.none { it.id == id }) return
+        waiting = false
+        if (ofApp() == null && generalId != id) { generalId = id; persist() }
+        if (id == currentId) return
         currentId = id
-        persist()
         notify(id, true, by)
     }
 
@@ -169,7 +236,9 @@ object PadRepo {
         if (docs.size <= 1 || docs.none { it.id == id }) return false
         val was = id == currentId
         docs = docs.filter { it.id != id }
-        if (was) currentId = docs.first().id
+        if (generalId == id) generalId = docs.first().id
+        if (appLayouts.any { it.layoutId == id }) { appLayouts = appLayouts.filter { it.layoutId != id }; persistApps() }
+        if (was) currentId = ofApp() ?: generalId
         persist()
         notify(id, was, null)
         return true
