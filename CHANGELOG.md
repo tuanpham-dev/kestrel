@@ -3,6 +3,12 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
+## 0.2.4 — 2026-12-22
+
+### Fixed
+- **Slow mouse with "Keep pointer in Linux".** The pointer of an external mouse now moves at Android's own speed,
+  with the same pointer speed setting and acceleration. Fast movements were up to three times slower before.
+
 ## 0.2.3 — 2026-12-14
 
 ### Added
