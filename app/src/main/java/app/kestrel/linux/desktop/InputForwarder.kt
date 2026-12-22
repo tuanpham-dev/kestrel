@@ -179,9 +179,8 @@ class InputForwarder(private val root: Int) {
         }
         when (e.actionMasked) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
-                val speed = if (drawn) mouseSpeed() else 1f
-                for (h in 0 until e.historySize) moveBy(drawn, e.getHistoricalX(0, h), e.getHistoricalY(0, h), speed, e.getHistoricalEventTime(h))
-                moveBy(drawn, e.x, e.y, speed, t)
+                for (h in 0 until e.historySize) mouseBy(drawn, e.getHistoricalX(0, h), e.getHistoricalY(0, h), e.getHistoricalEventTime(h))
+                mouseBy(drawn, e.x, e.y, t)
             }
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
                 val btn = evdevButton(e.actionButton)
@@ -251,10 +250,25 @@ class InputForwarder(private val root: Int) {
     /** Ctrl and Alt were pressed and released alone. */
     var onCtrlAlt: (() -> Unit)? = null
 
-    private fun mouseSpeed(): Float {
-        val ctx = Compositor.context ?: return 1f
-        val step = try { android.provider.Settings.System.getInt(ctx.contentResolver, "pointer_speed", 0) } catch (_: Exception) { 0 }
-        return app.kestrel.linux.input.PointerKeep.mouseSpeed(step)
+    private val mouseGain = app.kestrel.linux.input.PointerKeep.MouseGain()
+    private var mouseStep = 0
+    private var mouseAccelerates = true
+
+    /** One sample of the captured mouse: the drawn pointer moves as fast as Android's own, a Linux lock gets the bare counts. */
+    private fun mouseBy(drawn: Boolean, dx: Float, dy: Float, time: Long) {
+        if (!drawn || (dx == 0f && dy == 0f)) { moveBy(drawn, dx, dy, 1f, time); return }
+        // Android's settings are read once per movement
+        if (mouseGain.starts(time)) {
+            mouseStep = androidSetting("pointer_speed", 0)
+            mouseAccelerates = androidSetting("mouse_pointer_acceleration_enabled", 1) != 0
+        }
+        moveBy(true, dx, dy, mouseGain.gain(dx, dy, time, mouseStep, android.os.Build.VERSION.SDK_INT, mouseAccelerates), time)
+    }
+
+    /** One of Android's system settings, or [default] when it is not set or not readable by apps. */
+    private fun androidSetting(key: String, default: Int): Int {
+        val ctx = Compositor.context ?: return default
+        return try { android.provider.Settings.System.getInt(ctx.contentResolver, key, default) } catch (_: Exception) { default }
     }
 
     /** One movement of the captured mouse or pad: relative for a Linux lock, else the drawn pointer moves and its position goes on. */
