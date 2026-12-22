@@ -15,17 +15,26 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
   button or stick.
 - **A game layout per app.** In the game layout list, a layout's menu has "Open with" the app in front. That app then always
   brings its own layout, and the other apps keep the one picked last.
-
+- **Ready-made game layouts.** A new layout can start as Shooter, Racing or Platform game.
+- **Game layouts as files.** "Save as a file" in a layout's menu saves it anywhere Android's file picker reaches, and
+  "New layout" has "From a file" to open one, for example from another device.
 - **Direct3D 12 in Windows programs**, with VKD3D-Proton.
 - **.NET Framework programs.** The first time one is opened, Kestrel offers to download Wine Mono (43 MB), a free
   replacement for Microsoft's .NET Framework. It can also be added in the settings of Windows apps.
 
+- **Uninstall for `.msi` programs** in the Windows apps window. It names the other programs that go with the package.
+
 ### Changed
+- "New layout" first shows a list of what to start from, then asks for the name.
 - In "New layout", the start "Gamepad defaults" is now called "Keys and mouse".
 
 ### Fixed
 - **Title bar wider than the window.** A game that draws at the screen's full resolution but asks for a smaller window
   (SuperTuxKart) had a title bar across the whole screen and opened in the corner.
+- **Missing title bars after DeX.** Windows of GTK programs (Thunar, Mousepad) opened in DeX or as app windows had no title
+  bar back on the desktop.
+- **Chromium's address bar** did not open the keyboard on a tap when it had the focus since the window opened.
+- **Fedora XFCE:** the top-left desktop icon was partly under the panel.
 
 ### Known limits
 - Controllers need normal mode: they do not work in root mode. Web browsers do not see them.

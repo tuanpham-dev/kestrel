@@ -574,6 +574,10 @@ class PcKeyboard(
             reopen()
         }
 
+        override fun saveFile(id: String) = PadFileActivity.save(activity, id)
+
+        override fun openFile() = PadFileActivity.open(activity)
+
         override fun app(): Pair<String, String>? {
             // the desktop itself (its panel, its icons) is no app
             val f = app.kestrel.linux.Compositor.focusApp?.takeIf { it.appId.isNotEmpty() && !it.appId.startsWith("desktop:") } ?: return null

@@ -15,8 +15,8 @@ object PadRepo {
         fun remove(key: String)
     }
 
-    /** Where a new layout starts: the Gamepad defaults, the Game controller, a copy of the current layout, or nothing. */
-    enum class Start { GAMEPAD, CONTROLLER, COPY, BLANK }
+    /** Where a new layout starts: the Gamepad defaults, the Game controller, a ready-made one, a copy of the current layout, or nothing. */
+    enum class Start { GAMEPAD, CONTROLLER, SHOOTER, RACING, PLATFORM, COPY, BLANK }
 
     /** Told after every change. [docId] is the changed layout (null: none in particular), [by] what asked for it (null: not an edit). */
     interface Listener {
@@ -186,6 +186,9 @@ object PadRepo {
 
     private const val COPY = " copy"
 
+    /** [name] with " copy" added; a long name gives way, so it still ends in it. */
+    fun copyName(name: String) = name.take(PadStore.NAME_MAX - COPY.length).trimEnd() + COPY
+
     private fun names(except: String? = null) = docs.filter { it.id != except }.map { it.name }
 
     /** A new layout at the end of the list (not made current), or null at [PadStore.MAX_LAYOUTS]. */
@@ -196,12 +199,23 @@ object PadRepo {
         val d = when (start) {
             Start.GAMEPAD -> PadDocs.gamepad(id, n)
             Start.CONTROLLER -> PadDocs.controller(id, n)
+            Start.SHOOTER -> PadDocs.readyMade(id, n, ReadyMade.SHOOTER)
+            Start.RACING -> PadDocs.readyMade(id, n, ReadyMade.RACING)
+            Start.PLATFORM -> PadDocs.readyMade(id, n, ReadyMade.PLATFORM)
             Start.COPY -> current.copy(id = id, name = n)
             Start.BLANK -> PadDocs.blank(id, n)
         }
+        return append(d, by)
+    }
+
+    /** [doc], read from a file, as a new layout with an id and a name of its own (not made current); null at the limit. */
+    fun addCopy(doc: PadDoc, by: Any? = null): PadDoc? =
+        if (docs.size >= PadStore.MAX_LAYOUTS) null else append(doc.copy(id = newId(), name = PadStore.uniqueName(doc.name, names())), by)
+
+    private fun append(d: PadDoc, by: Any?): PadDoc {
         docs = docs + d
         persist()
-        notify(id, false, by)
+        notify(d.id, false, by)
         return d
     }
 
@@ -209,8 +223,7 @@ object PadRepo {
     fun duplicate(id: String, by: Any? = null): PadDoc? {
         val src = docs.firstOrNull { it.id == id } ?: return null
         if (docs.size >= PadStore.MAX_LAYOUTS) return null
-        // the base name gives way, so a long name still ends in " copy"
-        val n = PadStore.uniqueName(src.name.take(PadStore.NAME_MAX - COPY.length).trimEnd() + COPY, names())
+        val n = PadStore.uniqueName(copyName(src.name), names())
         val d = src.copy(id = newId(), name = n)
         val at = docs.indexOfFirst { it.id == id } + 1
         docs = docs.take(at) + d + docs.drop(at)

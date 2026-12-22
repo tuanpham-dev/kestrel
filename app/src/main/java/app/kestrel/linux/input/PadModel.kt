@@ -56,7 +56,12 @@ data class PadDoc(
     val groups: List<PadGroup>,
     val geom: Map<String, Map<String, Geom>>,
     val nextId: Int,
+    /** The ready-made layout it was made from (Reset all goes back to it); null for the Gamepad's and the Game controller's defaults. */
+    val made: ReadyMade? = null,
 )
+
+/** The layouts for a kind of game, played with keys and the mouse. */
+enum class ReadyMade { SHOOTER, RACING, PLATFORM }
 
 /** Making and editing [PadDoc]s. Pure. */
 object PadDocs {
@@ -116,11 +121,44 @@ object PadDocs {
         })
     }
 
+    private const val C = 46; private const val E = 18; private const val G = 34; private const val N = 49; private const val R = 19
+    private const val V = 47; private const val X = 45; private const val Z = 44; private const val B = 48
+
+    /**
+     * A ready-made layout: some of the Gamepad's controls at their places, with the keys most games of the kind start with (the
+     * racing one's are SuperTuxKart's, the platform one's SuperTux's).
+     */
+    fun readyMade(id: String, name: String, made: ReadyMade): PadDoc {
+        fun key(c: Int, hold: Hold = Hold.HELD) = Assign(Action.Key(c), hold)
+        val arrows = mapOf(
+            "stick" to Assign(stickArrows = true),
+            "dpad_up" to key(PcLayouts.UP), "dpad_left" to key(PcLayouts.LEFT), "dpad_right" to key(PcLayouts.RIGHT), "dpad_down" to key(PcLayouts.DOWN),
+            "start" to key(PcLayouts.ESC),
+        )
+        val keys = when (made) {
+            // fire and aim under the right and left finger, Shift stays on (run) until it is tapped again
+            ReadyMade.SHOOTER -> GamePadStore.DEFAULTS - "combo" + mapOf(
+                "l1" to key(PcLayouts.SHIFT, Hold.TOGGLE), "l2" to Assign(Action.Mouse(273)), "r1" to key(G),
+                "x" to key(E), "y" to key(R),
+            )
+            ReadyMade.RACING -> arrows + mapOf(
+                "a" to key(PcLayouts.UP), "b" to key(PcLayouts.DOWN), "x" to key(PcLayouts.SPACE), "y" to key(N),
+                "l1" to key(V), "r1" to key(B), "select" to key(PcLayouts.ENTER),
+            )
+            ReadyMade.PLATFORM -> arrows + mapOf(
+                "a" to key(PcLayouts.SPACE), "b" to key(PcLayouts.CTRL), "x" to key(X), "y" to key(Z),
+                "l1" to key(PcLayouts.SHIFT), "r1" to key(C), "select" to key(PcLayouts.ENTER),
+            )
+        }
+        val d = gamepad(id, name)
+        return d.copy(items = d.items.filter { it.id in keys }.map { it.copy(assign = keys.getValue(it.id)) }, made = made)
+    }
+
     /** [doc] sends to the virtual controller. */
     fun usesPad(doc: PadDoc) = doc.items.any { it.assign.usesPad }
 
-    // the defaults [doc] was made from: the Game controller's while any of its controls is a controller's
-    private fun defaultsOf(doc: PadDoc) = if (usesPad(doc)) controller(doc.id, doc.name) else gamepad(doc.id, doc.name)
+    // the defaults [doc] was made from: a ready-made one's, else the Game controller's while any of its controls is a controller's
+    private fun defaultsOf(doc: PadDoc) = if (doc.made != null) readyMade(doc.id, doc.name, doc.made) else if (usesPad(doc)) controller(doc.id, doc.name) else gamepad(doc.id, doc.name)
 
     fun blank(id: String, name: String): PadDoc = PadDoc(id, name, emptyList(), emptyList(), emptyMap(), 1)
 
@@ -236,7 +274,7 @@ object PadDocs {
         return reset.copy(geom = dropGeom(reset.geom, setOf(itemId)))
     }
 
-    /** The Gamepad (or Game controller) defaults again, keeping the layout's id and name. */
+    /** The defaults it was made from (the Gamepad's, the Game controller's or a ready-made one's) again, keeping the layout's id and name. */
     fun resetAll(doc: PadDoc): PadDoc = defaultsOf(doc)
 
     fun assigns(doc: PadDoc): Map<String, Assign> = doc.items.associate { it.id to it.assign }
