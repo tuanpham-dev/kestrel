@@ -745,6 +745,17 @@ EOF
     check "wine: KDE tool naming no scale uses the scale file" "2.50" "tsz '$T/sbin:$T/sbin-none' KDE '$T/kscreen-none.json'"
     printf '{"outputs":[{"enabled":true,"scale":9}]}' > "$T/kscreen-big.json"
     check "wine: KDE scale out of range uses the scale file" "2.50" "tsz '$T/sbin:$T/sbin-none' KDE '$T/kscreen-big.json'"
+    # KWin's own scale for X11 programs (kwinrc) comes first: KWin 6.8 names 1 for its screen at 175%
+    mkdir -p "$T/sbin-kw"
+    printf '#!/bin/sh\n[ "$*" = "--file kwinrc --group Xwayland --key Scale" ] && printf "%%s\\n" "$FAKE_KWIN_SCALE"\n' > "$T/sbin-kw/kreadconfig6"
+    chmod 755 "$T/sbin-kw/kreadconfig6"
+    echo '{"outputs":[{"enabled":true,"scale":1}]}' > "$T/kscreen-one.json"
+    check "wine: KDE from KWin's X11 scale" "1.75" "FAKE_KWIN_SCALE=1.75 tsz '$T/sbin-kw:$T/sbin:$T/sbin-none' KDE '$T/kscreen-one.json'"
+    check "wine: KDE at KWin's X11 scale 1" "1.00" "FAKE_KWIN_SCALE=1 tsz '$T/sbin-kw:$T/sbin:$T/sbin-none' KDE '$T/kscreen.json'"
+    for bad in "" 0 junk; do
+        check "wine: KDE with KWin's scale '$bad' uses kscreen-doctor" "1.75" "FAKE_KWIN_SCALE='$bad' tsz '$T/sbin-kw:$T/sbin:$T/sbin-none' KDE '$T/kscreen.json'"
+    done
+    check "wine: KDE with neither uses the scale file" "2.50" "FAKE_KWIN_SCALE= tsz '$T/sbin-kw:$T/sbin-none' KDE '$T/kscreen.json'"
     rm -f "$T/scale"
     check "wine: KDE without the tool or the scale file gives 1" "1.00" "tsz '$T/sbin-none' KDE '$T/kscreen.json'"
     check "wine: GNOME tool failing without the scale file gives 1" "1.00" "tsz '$T/sbin:$T/sbin-none' GNOME '$T/gnome.txt' 1"

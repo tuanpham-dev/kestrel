@@ -39,6 +39,7 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
 - **Recording a keyboard shortcut.** In XFCE's keyboard settings, pressing a shortcut that was already in use ran its
   command instead of recording it.
 - **Touch shell:** letters and icons on the home screen could miss small pieces on Snapdragon devices.
+- **Windows programs too small in newer KDE Plasma** (seen on Fedora). They follow Kestrel's display scale again.
 - **App windows (DeX):** a program that asked for its window to come forward could bring another program's window instead.
 
 ### Known limits

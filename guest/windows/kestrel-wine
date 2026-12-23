@@ -588,9 +588,10 @@ dotnet_offer() { # [NAME]
 }
 
 # --- the size of Windows programs (DPI)
-# the scale the size setting asks for: a fixed size, else the desktop's (KDE: kscreen-doctor, GNOME: Mutter; XFCE and the
-# others, and KDE or GNOME when their tool is missing, fails or names no scale: the first line of Kestrel's /run/kestrel/scale),
-# else 1
+# the scale the size setting asks for: a fixed size, else the desktop's (KDE: the scale KWin gives X11 programs, which it
+# keeps in kwinrc, else kscreen-doctor's; GNOME: Mutter; XFCE and the others, and KDE or GNOME when their tools are missing,
+# fail or name no scale: the first line of Kestrel's /run/kestrel/scale), else 1. KWin 6.8 in Kestrel's window takes the
+# window's scale by itself and names 1 for its screen (kscreen-doctor), whatever it draws with
 wanted_scale() {
     ws_size=$(awk '$1 == "size" { v = $2 } END { print v }' "$CONF/settings" 2>/dev/null)
     case $ws_size in
@@ -598,7 +599,8 @@ wanted_scale() {
     esac
     ws_v=
     case ${XDG_CURRENT_DESKTOP:-} in
-        *KDE*) ! command -v kscreen-doctor >/dev/null 2>&1 || ws_v=$(scale_ok "$(kscreen-doctor -j 2>/dev/null | scale_kde)") ;;
+        *KDE*) ! command -v kreadconfig6 >/dev/null 2>&1 || ws_v=$(scale_ok "$(kreadconfig6 --file kwinrc --group Xwayland --key Scale 2>/dev/null)")
+            [ -n "$ws_v" ] || ! command -v kscreen-doctor >/dev/null 2>&1 || ws_v=$(scale_ok "$(kscreen-doctor -j 2>/dev/null | scale_kde)") ;;
         *GNOME*) ! command -v gdbus >/dev/null 2>&1 || ws_v=$(scale_ok "$(gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
                 --object-path /org/gnome/Mutter/DisplayConfig \
                 --method org.gnome.Mutter.DisplayConfig.GetCurrentState 2>/dev/null | scale_gnome)") ;;
