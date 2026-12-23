@@ -43,8 +43,8 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
 
 ### Known limits
 - Web browsers do not see controllers.
-- Windows programs see controllers after Windows apps is updated in Install apps (11.16-k24 or newer). Direct3D 12 and
-  .NET support need 11.16-k25.
+- Windows programs see controllers after Windows apps is updated in Install apps (11.16-k24 or newer). Direct3D 12,
+  .NET support and Uninstall for `.msi` programs need 11.16-k25.
 
 ## 0.3.0-beta2 — 2026-12-22
 
