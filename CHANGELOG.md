@@ -42,6 +42,8 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
 - **Windows programs too small in newer KDE Plasma** (seen on Fedora). They follow Kestrel's display scale again.
 - **Controllers in Firefox.** Firefox did not find a connected controller (without root), since Android does not let
   apps list the folder it searches first. Connect the controller before opening the page that uses it.
+- **.NET programs with a status bar** (KeePass, for one) stopped with "Unhandled exception": Kestrel's Windows theme
+  now has the parts Wine Mono paints them with. Comes with a new Windows apps download.
 - **Controllers in Chromium.** Each controller is now also a joystick device (`/dev/input/js0`), the only kind Chromium
   reads. In root mode too, also on kernels without the joystick driver.
 - **Slow games with V-Sync.** Android lowered the screen to 60 Hz under a game, which then lost much of its speed. While
