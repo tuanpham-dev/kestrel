@@ -1,7 +1,7 @@
 # Sources the Windows apps bundle is built from (windows/build.sh), each pinned by commit or sha256, and
 # Kestrel's revision of the bundle. Bump KESTREL_REVISION when patches, options or helpers change without a new
 # Wine release; the bundle's version is $WINE_VERSION-k$KESTREL_REVISION.
-KESTREL_REVISION=25
+KESTREL_REVISION=26
 
 # Wine: the WineHQ release tarball. The tag's commit is recorded to tell which source the tarball is.
 WINE_VERSION=11.16

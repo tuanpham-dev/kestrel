@@ -3,7 +3,7 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
-## 0.3.0-beta3 — unreleased
+## 0.3.0-beta3 — 2026-12-30
 
 A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game controllers.
 
@@ -56,9 +56,10 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
 - **App windows (DeX):** a program that asked for its window to come forward could bring another program's window instead.
 
 ### Known limits
-- Web browsers do not see controllers.
-- Windows programs see controllers after Windows apps is updated in Install apps (11.16-k24 or newer). Direct3D 12,
-  .NET support and Uninstall for `.msi` programs need 11.16-k25.
+- Windows programs see controllers, and the Windows fixes above arrive, after Windows apps is updated in Install apps
+  (11.16-k26).
+- The installer of Microsoft's newer .NET (6 and later) stops at "Processing". Programs made for .NET Framework work.
+- ILSpy 8 and other WPF programs on newer .NET sometimes end while starting.
 
 ## 0.3.0-beta2 — 2026-12-22
 

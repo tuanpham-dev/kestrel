@@ -1,9 +1,9 @@
 # The Windows apps bundle the catalog entry guest/tools/share/apps/windows-apps.app names (its bundle-* values must equal
 # these; tools/catalog.sh build refuses a catalog whose values differ). tools/publish-windows.sh uploads this file to the
 # `windows` release, where every version's file stays.
-WINDOWS_BUNDLE=kestrel-windows_11.16-k24_arm64.tar.zst
-WINDOWS_BUNDLE_VERSION=11.16-k24
-WINDOWS_BUNDLE_SHA256=b8fffd7a16a044d30781b4985f6ac0be0ef008606002c5a4dbbbfa6ad128c0b6
-WINDOWS_BUNDLE_SIZE=90116157
-WINDOWS_BUNDLE_UNPACKED=884726362
+WINDOWS_BUNDLE=kestrel-windows_11.16-k26_arm64.tar.zst
+WINDOWS_BUNDLE_VERSION=11.16-k26
+WINDOWS_BUNDLE_SHA256=107467986f0628585af913ac3d39c603d17e575b34334c14def209a260878cfc
+WINDOWS_BUNDLE_SIZE=95858671
+WINDOWS_BUNDLE_UNPACKED=904595903
 WINDOWS_BUNDLE_URL=https://github.com/tuanpham-dev/kestrel-images/releases/download/windows
