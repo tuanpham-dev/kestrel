@@ -196,6 +196,8 @@ struct Surf {
     rate: i32,
     /// Shows decoded video (BT.709 YUV): its buffers' data space is set.
     video: bool,
+    /// How quickly its new buffers come: a game asks for the full rate.
+    pace: crate::pace::Pace,
 }
 
 /// A compositor-drawn bar (a window's server-side title bar) on its own layer.
@@ -364,7 +366,7 @@ impl AndroidBackend {
         let s = self.surfaces.entry(id.clone()).or_insert_with(|| {
             let name = CString::new(format!("kestrel-{}", id.protocol_id())).unwrap();
             let sc = unsafe { sys::ASurfaceControl_create(parent, name.as_ptr()) };
-            Surf { sc, root, wl: wl.clone(), shown: None, ring: (0..RING).map(|_| None).collect(), hidden: false, props: None, rate: 0, video: false }
+            Surf { sc, root, wl: wl.clone(), shown: None, ring: (0..RING).map(|_| None).collect(), hidden: false, props: None, rate: 0, video: false, pace: Default::default() }
         });
         if s.root != root {
             unsafe { sys::ASurfaceTransaction_reparent(t, s.sc, parent) };
@@ -873,11 +875,13 @@ impl Backend for AndroidBackend {
                 if old.map(|o| o.2) != Some(layer.opaque) {
                     sys::ASurfaceTransaction_setBufferTransparency(t, sc, if layer.opaque { sys::TRANSPARENCY_OPAQUE } else { sys::TRANSPARENCY_TRANSLUCENT });
                 }
-                // video shown directly asks for the panel's full rate (a multiple of any video's);
-                // other layers ask nothing, so SurfaceFlinger paces the panel by how often they
-                // change and lets it idle down (a vote on every layer kept a blinking cursor at
-                // the full rate)
-                let want = if s.video { self.refresh } else { 0 };
+                // video shown directly and a surface redrawing quickly (a game) ask for the panel's
+                // full rate: left to itself Android lowers it to 60 Hz under a game drawing fewer
+                // frames, which then gets only half through. Other layers ask nothing, so
+                // SurfaceFlinger paces the panel by how often they change and lets it idle down
+                // (a vote on every layer kept a blinking cursor at the full rate)
+                let quick = layer.new_buffer && s.pace.buffer(std::time::Instant::now());
+                let want = if s.video || quick { self.refresh } else { 0 };
                 if layer.new_buffer && s.rate != want {
                     s.rate = want;
                     sys::ASurfaceTransaction_setFrameRate(t, sc, want as f32 / 1000.0, sys::FRAME_RATE_COMPATIBILITY_DEFAULT);

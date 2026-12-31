@@ -14,6 +14,7 @@ pub mod desktop_mode;
 pub mod dmabuf_cpu;
 pub mod ime;
 pub mod nested;
+pub mod pace;
 pub mod foreign_toplevel;
 pub mod gesture;
 pub mod input;
