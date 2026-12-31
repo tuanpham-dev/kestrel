@@ -5,18 +5,9 @@ All notable changes to Kestrel are listed here, newest first. Releases and their
 
 ## 0.3.0 — 2026-12-30
 
-The 0.3.0 betas become the regular release. Compared with 0.2.4:
-
-- **Game controllers**, Bluetooth, USB or on screen, in Linux games, Windows programs and web browsers.
-- **Windows apps:** Direct3D 12, .NET Framework programs, and Uninstall for `.msi` programs.
-- **GPU on Mali, Xclipse and PowerVR** (experimental, not yet tested on those chips).
-- A game layout per app, ready-made game layouts, and layouts as files.
-
-The full lists are in the three beta entries below, with their known limits.
-
-## 0.3.0-beta3 — 2026-12-30
-
-A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game controllers.
+The 0.3.0 betas become the regular release, with game controllers. Compared with 0.2.4, this also brings the GPU support
+for Mali, Xclipse and PowerVR devices of [0.3.0-beta1](#030-beta1--2026-12-14) (experimental, not yet tested on those
+chips; its known limits are listed there).
 
 ### Added
 - **Game controllers.** A Bluetooth or USB controller connected to Android works in Linux games, Flatpak games and
@@ -33,7 +24,6 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
 - **Direct3D 12 in Windows programs**, with VKD3D-Proton.
 - **.NET Framework programs.** The first time one is opened, Kestrel offers to download Wine Mono (43 MB), a free
   replacement for Microsoft's .NET Framework. It can also be added in the settings of Windows apps.
-
 - **Uninstall for `.msi` programs** in the Windows apps window. It names the other programs that go with the package.
 
 ### Changed
