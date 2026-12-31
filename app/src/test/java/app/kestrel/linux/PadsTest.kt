@@ -78,6 +78,21 @@ class PadsTest {
         assertEquals(PadCode.SELECT, PadMap.button(KeyEvent.KEYCODE_BACK)); assertEquals(0, PadMap.button(KeyEvent.KEYCODE_VOLUME_UP))
     }
 
+    @Test fun `the joystick device numbers buttons and axes as joydev does`() {
+        fun read(b: ByteArray) = le(b).let { x -> (0 until b.size / 8).map { listOf(x.getShort(it * 8 + 4).toInt(), x.get(it * 8 + 6).toInt() and 0xff, x.get(it * 8 + 7).toInt()) } }
+        val events = listOf(PadEvent(1, PadCode.X, 1), PadEvent(3, PadCode.ABS_RZ, 255), PadEvent(3, PadCode.HAT_Y, -1), PadEvent(3, PadCode.ABS_X, -32768))
+        assertEquals(listOf(listOf(1, 1, 2), listOf(32767, 2, 5), listOf(-32767, 2, 7), listOf(-32767, 2, 0)), read(PadFormat.jsFrame(events, 5)))
+        assertEquals(5, le(PadFormat.jsFrame(events, 5)).getInt(0))
+        val info = le(PadFormat.info(0))
+        PadFormat.update(info, PadEvent(1, PadCode.B, 1))
+        val init = read(PadFormat.jsInit(info, 0))
+        assertEquals(19, init.size)
+        assertEquals("pressed now", listOf(1, 0x81, 1), init[1])
+        assertEquals("released", listOf(0, 0x81, 0), init[0])
+        assertEquals("a trigger at rest", listOf(-32767, 0x82, 2), init[11 + 2])
+        assertEquals("MAJOR=13\nMINOR=1\nDEVNAME=input/js1\n", PadFormat.files(1).getValue("devs/input1/js1/uevent"))
+    }
+
     @Test fun `vibration plays, changes and stops`() {
         val r = RumbleReader()
         val v = (0x8000 shl 16) or 0x4000

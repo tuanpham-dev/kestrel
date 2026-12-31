@@ -154,6 +154,35 @@ object PadFormat {
         return b.array()
     }
 
+    private fun jsEvent(b: ByteBuffer, time: Long, value: Int, type: Int, number: Int) {
+        b.putInt(time.toInt()).putShort(value.toShort()).put(type.toByte()).put(number.toByte())
+    }
+
+    /** An axis as the joystick device gives it, -32767..32767: a trigger's rest is the low end. */
+    private fun jsValue(code: Int, v: Int) = when (code) {
+        PadCode.ABS_Z, PadCode.ABS_RZ -> v * 65534 / PadState.TRIGGER_MAX - 32767
+        PadCode.HAT_X, PadCode.HAT_Y -> v * 32767
+        else -> v.coerceIn(-32767, 32767)
+    }
+
+    /** `struct js_event`s of [events], for /dev/input/js<n>: buttons and axes are numbered in the order of their codes, as the kernel's joydev does. */
+    fun jsFrame(events: List<PadEvent>, ms: Long): ByteArray {
+        val b = buffer(events.size * 8)
+        for (e in events) {
+            if (e.type == 1) jsEvent(b, ms, e.value, 1, PadCode.BUTTONS.indexOf(e.code))
+            else jsEvent(b, ms, jsValue(e.code, e.value), 2, PadCode.AXES.indexOf(e.code))
+        }
+        return b.array()
+    }
+
+    /** What a joystick device sends first: every button and axis as it is now ([info]), marked JS_EVENT_INIT. */
+    fun jsInit(info: ByteBuffer, ms: Long): ByteArray {
+        val b = buffer((PadCode.BUTTONS.size + PadCode.AXES.size) * 8)
+        for ((i, k) in PadCode.BUTTONS.withIndex()) jsEvent(b, ms, info.get(KEYS_NOW + k / 8).toInt() ushr k % 8 and 1, 0x81, i)
+        for ((i, a) in PadCode.AXES.withIndex()) jsEvent(b, ms, jsValue(a, info.getInt(AXES + a * 24)), 0x82, i)
+        return b.array()
+    }
+
     /** A capability bitmap as sysfs prints it: 64-bit words in hex, the highest first. */
     fun bits(codes: List<Int>): String {
         val words = LongArray(codes.max() / 64 + 1)
@@ -177,7 +206,9 @@ object PadFormat {
             "$d/capabilities/ev" to "$ev\n", "$d/capabilities/key" to "$key\n", "$d/capabilities/abs" to "$abs\n",
             "$d/capabilities/rel" to "0\n", "$d/capabilities/ff" to "$ff\n",
             "$e/uevent" to "MAJOR=13\nMINOR=${64 + n}\nDEVNAME=input/event$n\n", "$e/dev" to "13:${64 + n}\n",
-            "udev/+input:input$n" to udev, "udev/c13:${64 + n}" to udev,
+            // the joystick device of the same controller (Chromium reads only that one)
+            "$d/js$n/uevent" to "MAJOR=13\nMINOR=$n\nDEVNAME=input/js$n\n", "$d/js$n/dev" to "13:$n\n",
+            "udev/+input:input$n" to udev, "udev/c13:${64 + n}" to udev, "udev/c13:$n" to udev,
         )
     }
 
@@ -187,6 +218,7 @@ object PadFormat {
         return linkedMapOf(
             "devs/input$n/subsystem" to "/sys/class/input", "devs/input$n/event$n/subsystem" to "/sys/class/input",
             "devs/input$n/event$n/device" to d, "class/input$n" to d, "class/event$n" to "$d/event$n",
+            "devs/input$n/js$n/subsystem" to "/sys/class/input", "devs/input$n/js$n/device" to d, "class/js$n" to "$d/js$n",
         )
     }
 }
