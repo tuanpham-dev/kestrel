@@ -46,6 +46,9 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
   now has the parts Wine Mono paints them with. Comes with a new Windows apps download.
 - **Windows .msi installers** opened small on high-resolution screens; they are now drawn at the screen's size. Comes with
   a new Windows apps download.
+- **A Windows installer that stops responding** no longer holds up every other Windows program at the next start.
+- **.NET programs with a WPF window** (ILSpy, for one) ended while drawing their first text: Windows' common font names
+  now lead to the Liberation fonts. Both come with a new Windows apps download.
 - **Controllers in Chromium.** Each controller is now also a joystick device (`/dev/input/js0`), the only kind Chromium
   reads. In root mode too, also on kernels without the joystick driver.
 - **Slow games with V-Sync.** Android lowered the screen to 60 Hz under a game, which then lost much of its speed. While

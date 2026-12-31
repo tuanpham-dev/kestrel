@@ -293,8 +293,20 @@ test_wine() {
     echo x > "$PFX/.kestrel-settings-rev"
     check "wine: a bad revision mark is behind" "2" "kfn settings_behind"
     echo 2 > "$PFX/.kestrel-settings-rev"
+    # an installer's RunOnce entry is taken out of the registry and started once; one that comes back unchanged is dropped
+    RO=$T/home/.local/share/kestrel/windows
+    cp "$RO/system.reg" "$T/system.reg.keep" 2>/dev/null || :
+    ro_line='"{ab}"="\"C:\\ProgramData\\x y.exe\" /burn.runonce"'
+    printf '%s\n' '[RunOnce]' "$ro_line" '"other"="C:\\\\a.exe"' > "$RO/system.reg"
+    check "wine: an installer's RunOnce entry is taken out" 'C:\ProgramData\x y.exe|0|1' \
+        "kfn runonce_take; { cat '$RO/.kestrel-runonce-pending'; grep -c burn.runonce '$RO/system.reg'; grep -c other '$RO/system.reg'; } | paste -s -d '|' -"
+    printf '%s\n' "$ro_line" >> "$RO/system.reg"
+    check "wine: a RunOnce entry that came back is dropped" '0|0' \
+        "kfn runonce_take; { wc -c < '$RO/.kestrel-runonce-pending' | tr -d ' '; grep -c burn.runonce '$RO/system.reg'; } | paste -s -d '|' -"
+    check "wine: no RunOnce entry, nothing kept" 'none' "kfn runonce_take; [ -e '$RO/.kestrel-runonce' ] || echo none"
+    rm -f "$RO/system.reg"; [ ! -f "$T/system.reg.keep" ] || mv "$T/system.reg.keep" "$RO/system.reg"
     # the real settings file: REGEDIT4 first, its revision second, TEMP and TMP as expandable strings of the user's folder
-    check "wine: settings file head" "REGEDIT4|; kestrel-settings 4" "head -n 2 '$GW/kestrel-settings.reg' | paste -s -d '|' -"
+    check "wine: settings file head" "REGEDIT4|; kestrel-settings 5" "head -n 2 '$GW/kestrel-settings.reg' | paste -s -d '|' -"
     check "wine: settings file temporary folder" '"TEMP" %USERPROFILE%\AppData\Local\Temp|"TMP" %USERPROFILE%\AppData\Local\Temp' \
         "python3 -I -c 'import sys
 for l in open(sys.argv[1]):

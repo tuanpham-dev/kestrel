@@ -510,9 +510,32 @@ folder_check() {
     if needs_update; then with_progress folder_update || return 1; fi
     settings_sync
 }
+# --- an installer's "continue at the next start" entry (RunOnce, "/burn.runonce": the installers made with WiX). Wine runs
+# those before anything else starts and waits for them, so one that hangs holds up every Windows program. With no Windows
+# program running, the launcher takes them out of the registry and starts them itself, beside the program, once: an entry
+# that comes back unchanged never finished and is dropped.
+runonce_take() {
+    ro_reg=$PFX/system.reg ro_tried=$PFX/.kestrel-runonce
+    [ -f "$ro_reg" ] && [ -z "$(wine_procs)" ] || return 0
+    ro_lines=$(grep ' /burn\.runonce"$' "$ro_reg") || { rm -f "$ro_tried" "$ro_tried-pending"; return 0; }
+    sed '/ \/burn\.runonce"$/d' "$ro_reg" | replace "$ro_reg" || return 0
+    printf '%s\n' "$ro_lines" | while IFS= read -r ro_l; do
+        grep -qxF -e "$ro_l" "$ro_tried" 2>/dev/null || printf '%s\n' "$ro_l"
+    done | sed -n 's/^"[^"]*"="\\"\(.*\)\\" \/burn\.runonce"$/\1/p' | sed 's/\\\\/\\/g' > "$ro_tried-pending"
+    printf '%s\n' "$ro_lines" > "$ro_tried"
+}
+runonce_resume() {
+    ro_p=$PFX/.kestrel-runonce-pending
+    [ -s "$ro_p" ] || return 0
+    while IFS= read -r ro_c; do
+        ( w "$ro_c" /burn.runonce < /dev/null > /dev/null 2>&1 & )
+    done < "$ro_p"
+    rm -f "$ro_p"
+}
 # with the lock held: the folder exists, matches the bundle and has Kestrel's settings
 folder_ready() {
     fr_n=0
+    runonce_take
     while :; do
         folder_check && return 0
         fr_n=$((fr_n + 1))
@@ -808,6 +831,7 @@ start_program() { # KEY WINPATH KIND (exe|msi) RUNHASH ARGFILE [ARGS...]
     ) &
     sp_pid=$!
     exec 8<&-
+    runonce_resume
     # Wine's menu builder writes visible entries while an installer runs: the watcher hides them (and writes Kestrel's)
     # within seconds, not only after the installer ends
     menu_watch
