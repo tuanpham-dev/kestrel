@@ -104,6 +104,15 @@ pub trait Backend {
     fn ready(&self) -> bool {
         true
     }
+    /// When to call [`Backend::drop_idle_rates`]: Some while a surface holds a frame rate request
+    /// that ends when it stops drawing.
+    fn rate_check_after(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// Withdraws the requests of surfaces that stopped; when to check again, None: none are left.
+    fn drop_idle_rates(&mut self) -> Option<std::time::Duration> {
+        None
+    }
     /// Asks for (or stops) vsync events; an idle display should not wake the compositor.
     fn want_vsync(&mut self, _want: bool) {}
     /// The cursor the host should show: a named shape (`cursor-shape` names, e.g. "default",

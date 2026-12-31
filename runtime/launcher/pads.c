@@ -44,6 +44,7 @@ struct pads_dev {
     size_t have;
     int resync;             // the app dropped events: the whole state follows the frame
     int js_minor;           // of js<n>, -1: none
+    int js_name;            // the number in that node's name
     int js_ui;              // the empty device whose sysfs entry stands for a FIFO js<n>, -1: none
     int js;                 // the FIFO's writing end while a program reads it, -1: none
 };
@@ -146,8 +147,6 @@ static void pads_js_opened(int n) {
 static void pads_js_open(int n) {
     struct pads_dev *d = &pads[n];
     char p[PATH_MAX], v[32], node[PATH_MAX], sys[32] = "";
-    snprintf(node, sizeof node, "%s/dev/input/js%d", pads_root, n);
-    unlink(node);
     snprintf(p, sizeof p, "/sys/devices/virtual/input/%s", d->sys);
     int major = 0, minor = -1, number = 0;
     DIR *dir = opendir(p);
@@ -160,7 +159,11 @@ static void pads_js_open(int n) {
     if (dir) closedir(dir);
     const char *udev = "I:1000000\nE:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_BUS=usb\nV:1\n";
     if (minor >= 0) {
+        // named as the kernel names it: that is the name udev gives a reader of the guest's /sys
+        snprintf(node, sizeof node, "%s/dev/input/js%d", pads_root, number);
+        unlink(node);
         if (mknod(node, S_IFCHR | 0666, makedev(13, minor))) { warn_(node); return; }
+        d->js_name = number;
     } else {
         struct pads_info in;
         if (pads_read_info(n, &in)) return;
@@ -179,6 +182,8 @@ static void pads_js_open(int n) {
         }
         if (!ev[0]) goto fail;
         minor = n;
+        snprintf(node, sizeof node, "%s/dev/input/js%d", pads_root, n);
+        unlink(node);
         const char *names[] = { "uevent", "dev" };
         for (int i = 0; i < 2; i++) {
             char from[PATH_MAX], to[PATH_MAX];
@@ -190,6 +195,7 @@ static void pads_js_open(int n) {
             if (mount(from, to, NULL, MS_BIND, NULL)) { warn_(to); goto fail; }
         }
         if (mkfifo(node, 0666)) { warn_(node); goto fail; }
+        d->js_name = n;
     }
     chmod(node, 0666);
     d->js_minor = minor;
@@ -204,7 +210,7 @@ fail:
 static void pads_js_close(int n) {
     struct pads_dev *d = &pads[n];
     if (d->js_minor >= 0) {
-        unlink(fmt("%s/dev/input/js%d", pads_root, n));
+        unlink(fmt("%s/dev/input/js%d", pads_root, d->js_name));
         unlink(fmt("%s/run/udev/data/c13:%d", pads_root, d->js_minor));
     }
     if (d->js >= 0) close(d->js);
@@ -371,7 +377,9 @@ static void pads_start(const char *rootfs, const char *dir) {
         for (int n = 0; n < PADS_MAX; n++) {
             if (pads[n].sock < 0) continue;
             if (p[2 + 2 * n].revents & POLLIN) pads_asked(&pads[n]);
-            if (p[1 + 2 * n].revents && pads_events(n)) pads_close(&pads[n]);
+            // (opened again at once: a controller back within the app's second keeps its socket's name,
+            // and no further change of the folder follows)
+            if (p[1 + 2 * n].revents && pads_events(n)) { pads_close(&pads[n]); pads_open(n); }
         }
         for (int n = 0; n < PADS_MAX; n++)
             if (pads[n].js >= 0 && pads[n].js == p[2 + 2 * PADS_MAX + n].fd && p[2 + 2 * PADS_MAX + n].revents) { close(pads[n].js); pads[n].js = -1; }

@@ -300,10 +300,15 @@ test_wine() {
     printf '%s\n' '[RunOnce]' "$ro_line" '"other"="C:\\\\a.exe"' > "$RO/system.reg"
     check "wine: an installer's RunOnce entry is taken out" 'C:\ProgramData\x y.exe|0|1' \
         "kfn runonce_take; { cat '$RO/.kestrel-runonce-pending'; grep -c burn.runonce '$RO/system.reg'; grep -c other '$RO/system.reg'; } | paste -s -d '|' -"
+    check "wine: a RunOnce entry taken but not started is kept" 'C:\ProgramData\x y.exe' \
+        "kfn runonce_take; cat '$RO/.kestrel-runonce-pending'"
+    rm -f "$RO/.kestrel-runonce-pending"
     printf '%s\n' "$ro_line" >> "$RO/system.reg"
     check "wine: a RunOnce entry that came back is dropped" '0|0' \
         "kfn runonce_take; { wc -c < '$RO/.kestrel-runonce-pending' | tr -d ' '; grep -c burn.runonce '$RO/system.reg'; } | paste -s -d '|' -"
     check "wine: no RunOnce entry, nothing kept" 'none' "kfn runonce_take; [ -e '$RO/.kestrel-runonce' ] || echo none"
+    printf '%s\n' '"cd"="\"C:\\b.exe\" /burn.clean.room /burn.runonce"' >> "$RO/system.reg"
+    check "wine: a RunOnce entry of another form stays in the registry" '1' "kfn runonce_take; grep -c clean.room '$RO/system.reg'"
     rm -f "$RO/system.reg"; [ ! -f "$T/system.reg.keep" ] || mv "$T/system.reg.keep" "$RO/system.reg"
     # the real settings file: REGEDIT4 first, its revision second, TEMP and TMP as expandable strings of the user's folder
     check "wine: settings file head" "REGEDIT4|; kestrel-settings 5" "head -n 2 '$GW/kestrel-settings.reg' | paste -s -d '|' -"

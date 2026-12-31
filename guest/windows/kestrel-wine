@@ -515,14 +515,28 @@ folder_check() {
 # program running, the launcher takes them out of the registry and starts them itself, beside the program, once: an entry
 # that comes back unchanged never finished and is dropped.
 runonce_take() {
-    ro_reg=$PFX/system.reg ro_tried=$PFX/.kestrel-runonce
+    ro_reg=$PFX/system.reg ro_tried=$PFX/.kestrel-runonce ro_p=$PFX/.kestrel-runonce-pending
     [ -f "$ro_reg" ] && [ -z "$(wine_procs)" ] || return 0
-    ro_lines=$(grep ' /burn\.runonce"$' "$ro_reg") || { rm -f "$ro_tried" "$ro_tried-pending"; return 0; }
-    sed '/ \/burn\.runonce"$/d' "$ro_reg" | replace "$ro_reg" || return 0
-    printf '%s\n' "$ro_lines" | while IFS= read -r ro_l; do
-        grep -qxF -e "$ro_l" "$ro_tried" 2>/dev/null || printf '%s\n' "$ro_l"
-    done | sed -n 's/^"[^"]*"="\\"\(.*\)\\" \/burn\.runonce"$/\1/p' | sed 's/\\\\/\\/g' > "$ro_tried-pending"
-    printf '%s\n' "$ro_lines" > "$ro_tried"
+    # one pattern for what is read and what is removed: only an entry that can be started again here
+    ro_pat='^"[^"]*"="\\"[^"]*\\" /burn\.runonce"$'
+    ro_lines=$(sed -n "\\#$ro_pat#p" "$ro_reg")
+    if [ -z "$ro_lines" ]; then
+        # (entries taken and not started yet stay for the next start)
+        [ -s "$ro_p" ] || rm -f "$ro_tried"
+        return 0
+    fi
+    # the registry file is replaced only by a whole copy without those lines
+    ro_t=$(mktemp "$ro_reg.XXXXXX") || return 0
+    if sed "\\#$ro_pat#d" "$ro_reg" > "$ro_t" &&
+        [ $(($(wc -l < "$ro_t") + $(printf '%s\n' "$ro_lines" | wc -l))) -eq "$(wc -l < "$ro_reg")" ] &&
+        printf '%s\n' "$ro_lines" | while IFS= read -r ro_l; do
+            grep -qxF -e "$ro_l" "$ro_tried" 2>/dev/null || printf '%s\n' "$ro_l"
+        done | sed -n 's/^"[^"]*"="\\"\(.*\)\\" \/burn\.runonce"$/\1/p' | sed 's/\\\\/\\/g' >> "$ro_p" &&
+        mv -f "$ro_t" "$ro_reg"; then
+        printf '%s\n' "$ro_lines" > "$ro_tried"
+    else
+        rm -f "$ro_t"
+    fi
 }
 runonce_resume() {
     ro_p=$PFX/.kestrel-runonce-pending

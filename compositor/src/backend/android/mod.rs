@@ -596,6 +596,26 @@ impl Backend for AndroidBackend {
         }
     }
 
+    fn rate_check_after(&self) -> Option<std::time::Duration> {
+        self.surfaces.values().any(|s| !s.video && s.rate != 0).then_some(crate::pace::PAUSE)
+    }
+
+    fn drop_idle_rates(&mut self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        let t = unsafe { sys::ASurfaceTransaction_create() };
+        for s in self.surfaces.values_mut() {
+            if !s.video && s.rate != 0 && s.pace.idle(now) {
+                s.rate = 0;
+                unsafe { sys::ASurfaceTransaction_setFrameRate(t, s.sc, 0.0, sys::FRAME_RATE_COMPATIBILITY_DEFAULT) };
+            }
+        }
+        unsafe {
+            sys::ASurfaceTransaction_apply(t);
+            sys::ASurfaceTransaction_delete(t);
+        }
+        self.rate_check_after()
+    }
+
     fn want_vsync(&mut self, want: bool) {
         self.clock.want(want);
     }

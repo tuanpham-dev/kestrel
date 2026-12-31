@@ -13,7 +13,7 @@ use std::{
 const FRAMES: usize = 20;
 const ENTER: Duration = Duration::from_secs(1);
 const STAY: Duration = Duration::from_secs(2);
-const PAUSE: Duration = Duration::from_millis(400);
+pub const PAUSE: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 pub struct Pace {
@@ -35,6 +35,16 @@ impl Pace {
         let limit = if self.quick { STAY } else { ENTER };
         self.quick = self.times.len() == FRAMES && now.duration_since(self.times[0]) <= limit;
         self.quick
+    }
+
+    /// Whether no buffer has come for [`PAUSE`] by `now`: then it all starts again.
+    pub fn idle(&mut self, now: Instant) -> bool {
+        let idle = self.times.back().is_none_or(|&last| now.duration_since(last) >= PAUSE);
+        if idle {
+            self.times.clear();
+            self.quick = false;
+        }
+        idle
     }
 }
 
@@ -73,6 +83,15 @@ mod tests {
         assert!(!feed(&mut p, &mut t, 1, 500));
         assert!(!feed(&mut p, &mut t, FRAMES - 2, 16));
         assert!(feed(&mut p, &mut t, 1, 16));
+    }
+
+    #[test]
+    fn a_surface_that_stops_is_idle() {
+        let (mut p, mut t) = (Pace::default(), Instant::now());
+        assert!(feed(&mut p, &mut t, FRAMES, 16));
+        assert!(!p.idle(t + Duration::from_millis(100)));
+        assert!(p.idle(t + PAUSE));
+        assert!(!feed(&mut p, &mut t, 1, 16));
     }
 
     #[test]

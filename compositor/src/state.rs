@@ -225,6 +225,8 @@ pub struct Kestrel {
     pub(crate) touch_choices: std::collections::HashMap<String, crate::gesture::Handling>,
     /// The event loop's handle, for the gesture timer; None where the clock is synthetic (tests).
     pub(crate) loop_handle: Option<smithay::reexports::calloop::LoopHandle<'static, Kestrel>>,
+    /// A timer for [`Kestrel::watch_idle_rates`] is running.
+    rate_timer: bool,
     /// A pointer constraint went away: [`Kestrel::update_constraint`] runs after this dispatch.
     pub(crate) constraint_recheck: bool,
     /// CLOCK_MONOTONIC in ms, the clock of the events' times.
@@ -401,6 +403,7 @@ impl Kestrel {
             gestures: crate::gesture::Recognizer::new(),
             touch_choices: Default::default(),
             loop_handle: None,
+            rate_timer: false,
             constraint_recheck: false,
             clock: Box::new(monotonic_ms),
             gesture_timer: None,
@@ -536,6 +539,24 @@ impl Kestrel {
     /// notification is lost), a closed app window is about to be opened again, or a tapped field is about to count.
     pub fn waiting(&self) -> bool {
         (self.dirty && self.backend.presenting() && !self.backend.ready()) || !self.pending_reopen.is_empty() || self.ime_tap_due.is_some()
+    }
+
+    /// A surface that stops drawing sends nothing more: a timer withdraws its frame rate request.
+    fn watch_idle_rates(&mut self) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        if self.rate_timer {
+            return;
+        }
+        let (Some(after), Some(handle)) = (self.backend.rate_check_after(), self.loop_handle.clone()) else { return };
+        self.rate_timer = handle
+            .insert_source(Timer::from_duration(after), |_, _, k: &mut Kestrel| match k.backend.drop_idle_rates() {
+                Some(next) => TimeoutAction::ToDuration(next),
+                None => {
+                    k.rate_timer = false;
+                    TimeoutAction::Drop
+                }
+            })
+            .is_ok();
     }
 
     /// Lets the backend handle its own events: buffer releases, latched transactions, vsync.
@@ -1049,6 +1070,7 @@ impl Kestrel {
             self.output.enter(s);
         }
         self.backend.present(&scene);
+        self.watch_idle_rates();
         self.scene_seq += 1;
         self.switcher_log_draw();
         if self.backend.reports_presentation() {
