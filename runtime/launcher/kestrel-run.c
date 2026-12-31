@@ -6,6 +6,7 @@
 //   --bind HOST[:GUEST]   extra binding (repeatable)
 //   --bind-ro HOST[:GUEST] binding the guest cannot write (repeatable): writes, creates, renames and unlinks
 //                         below it fail with EROFS; a missing target directory in the rootfs is created
+//   --bind-list HOST:GUEST  GUEST's listing alone comes from HOST; the paths below it stay (trap backend)
 //   --bind-ro-guest HOST[:GUEST]  the same, and the symlinks below it are guest paths, as in the rootfs
 //                         (repeatable): for Kestrel's tools and catalog, whose links name each other.
 //                         With --bind-ro the host kernel resolves them (the trap backend; root mode
@@ -147,7 +148,7 @@ static void make_target(const char *rootfs, const char *guest) {
 #include "root.c"
 
 static void usage(void) {
-    fprintf(stderr, "usage: kestrel-run --backend trap|root --rootfs DIR --state DIR [--bind H[:G]]... [--bind-ro H[:G]]... [--bind-ro-guest H[:G]]... [--run DIR] "
+    fprintf(stderr, "usage: kestrel-run --backend trap|root --rootfs DIR --state DIR [--bind H[:G]]... [--bind-ro H[:G]]... [--bind-list H:G]... [--bind-ro-guest H[:G]]... [--run DIR] "
                     "[--gpu] [--va] [--stats FILE] [--dns PORT] [--workdir DIR] [--pads DIR] -- PROGRAM [ARG]...\n");
     exit(2);
 }
@@ -157,7 +158,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--convert")) return convert_main(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--kill-guest")) return kill_guest_main(argc, argv);
     const char *backend = NULL, *rootfs = NULL, *state = NULL, *run = NULL, *stats = NULL, *dns = NULL, *workdir = NULL;
-    const char *binds[64], *robinds[64], *wbinds[64]; int nbinds = 0, nro = 0, nw = 0, gpu = 0, va = 0, i;
+    const char *binds[64], *robinds[64], *wbinds[64], *lists[8]; int nbinds = 0, nro = 0, nw = 0, nlist = 0, gpu = 0, va = 0, i;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--")) { i++; break; }
@@ -179,6 +180,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--bind-ro")) {
             if (nro >= 64) { fprintf(stderr, "kestrel-run: more than 64 --bind-ro\n"); return 2; }
             robinds[nro++] = argv[++i];
+        }
+        else if (!strcmp(a, "--bind-list")) {
+            if (nlist >= 8) { fprintf(stderr, "kestrel-run: more than 8 --bind-list\n"); return 2; }
+            lists[nlist++] = argv[++i];
         }
         else if (!strcmp(a, "--bind-ro-guest")) {
             if (nw >= 64) { fprintf(stderr, "kestrel-run: more than 64 --bind-ro-guest\n"); return 2; }
@@ -226,6 +231,7 @@ int main(int argc, char **argv) {
         if (g) make_target(rootfs, g + 1);
         add("-W"); add(wbinds[b]);
     }
+    for (int b = 0; b < nlist; b++) { add("-D"); add(lists[b]); }
     if (stats) { add("-s"); add(stats); }
     if (dns) { add("-d"); add(dns); }
     if (workdir) { add("-w"); add(workdir); }

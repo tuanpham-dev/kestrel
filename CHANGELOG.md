@@ -40,6 +40,8 @@ A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game contr
   command instead of recording it.
 - **Touch shell:** letters and icons on the home screen could miss small pieces on Snapdragon devices.
 - **Windows programs too small in newer KDE Plasma** (seen on Fedora). They follow Kestrel's display scale again.
+- **Controllers in Firefox.** Firefox did not find a connected controller (without root), since Android does not let
+  apps list the folder it searches first. Connect the controller before opening the page that uses it.
 - **Slow games with V-Sync.** Android lowered the screen to 60 Hz under a game, which then lost much of its speed. While
   something redraws quickly, Kestrel now asks for the screen's full rate.
 - **App windows (DeX):** a program that asked for its window to come forward could bring another program's window instead.

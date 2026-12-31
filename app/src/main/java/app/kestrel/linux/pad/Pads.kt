@@ -38,6 +38,8 @@ object Pads : InputManager.InputDeviceListener {
     /** The launcher's arguments that put [root]'s folders into Linux. */
     private fun binds(root: File) = listOf(
         "--bind", "${root.path}/input:/dev/input",
+        // Android refuses to list /sys/class, and libudev's scan (Firefox finding controllers) starts there
+        "--bind-list", "${root.path}/list:/sys/class",
         // their links are Linux paths
         "--bind-ro-guest", "${root.path}/class:/sys/class/input",
         "--bind-ro-guest", "${root.path}/devs:/sys/devices/virtual/input",
@@ -52,7 +54,7 @@ object Pads : InputManager.InputDeviceListener {
         val root = File(files, "pads")
         try {
             root.deleteRecursivelyNoLinks()
-            for (d in listOf("input", "info", "class", "devs", "udev")) File(root, d).let { if (!it.mkdirs() && !it.isDirectory) throw java.io.IOException("cannot make $it") }
+            for (d in listOf("input", "info", "class", "devs", "udev", "list/input")) File(root, d).let { if (!it.mkdirs() && !it.isDirectory) throw java.io.IOException("cannot make $it") }
         } catch (e: Exception) { Log.w(TAG, "no controllers in this session: $e"); return emptyList() }
         dir = root; session = token
         for (id in InputDevice.getDeviceIds()) onInputDeviceAdded(id)
