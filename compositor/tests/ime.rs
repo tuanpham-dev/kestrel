@@ -441,3 +441,66 @@ fn a_windows_program_inside_a_nested_desktop_holds_its_bare_field_back() {
     }
     let _ = std::fs::remove_file(&file);
 }
+
+/// Chromium's address bar has the focus when its window opens (a field without a press) and says nothing when it is tapped
+/// then: a tap on the caret's line brings the keyboard; one elsewhere, one on the buttons left of the text, a drag and a
+/// field that never told its text (a game's) do not, and neither does a tap the app answers by closing the field.
+#[test]
+fn a_tap_on_a_field_focused_from_the_start_brings_the_keyboard() {
+    use kestrel_compositor::input::{InputEvent, TouchKind};
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let _t = c.map_toplevel(600, 300, 0x00ff0000);
+    let m: ZwpTextInputManagerV3 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let ti = m.get_text_input(&c.seat, &c.qh, ());
+    c.roundtrip();
+    let now = std::cell::Cell::new(0u32);
+    let drag = |from: (f64, f64), to: (f64, f64)| {
+        now.set(now.get() + 2000);
+        let t = now.get();
+        srv.run(move |k| {
+            let (o, s) = (k.windows[0].loc, k.scale());
+            let at = |p: (f64, f64)| ((o.x as f64 + p.0) * s, (o.y as f64 + p.1) * s);
+            let ((x, y), (x2, y2)) = (at(from), at(to));
+            k.handle_input(InputEvent::Touch { id: 0, kind: TouchKind::Down, x, y, time: t });
+            if from != to {
+                k.handle_input(InputEvent::Touch { id: 0, kind: TouchKind::Motion, x: x2, y: y2, time: t + 10 });
+            }
+            k.handle_input(InputEvent::Touch { id: 0, kind: TouchKind::Up, x: x2, y: y2, time: t + 50 });
+        });
+    };
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(260));
+    let field = |text: bool| {
+        ti.enable();
+        if text {
+            ti.set_surrounding_text("about:blank".into(), 0, 11);
+        }
+        ti.set_cursor_rectangle(180, 72, 1, 20);
+        ti.commit();
+    };
+    // a game's field: no text
+    field(false);
+    c.roundtrip();
+    drag((300.0, 80.0), (300.0, 80.0));
+    wait();
+    assert_eq!(shows(&srv), vec![false], "{:?}", srv.ime_events());
+    ti.disable();
+    ti.commit();
+    c.roundtrip();
+    wait();
+    std::thread::sleep(std::time::Duration::from_millis(1400)); // the press before it is no longer this field's
+    field(true);
+    c.roundtrip();
+    for (a, b) in [((300.0, 250.0), (300.0, 250.0)), ((40.0, 80.0), (40.0, 80.0)), ((300.0, 80.0), (400.0, 80.0))] {
+        drag(a, b);
+        wait();
+        assert_eq!(shows(&srv), vec![false, false], "{a:?} {:?}", srv.ime_events());
+    }
+    drag((300.0, 80.0), (300.0, 80.0));
+    wait();
+    assert_eq!(shows(&srv), vec![false, false, true], "{:?}", srv.ime_events());
+    // only once: the keyboard closed by hand stays the app's and Android's matter
+    drag((300.0, 80.0), (300.0, 80.0));
+    wait();
+    assert_eq!(shows(&srv).len(), 3);
+}

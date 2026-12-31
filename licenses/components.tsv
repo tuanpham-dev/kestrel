@@ -6,9 +6,10 @@
 # to this folder: the component's own licence files with its copyright lines). A Gradle dependency's id is group:name;
 # every artifact of app/gradle.lockfile (the APK's runtime classpath) needs one. The versions of the rows the build pins
 # (Burrow's submodule commit, Mesa, Smithay, libxkbcommon, zstd, Rust, the NDK, Wycheproof) must match those pins.
-burrow	Burrow {version}, modified for Kestrel	6c96b03ac13e651be86ee4f479480c21d6e04376	GPL-3.0	https://github.com/tuanpham-dev/kestrel-burrow	yes	texts/burrow-LICENSE.txt
+burrow	Burrow {version}, modified for Kestrel	b60c9f0cf0c69d5bfec6ea0fb3c4d94caa6638e3	GPL-3.0	https://github.com/tuanpham-dev/kestrel-burrow	yes	texts/burrow-LICENSE.txt
 mesa	Mesa {version}, with Kestrel's patches	26.2.7	MIT	https://gitlab.freedesktop.org/mesa/mesa	yes	texts/mesa-docs-license.rst.txt,texts/mesa-licenses-MIT.txt,texts/mesa-licenses-Apache-2.0.txt,texts/mesa-licenses-BSL-1.0.txt,texts/mesa-licenses-SGI-B-2.0.txt,texts/mesa-licenses-GPL-1.0-or-later.txt,texts/mesa-licenses-GPL-2.0-only.txt,texts/mesa-licenses-exceptions-Linux-Syscall-Note.txt
 smithay	Smithay {version}, with Kestrel's patches	9ff2c5a	MIT	https://github.com/Smithay/smithay	yes	texts/smithay-LICENSE.txt
+virglrenderer	virglrenderer {version}, with Kestrel's patches	9dd172116e7939ebb570b2b2f32633c968ca35e3	MIT	https://gitlab.freedesktop.org/virgl/virglrenderer	yes	texts/virglrenderer-LICENSE.txt
 libxkbcommon	libxkbcommon	1.13.2	MIT	https://github.com/xkbcommon/libxkbcommon	yes	texts/libxkbcommon-LICENSE.txt
 zstd	Zstandard	1.5.7	BSD-3-Clause	https://github.com/facebook/zstd	yes	texts/zstd-LICENSE.txt
 com.caverock:androidsvg-aar	AndroidSVG	1.4	Apache-2.0	https://github.com/BigBadaboom/androidsvg	yes	texts/androidsvg-LICENSE.txt
@@ -33,7 +34,12 @@ dxbc-spirv	dxbc-spirv, in DXVK	43d274a	MIT	https://github.com/doitsujin/dxbc-spi
 libdisplay-info	libdisplay-info, in DXVK	e318319	MIT	https://github.com/doitsujin/libdisplay-info	no	texts/dxvk-subprojects-libdisplay-info-LICENSE.txt
 spirv-headers	SPIR-V headers, in DXVK	04f10f6	MIT	https://github.com/KhronosGroup/SPIRV-Headers	no	texts/dxvk-include-spirv-LICENSE.txt
 vulkan-headers	Vulkan headers, in DXVK	6802bb4	Apache-2.0 OR MIT	https://github.com/KhronosGroup/Vulkan-Headers	no	texts/dxvk-include-vulkan-LICENSE.md.txt
-llvm-mingw	LLVM's C++ and unwind run-time (libc++, libc++abi, libunwind, compiler-rt) of llvm-mingw {version}, linked into FEX's and DXVK's modules	20260826	Apache-2.0 WITH LLVM-exception	https://github.com/mstorsjo/llvm-mingw	no	texts/llvm-mingw-LICENSE.txt
-mingw-w64-runtime	mingw-w64 run-time of llvm-mingw {version}, linked into FEX's and DXVK's modules	20260826	BSD-style (several, see the text)	https://github.com/mingw-w64/mingw-w64	no	texts/mingw-w64-COPYING.MinGW-w64-runtime.txt
+vkd3d-proton	VKD3D-Proton {version}, in the Windows apps bundle	3.2	LGPL-2.1-or-later	https://github.com/HansKristian-Work/vkd3d-proton	no	texts/vkd3d-proton-LICENSE.txt,texts/vkd3d-proton-COPYING.txt
+dxil-spirv	dxil-spirv, in VKD3D-Proton	7ce4a2d	MIT	https://github.com/HansKristian-Work/dxil-spirv	no	texts/vkd3d-proton-subprojects-dxil-spirv-LICENSE.MIT.txt
+dxbc-spirv-vkd3d	dxbc-spirv, in VKD3D-Proton	ffb2ce3	MIT	https://github.com/doitsujin/dxbc-spirv	no	texts/dxvk-subprojects-dxbc-spirv-LICENSE.txt
+spirv-headers-vkd3d	SPIR-V headers, in VKD3D-Proton	f88a2d7	MIT	https://github.com/KhronosGroup/SPIRV-Headers	no	texts/dxvk-include-spirv-LICENSE.txt
+vulkan-headers-vkd3d	Vulkan headers, in VKD3D-Proton	ee2ec5f	Apache-2.0 OR MIT	https://github.com/KhronosGroup/Vulkan-Headers	no	texts/dxvk-include-vulkan-LICENSE.md.txt
+llvm-mingw	LLVM's C++ and unwind run-time (libc++, libc++abi, libunwind, compiler-rt) of llvm-mingw {version}, linked into FEX's, DXVK's and VKD3D-Proton's modules	20260826	Apache-2.0 WITH LLVM-exception	https://github.com/mstorsjo/llvm-mingw	no	texts/llvm-mingw-LICENSE.txt
+mingw-w64-runtime	mingw-w64 run-time of llvm-mingw {version}, linked into FEX's, DXVK's and VKD3D-Proton's modules	20260826	BSD-style (several, see the text)	https://github.com/mingw-w64/mingw-w64	no	texts/mingw-w64-COPYING.MinGW-w64-runtime.txt
 wycheproof	Wycheproof test vectors	65ca494	Apache-2.0	https://github.com/C2SP/wycheproof	no	texts/wycheproof-LICENSE.txt
 test-fixtures	Third-party files in tests/fixtures		Public keys of their owners	https://github.com/tuanpham-dev/kestrel/tree/main/tests/fixtures	no	texts/test-fixtures.txt

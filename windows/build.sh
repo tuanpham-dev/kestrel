@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the Windows apps bundle: ARM64 Wine with its ARM64EC and i386 parts, FEX's ARM64EC module (x64 programs),
-# Box64's Wine module (x86 programs) and DXVK, all from the sources pinned in windows/pins.sh. Applies every patch
+# Box64's Wine module (x86 programs), DXVK and VKD3D-Proton, all from the sources pinned in windows/pins.sh. Applies every patch
 # in windows/patches/wine/ in order.
 #
 # Runs on an arm64 Debian 13 system with Wine's build dependencies, or inside the builder root of
@@ -9,7 +9,7 @@
 # WORK keeps downloads, sources and object files, so running the same command again resumes. OUT gets
 # kestrel-windows_<version>_arm64.tar.zst, which the installer unpacks to /opt/kestrel-windows:
 #   wine/       Wine's bin, lib and share, with the two emulator modules in lib/wine/aarch64-windows
-#   dxvk/       x32 (i686) and x64 (the kind DXVK_X64_KIND names; with "both" also arm64x)
+#   dxvk/       DXVK's and VKD3D-Proton's DLLs: x32 (i686) and x64 (the kind DXVK_X64_KIND names; with "both" also arm64x)
 #   template/   a ready Windows folder, made by windows/template.sh with the staged Wine, without the files that
 #               are identical to a file under wine/: template/.copies lists those (path in the folder, TAB, path
 #               under wine/), and the launcher copies them from wine/ when it sets up a user's folder
@@ -234,6 +234,19 @@ for k in $DXVK_KINDS; do
     ninja -C "$WORK/dxvk-build-$kind-$dir" -j "$JOBS"
 done
 
+step "VKD3D-Proton $VKD3D_VERSION"
+bash "$REPO/tools/clone-pinned.sh" "$WORK/vkd3d" "$VKD3D_URL" "$VKD3D_TAG" "$VKD3D_COMMIT"
+git -C "$WORK/vkd3d" submodule update --init --recursive --depth 1
+VKD3D_KINDS="win32:x32 arm64x:x64"
+for k in $VKD3D_KINDS; do
+    kind=${k%:*} dir=${k#*:}
+    if [ ! -f "$WORK/vkd3d-build-$kind/build.ninja" ]; then
+        meson setup --cross-file "$WORK/vkd3d/build-$kind.txt" --buildtype release --strip \
+            "$WORK/vkd3d-build-$kind" "$WORK/vkd3d"
+    fi
+    ninja -C "$WORK/vkd3d-build-$kind" -j "$JOBS"
+done
+
 step "staging"
 STAGE=$WORK/stage
 rm -rf "$STAGE" "$WORK/stage-wine"
@@ -246,6 +259,11 @@ for k in $DXVK_KINDS; do
     kind=${k%:*} dir=${k#*:}
     DESTDIR=$STAGE/dxvk meson install -C "$WORK/dxvk-build-$kind-$dir" --no-rebuild --skip-subprojects --quiet
     find "$STAGE/dxvk/$dir" -type f ! -name '*.dll' -delete
+done
+# d3d12.dll and d3d12core.dll, beside DXVK's
+for k in $VKD3D_KINDS; do
+    kind=${k%:*} dir=${k#*:}
+    cp "$WORK/vkd3d-build-$kind/libs/d3d12/d3d12.dll" "$WORK/vkd3d-build-$kind/libs/d3d12core/d3d12core.dll" "$STAGE/dxvk/$dir/"
 done
 # Run-time only: no headers, import or static libraries.
 rm -rf "$STAGE/wine/include"
@@ -275,8 +293,10 @@ for p in $(submodule_paths "$FEX_SRC"); do licences "fex/$p" "$FEX_SRC/$p"; done
 licences box64 "$WORK/box64"
 licences dxvk "$WORK/dxvk"
 for p in $(submodule_paths "$WORK/dxvk"); do licences "dxvk/$p" "$WORK/dxvk/$p"; done
+licences vkd3d-proton "$WORK/vkd3d"
+for p in $(submodule_paths "$WORK/vkd3d"); do licences "vkd3d-proton/$p" "$WORK/vkd3d/$p"; done
 licences llvm-mingw "$WORK/$LM"
-# (FEX's and DXVK's modules link the mingw-w64 run-time statically: its notices go with them; the same file for every target)
+# (FEX's, DXVK's and VKD3D-Proton's modules link the mingw-w64 run-time statically: its notices go with them; the same file for every target)
 cp "$WORK/$LM/aarch64-w64-mingw32/share/mingw32/COPYING.MinGW-w64-runtime.txt" "$STAGE/share/licenses/llvm-mingw/"
 echo "$VERSION" > "$STAGE/VERSION"
 # The pins (but not Kestrel's revision), the patches and the template recipe: what makes Wine and the template.

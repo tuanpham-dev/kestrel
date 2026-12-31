@@ -30,6 +30,8 @@ SDL_VIDEODRIVER=wayland
 # a frame: SuperTux, SuperTuxKart and every SDL game showed nothing. Without libdecor SDL draws no
 # title bar, as on the desktop Kestrel draws none either; per-app windows get Android's frame.
 SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0
+# Game controllers come and go in /dev/input without a udev service that would tell of it: SDL (2 and 3) watches the folder itself.
+SDL_JOYSTICK_DISABLE_UDEV=1
 # Flatpak runs its apps through this instead of bubblewrap, which needs user namespaces Android does
 # not give apps (libexec/kestrel-bwrap: the same file tree with the mounts Kestrel's runtime emulates)
 FLATPAK_BWRAP=/opt/kestrel/tools/libexec/kestrel-bwrap

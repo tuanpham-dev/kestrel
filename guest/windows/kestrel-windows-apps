@@ -11,7 +11,8 @@
 #                 folder or ~/.config/kestrel/windows changes, and the running state every 3 s while the window is shown
 #                 (`kestrel-wine status`, the processes of the Windows folder and kestrel-wine's per-start files)
 #   Open          `kestrel-wine run HASH`;  Uninstall: the program's own uninstaller (the registry's Uninstall keys, matched
-#                 by the deepest install or uninstaller folder) with its arguments through `kestrel-wine installer`;
+#                 by the deepest install or uninstaller folder) with its arguments through `kestrel-wine installer`; a
+#                 program of an .msi package (matched by the files the package put in) is removed by msiexec, asked first;
 #                 Forget: `kestrel-windows-menu forget HASH`
 #   the options   Size (Automatic / Enlarged / Game: full resolution), Renderer (DXVK / Wine OpenGL) and Windows theme
 #                 (Follow desktop / Light) of each program, written to options.tsv the moment they change (KEY, size,
@@ -39,6 +40,7 @@
 
 import fcntl
 import os
+import re
 import subprocess
 import sys
 import time
@@ -65,6 +67,9 @@ TITLE = "Windows apps"
 EMPTY_TEXT = "No Windows programs yet. Run an installer here, or open an .exe file in the file manager."
 FROM_FILES = "Opened from files"
 RESTART_LINE = "Applies after Windows programs are restarted"
+DOTNET_NONE = ("Programs for Microsoft's .NET Framework need a free replacement, Wine Mono: 43 MB from winehq.org. Kestrel "
+               "also offers it when such a program is opened.")
+DOTNET_THERE = "Support for .NET Framework programs is added (Wine Mono)."
 RESTART_TO_APPLY = "Restart to apply"
 DELETE_LABEL = "Delete all Windows programs and data"
 # the bundle's licence texts: share/licenses beside this program's bin/
@@ -100,6 +105,9 @@ SETTING_VALUES = ("follow",) + tuple(str(n) for n in range(100, 301, 25))
 # folders an uninstaller or an install location may not be matched by alone: every program is below them
 COMMON_FOLDERS = ("c:", "c:\\program files", "c:\\program files (x86)", "c:\\windows", "c:\\windows\\system32",
                   "c:\\windows\\syswow64", "c:\\programdata", "c:\\users", "z:")
+MSI_COMPONENTS = re.compile(r"software\\microsoft\\windows\\currentversion\\installer\\userdata\\[^\\]+\\components\\[0-9a-f]{32}$")
+MSI_PRODUCT = re.compile(r"\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\}$", re.I)
+MSIEXEC = "C:\\windows\\system32\\msiexec.exe"
 UNINSTALL_KEYS = ("software\\microsoft\\windows\\currentversion\\uninstall\\",
                   "software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall\\")
 
@@ -275,6 +283,14 @@ def write_size_setting(path, value):
     except OSError:
         pass
     menu.write_atomic(path, "\n".join(lines + ["size " + value]) + "\n")
+
+
+def dotnet_added(prefix):
+    """Whether .NET support is in the Windows folder (the mark kestrel-wine writes)."""
+    try:
+        return os.path.getsize(os.path.join(prefix, ".kestrel-dotnet")) > 0
+    except OSError:
+        return False
 
 
 def setting_label(v):
@@ -511,8 +527,36 @@ def _quoted(s, start):
     return None, len(s)
 
 
+def msi_packed(product):
+    """A product code {XXXXXXXX-XXXX-...} as Windows Installer names it in its keys: the first three groups backwards, then
+    each two digits swapped."""
+    a, b, c, d, e = product.strip("{}").upper().split("-")
+    rest = d + e
+    return a[::-1] + b[::-1] + c[::-1] + "".join(rest[i + 1] + rest[i] for i in range(0, 16, 2))
+
+
+def msi_files(text):
+    """The files Windows Installer put in, from a Wine registry file's text: {file (lower case Windows path): set of packed
+    product codes}. (A component's value is its key file, or a registry value, "02:\\Software\\...", not taken.)"""
+    out, inside = {}, False
+    for line in text.splitlines():
+        if line.startswith("["):
+            inside = "Components" in line and bool(MSI_COMPONENTS.match(reg_unescape(line[1:line.rfind("]")]).lower()))
+            continue
+        if not inside or not line.startswith('"'):
+            continue
+        product, pos = _quoted(line, 0)
+        if product is None or len(product) != 32 or line[pos:pos + 2] != '="':
+            continue
+        path = reg_unescape(_quoted(line, pos + 1)[0] or "")
+        if path[1:3] == ":\\" and not path.endswith("\\") and path[:1].isalpha():
+            out.setdefault(path.lower(), set()).add(product.upper())
+    return out
+
+
 def uninstall_entries(text):
-    """The Uninstall keys of a Wine registry file's text: list of {value name (lower case): string value}."""
+    """The Uninstall keys of a Wine registry file's text: list of {value name (lower case): string value}, the key's own name
+    under ""."""
     out, cur = [], None
     for line in text.splitlines():
         if line.startswith("["):
@@ -521,7 +565,7 @@ def uninstall_entries(text):
             cur = None
             for k in UNINSTALL_KEYS:
                 if name.startswith(k) and "\\" not in name[len(k):] and len(name) > len(k):
-                    cur = {}
+                    cur = {"": name[len(k):]}
                     out.append(cur)
             continue
         if cur is None or not line.startswith('"'):
@@ -616,11 +660,38 @@ def under(path, folder):
     return d == folder or d.startswith(folder + "\\")
 
 
+def msi_uninstaller(entries, files, program_path):
+    """The program at PROGRAM_PATH as a part of an .msi package: (msiexec, arguments that remove the package, its name), None
+    when it is of none. FILES is msi_files' answer; the package that put the program in, else the one with the deepest folder (its
+    install location, or that of one of its files) that holds it."""
+    path = program_path.replace("/", "\\").lower()
+    best, best_len = None, -1
+    for e in entries:
+        product = e[""]
+        if not MSI_PRODUCT.match(product) or menu.exe_name(command_exe(e.get("uninstallstring", ""))).lower() != "msiexec.exe":
+            continue
+        packed = msi_packed(product)
+        found = (MSIEXEC, "/x %s /qb" % product.upper(), e.get("displayname", ""))
+        if packed in files.get(path, ()):
+            return found
+        folders = [f.rsplit("\\", 1)[0] for f, ps in files.items() if packed in ps] + [norm_folder(e.get("installlocation", ""))]
+        size = max([len(f) for f in folders if under(path, f)], default=-1)
+        if size > best_len:
+            best, best_len = found, size
+    return best
+
+
+def msi_question(name, package, programs):
+    """The question before a package is removed, and its second line: the other PROGRAMS that go with NAME."""
+    others = [p for p in programs if p != name]
+    return "Uninstall %s?" % (package or name), "This also removes %s." % ", ".join(others) if others else ""
+
+
 def find_uninstaller(entries, program_path, exists=lambda p: True):
     """The uninstaller of the program at PROGRAM_PATH as (Windows path, arguments), from Uninstall entries: the entry whose
     install folder or whose uninstaller's folder holds the program, the deepest of these folders winning, else the entry
     whose icon is the program. Only an .exe started without msiexec; None when none fits. The arguments are those of the
-    UninstallString ("Foo.exe /uninstall" started without them would start the program itself)."""
+    UninstallString ("Foo.exe /uninstall" started without them would start the program itself). (.msi: msi_uninstaller.)"""
     path = program_path.replace("/", "\\").lower()
     folder_tests = (
         lambda e: norm_folder(e.get("installlocation", "")),
@@ -642,20 +713,25 @@ def find_uninstaller(entries, program_path, exists=lambda p: True):
 
 
 def read_uninstall_entries(prefix):
-    out = []
+    """The Uninstall entries and the .msi packages' files (msi_files) of the Windows folder."""
+    out, files = [], {}
     for f in ("system.reg", "user.reg"):
         try:
             with open(os.path.join(prefix, f), encoding="utf-8", errors="replace") as fh:
-                out += uninstall_entries(fh.read())
+                text = fh.read()
         except OSError:
-            pass
-    return out
+            continue
+        out += uninstall_entries(text)
+        for path, products in msi_files(text).items():
+            files.setdefault(path, set()).update(products)
+    return out, files
 
 
 # ---- licences ----
 # the bundle's components by their folder in share/licenses (a part of one, such as fex/External/fmt, is "FEX: fmt")
-LICENCE_NAMES = {"wine": "Wine", "fex": "FEX", "box64": "Box64", "dxvk": "DXVK", "llvm-mingw": "LLVM MinGW runtime"}
-LICENCE_ORDER = ("wine", "fex", "box64", "dxvk", "llvm-mingw")
+LICENCE_NAMES = {"wine": "Wine", "fex": "FEX", "box64": "Box64", "dxvk": "DXVK", "vkd3d-proton": "VKD3D-Proton",
+                 "llvm-mingw": "LLVM MinGW runtime"}
+LICENCE_ORDER = ("wine", "fex", "box64", "dxvk", "vkd3d-proton", "llvm-mingw")
 LICENCE_CAP = 1 << 20  # a licence file is shown up to this many bytes
 
 
@@ -1074,11 +1150,32 @@ def selftest():
     eq("the deepest folder wins, an uninstaller's folder over a wider install folder",
        fu(es, "C:\\Suite\\Tool\\tool.exe"), ("C:\\Suite\\Tool\\Update.exe", "--uninstall -s"))
     eq("the install folder for the rest of it", fu(es, "C:\\Suite\\main.exe"), ("C:\\Suite\\unins.exe", ""))
-    eq("msiexec is not offered", fu(es, "C:\\Program Files\\MsiApp\\app.exe"), None)
+    eq("msiexec is not an uninstaller of its own", fu(es, "C:\\Program Files\\MsiApp\\app.exe"), None)
     eq("Program Files alone never matches", fu(es, "C:\\Program Files\\Other\\o.exe"), None)
     eq("non-ASCII path, arguments kept", fu(es, "C:\\Caf\xe9\\c.exe"), ("C:\\Caf\xe9\\un.exe", "/S"))
     eq("a missing uninstaller is not offered", fu(es, "C:\\Program Files\\7-Zip\\7zFM.exe", lambda p: False), None)
     eq("nothing for a file elsewhere", fu(es, "Z:\\home\\u\\game.exe"), None)
+    putty, zip7 = "{3B0346D3-155D-43E5-9561-B9BE51CF2EB6}", "{23170F69-40C1-2702-2606-000001000000}"
+    eq("packed product codes", [msi_packed(p) for p in (putty, zip7.lower())],
+       ["3D6430B3D5515E3459169BEB15FCE26B", "96F071321C0420726260000010000000"])
+    comp = "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Installer\\\\UserData\\\\S-1-5-18\\\\Components\\\\%032X] 1\n"
+    files = msi_files(comp % 1 + '"3D6430B3D5515E3459169BEB15FCE26B"="C:\\\\Program Files\\\\PuTTY\\\\putty.exe"\n'
+                      + comp % 2 + '"3D6430B3D5515E3459169BEB15FCE26B"="02:\\\\Software\\\\SimonTatham\\\\PuTTY64"\n'
+                      + comp % 3 + '"96F071321C0420726260000010000000"="C:\\\\Program Files\\\\7-Zip\\\\7z.dll"\n[Other] 1\n'
+                      + '"96F071321C0420726260000010000000"="C:\\\\Other\\\\x.exe"\n')
+    eq("msi files", files, {"c:\\program files\\putty\\putty.exe": {"3D6430B3D5515E3459169BEB15FCE26B"},
+                            "c:\\program files\\7-zip\\7z.dll": {"96F071321C0420726260000010000000"}})
+    ms = [{"": p.lower(), "uninstallstring": "MsiExec.exe /I" + p, "installlocation": "",
+           "displayname": n} for p, n in ((putty, "PuTTY release"), (zip7, "7-Zip"))]
+    ms.append({"": "{1}", "uninstallstring": "MsiExec.exe /X{1}", "installlocation": "C:\\One"})
+    mu = msi_uninstaller
+    eq("msi by the program's own file", mu(ms, files, "C:\\Program Files\\PuTTY\\PUTTY.EXE"), (MSIEXEC, "/x %s /qb" % putty, "PuTTY release"))
+    eq("msi by the folder of its files", mu(ms, files, "C:\\Program Files\\7-Zip\\7zFM.exe"), (MSIEXEC, "/x %s /qb" % zip7, "7-Zip"))
+    eq("msi question", (msi_question("PuTTY", "PuTTY release", ["PSFTP", "PuTTY"]), msi_question("7-Zip", "", [])),
+       (("Uninstall PuTTY release?", "This also removes PSFTP."), ("Uninstall 7-Zip?", "")))
+    eq("msi: a bad product code is not used", mu(ms, files, "C:\\One\\one.exe"), None)
+    eq("msi: nothing for another program", mu(ms, files, "C:\\Program Files\\Other\\o.exe"), None)
+    eq("msi: a package that is gone", mu(ms[1:], files, "C:\\Program Files\\PuTTY\\putty.exe"), None)
     eq("command exe quoted", command_exe('"C:\\a b\\u.exe" /S'), "C:\\a b\\u.exe")
     eq("command exe bare", command_exe("C:\\a b\\u.exe /S"), "C:\\a b\\u.exe")
     eq("command split quoted", command_split('"C:\\a b\\u.exe" /S /D="x y"'), ("C:\\a b\\u.exe", '/S /D="x y"'))
@@ -1747,6 +1844,14 @@ def main(argv):
             set_a11y(self.size_drop, "Size of Windows programs")
             sbody.append(self.size_drop)
             sbody.append(Gtk.Separator())
+            sbody.append(bold(label(".NET programs")))
+            self.dotnet_text = label("")
+            sbody.append(self.dotnet_text)
+            self.dotnet_btn = button("Add .NET support")
+            self.dotnet_btn.set_halign(Gtk.Align.START)
+            self.dotnet_btn.connect("clicked", lambda *a: app.add_dotnet())
+            sbody.append(self.dotnet_btn)
+            sbody.append(Gtk.Separator())
             folder = button("Open Windows folder")
             folder.set_halign(Gtk.Align.START)
             folder.connect("clicked", lambda *a: app.open_folder())
@@ -1755,9 +1860,9 @@ def main(argv):
             lic = button("Licences")
             lic.set_halign(Gtk.Align.START)
             lic.connect("clicked", lambda *a: app.open_licences())
-            set_a11y(lic, "Licences of Wine, FEX, Box64, DXVK and the libraries they hold")
+            set_a11y(lic, "Licences of Wine, FEX, Box64, DXVK, VKD3D-Proton and the libraries they hold")
             sbody.append(lic)
-            sbody.append(label("Wine, FEX, Box64, DXVK and the libraries they hold."))
+            sbody.append(label("Wine, FEX, Box64, DXVK, VKD3D-Proton and the libraries they hold."))
             sbody.append(Gtk.Separator())
             self.delete_btn = button(DELETE_LABEL, "destructive-action")
             self.delete_btn.set_halign(Gtk.Align.START)
@@ -1840,10 +1945,14 @@ def main(argv):
             self.settings_btn.set_visible(not m.empty() or folder)
             self.size_label.set_text(m.footer())
             self.stale_row.set_visible(m.restart_offered())
+            dotnet = dotnet_added(self.app.places.prefix)
+            self.dotnet_text.set_text(DOTNET_THERE if dotnet else DOTNET_NONE)
+            self.dotnet_btn.set_visible(not dotnet)
             busy = self.app.busy
             self.busy.set_text(busy)
             self.busy.set_visible(bool(busy))
-            for b in (self.run_btn, self.stop_btn, self.settings_btn, self.delete_btn, self.restart_btn):
+            for b in (self.run_btn, self.stop_btn, self.settings_btn, self.delete_btn, self.restart_btn,
+                      self.dotnet_btn):
                 b.set_sensitive(not busy)
             self.choosing = True
             self.size_drop.set_selected(SETTING_VALUES.index(m.setting))
@@ -1864,7 +1973,7 @@ def main(argv):
             self.busy = ""
             self.deleting = False  # Delete all runs: the window does not close
             self.close_wanted = False
-            self.uninstall_cache = (None, [])
+            self.uninstall_cache = (None, ([], {}))
             self.licences = None  # the Licences window while it is open
 
         def do_activate(self):
@@ -1948,12 +2057,13 @@ def main(argv):
             """Each installed program's uninstaller; looked for again when the registry files changed (Wine writes them a
             moment after an installer ends, often after the menu entries). True when something changed."""
             old = self.uninstall_cache[0]
-            entries = self.uninstall_entries()
+            entries, files = self.uninstall_entries()
             if not force and self.uninstall_cache[0] == old:
                 return False
             changed = False
             for p in self.model.installed():
-                u = find_uninstaller(entries, p.path, lambda w: menu.unix_path(self.places, w) is not None)
+                u = find_uninstaller(entries, p.path, lambda w: menu.unix_path(self.places, w) is not None) \
+                    or msi_uninstaller(entries, files, p.path)
                 changed |= u != p.uninstaller
                 p.uninstaller = u
             return changed
@@ -2081,8 +2191,15 @@ def main(argv):
                 self.message("The uninstaller of %s was not found." % p.name)
                 self.reload()
                 return
-            self.spawn([KESTREL_WINE, "installer", unix] + windows_args(p.uninstaller[1]),
-                       on_done=lambda *a: self.schedule_reload())
+            uninstall = lambda: self.spawn([KESTREL_WINE, "installer", unix] + windows_args(p.uninstaller[1]),
+                                           on_done=lambda *a: self.schedule_reload())
+            if len(p.uninstaller) < 3:
+                uninstall()
+                return
+            # (msiexec asks nothing; a program's own uninstaller does)
+            title, line = msi_question(p.name, p.uninstaller[2],
+                                       [o.name for o in self.model.installed() if o.uninstaller == p.uninstaller])
+            Dialog(self, title, line, [("Cancel", None, None), ("Uninstall", "destructive-action", uninstall)])
 
         def run_installer(self):
             start = None
@@ -2149,6 +2266,15 @@ def main(argv):
         def restart(self):
             self.model.pending.clear()
             self.spawn([KESTREL_WINE, "restart"], lambda *a: self.tick_now())
+
+        def add_dotnet(self):
+            self.busy = "Adding .NET support..."
+            self.win.refresh()
+
+            def done(*a):
+                self.busy = ""
+                self.tick_now()
+            self.spawn([KESTREL_WINE, "dotnet"], done)
 
         def open_folder(self):
             d = os.path.join(self.places.prefix, "drive_c")

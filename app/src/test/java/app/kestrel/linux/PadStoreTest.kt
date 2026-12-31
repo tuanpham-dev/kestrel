@@ -11,6 +11,7 @@ import app.kestrel.linux.input.PadDocs
 import app.kestrel.linux.input.PadHistory
 import app.kestrel.linux.input.PadRepo
 import app.kestrel.linux.input.PadStore
+import app.kestrel.linux.input.ReadyMade
 import app.kestrel.linux.input.Shape
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -435,5 +436,124 @@ class PadStoreTest {
         assertEquals("Renamed", PadRepo.current.name)
         assertTrue(PadRepo.current.geom.isEmpty())
         assertFalse(hist.canUndo("l1"))
+    }
+
+    // --- a layout per app
+
+    private fun threeLayouts() {
+        PadRepo.init(prefs); PadRepo.addListener(listener)
+        PadRepo.create("Racing", PadRepo.Start.CONTROLLER); PadRepo.create("Strategy", PadRepo.Start.BLANK)
+        heard.clear()
+    }
+    private fun byName(n: String) = PadRepo.layouts.first { it.name == n }.id
+
+    @Test fun `an app opens its own layout and the general one comes back`() {
+        threeLayouts()
+        val general = PadRepo.current.id
+        PadRepo.appFocused("race.exe")
+        PadRepo.assignApp("race.exe", "Race", byName("Racing"))
+        assertEquals(byName("Racing"), PadRepo.current.id)
+        PadRepo.appFocused("") // a window without a name
+        assertEquals(byName("Racing"), PadRepo.current.id)
+        PadRepo.appFocused("firefox"); assertEquals(general, PadRepo.current.id)
+        PadRepo.appFocused("race.exe"); assertEquals(byName("Racing"), PadRepo.current.id)
+        assertEquals(3, heard.count { it.second })
+        PadRepo.assignApp("race.exe", "Race", null); assertEquals(general, PadRepo.current.id)
+        assertNull(prefs.m[PadStore.PREF_APPS])
+    }
+
+    @Test fun `a pick in an app with its own layout lasts until the focus leaves it`() {
+        threeLayouts()
+        val general = PadRepo.current.id
+        PadRepo.appFocused("race.exe"); PadRepo.assignApp("race.exe", "Race", byName("Racing"))
+        PadRepo.use(byName("Strategy")); assertEquals(byName("Strategy"), PadRepo.current.id)
+        PadRepo.appFocused("race.exe"); assertEquals("the same app", byName("Strategy"), PadRepo.current.id)
+        PadRepo.appFocused("firefox"); assertEquals(general, PadRepo.current.id)
+        PadRepo.use(byName("Strategy")) // a general pick
+        PadRepo.appFocused("race.exe"); PadRepo.appFocused("gimp"); assertEquals(byName("Strategy"), PadRepo.current.id)
+    }
+
+    @Test fun `app layouts survive a restart and the general one is what is saved`() {
+        threeLayouts()
+        val general = PadRepo.current.id; val racing = byName("Racing")
+        PadRepo.assignApp("race.exe", "Race\tme", racing); PadRepo.appFocused("race.exe")
+        PadRepo.edit(racing, this) { it.copy(name = "Racing 2") }
+        PadRepo.clearForTest(); PadRepo.init(prefs)
+        assertEquals(general, PadRepo.current.id)
+        assertEquals("Race me", PadRepo.appsOf(racing).single().name)
+        PadRepo.appFocused("race.exe"); assertEquals(racing, PadRepo.current.id)
+        // the app was in front before the layouts were read
+        PadRepo.clearForTest(); PadRepo.appFocused("race.exe"); PadRepo.init(prefs); assertEquals(racing, PadRepo.current.id)
+    }
+
+    @Test fun `a deleted layout goes from its apps`() {
+        threeLayouts()
+        val general = PadRepo.current.id; val racing = byName("Racing")
+        PadRepo.assignApp("race.exe", "Race", racing); PadRepo.appFocused("race.exe")
+        assertTrue(PadRepo.delete(racing)); assertEquals(general, PadRepo.current.id)
+        assertNull(prefs.m[PadStore.PREF_APPS])
+        PadRepo.appFocused("x"); PadRepo.appFocused("race.exe"); assertEquals(general, PadRepo.current.id)
+    }
+
+    @Test fun `a switch waits while a window edits`() {
+        threeLayouts()
+        val general = PadRepo.current.id; val racing = byName("Racing")
+        PadRepo.assignApp("race.exe", "Race", racing)
+        PadRepo.hold(this, true); PadRepo.appFocused("race.exe"); assertEquals(general, PadRepo.current.id)
+        PadRepo.hold(this, false); assertEquals(racing, PadRepo.current.id)
+        PadRepo.hold(this, true); PadRepo.appFocused("x"); PadRepo.use(byName("Strategy")); PadRepo.hold(this, false)
+        assertEquals("a pick made meanwhile wins", byName("Strategy"), PadRepo.current.id)
+    }
+
+    // --- ready-made layouts, layouts as files
+
+    @Test fun readyMadeLayoutsHoldOnlyKeysAndMouseAndGoBackToThemselves() {
+        for (made in ReadyMade.entries) {
+            val d = PadDocs.readyMade("l1", "N", made)
+            assertFalse(PadDocs.usesPad(d))
+            assertEquals(listOf(d), PadStore.load(PadStore.save(listOf(d), "l1")).layouts)
+            assertTrue(d.items.all { it.kind != app.kestrel.linux.input.Kind.BUTTON || it.assign.action != null })
+            val emptied = d.copy(items = emptyList(), groups = emptyList())
+            assertEquals(d, PadDocs.resetAll(emptied))
+            val changed = PadDocs.setAssign(d, "l1", Assign(Action.Key(30)))
+            assertEquals(d, PadDocs.resetItem(changed, "l1"))
+        }
+        val s = PadDocs.readyMade("l1", "N", ReadyMade.SHOOTER)
+        assertEquals(Action.Mouse(273), PadDocs.assigns(s)["l2"]?.action)
+        assertTrue(s.items.any { it.id == "look" })
+        assertTrue(PadDocs.readyMade("l1", "N", ReadyMade.RACING).items.none { it.id == "look" || it.id == "l2" })
+    }
+
+    @Test fun aLayoutGoesThroughAFileAndGetsItsOwnIdAndName() {
+        PadRepo.init(prefs)
+        val a = PadRepo.create("Käse | 100%", PadRepo.Start.RACING)!!
+        PadRepo.edit(a.id, this) { PadDocs.setGeom(it, "tablet", "stick", Geom(0.2f, 0.7f, 0.3f)) }
+        val src = PadRepo.layouts.first { it.id == a.id }
+        val read = PadStore.fromFile(PadStore.toFile(src))!!
+        assertEquals(src.copy(id = "l1"), read)
+        val b = PadRepo.addCopy(read)!!
+        assertEquals("Käse | 100% 2", b.name)
+        assertEquals(src.copy(id = b.id, name = b.name), b)
+        assertEquals(PadRepo.layouts.size, PadRepo.layouts.map { it.id }.toSet().size)
+        assertEquals(PadRepo.layouts, PadStore.load(prefs.m[PadStore.PREF]).layouts)
+        while (PadRepo.layouts.size < PadStore.MAX_LAYOUTS) PadRepo.create("n", PadRepo.Start.BLANK)
+        assertNull(PadRepo.addCopy(read))
+    }
+
+    @Test fun aFileThatIsNoLayoutIsRefused() {
+        val good = PadStore.toFile(PadDocs.readyMade("l7", "Shooter", ReadyMade.SHOOTER))
+        for (t in listOf("", "hello", "v1\n" + good.substringAfter('\n'), "v2", "v2\ncurrent|l1", "v2\nlayout|l1|x|Broken",
+            PadStore.toFile(PadDocs.blank("l1", "Blank")), good + "#".repeat(PadStore.FILE_MAX))) assertNull(t.take(40), PadStore.fromFile(t))
+        // a file edited on Windows, with unknown lines
+        assertEquals("Shooter", PadStore.fromFile("\uFEFF" + good.replace("\n", "\r\n") + "zz|1\r\n")!!.name)
+        // a name of only invisible characters, and one with some
+        assertEquals("Layout", PadStore.fromFile(good.replace("|Shooter", "|\u202e\u200b"))!!.name)
+        assertEquals("Shooter", PadStore.fromFile(good.replace("|Shooter", "|Sho\u202eoter"))!!.name)
+    }
+
+    @Test fun fileNamesHoldNothingAFileSystemRefuses() {
+        assertEquals("a_b_c_.kestrel-layout", PadStore.fileName("a/b:c?"))
+        assertEquals("Layout.kestrel-layout", PadStore.fileName(".."))
+        assertEquals("My game 2.kestrel-layout", PadStore.fileName("My game 2"))
     }
 }

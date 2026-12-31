@@ -1,0 +1,19 @@
+# /etc/kestrel/environment.venus: applied on top of /etc/kestrel/environment and the desktop's file when the session
+# draws through the Venus render server (KESTREL_GPU=venus: a device whose GPU Kestrel reaches through the Android driver).
+# Kestrel's Mesa (Zink on the Venus Vulkan driver) instead of Turnip; the render server's socket is in the run folder.
+# "-NAME" removes a variable.
+VK_DRIVER_FILES=/opt/kestrel/mesa/share/vulkan/icd.d/virtio_icd.aarch64.json
+VTEST_SOCKET_NAME=/run/kestrel/venus-vtest
+VN_PERF=no_fence_feedback
+LD_LIBRARY_PATH=/opt/kestrel/mesa/lib/aarch64-linux-gnu:/opt/kestrel/mesa/lib
+MESA_LOADER_DRIVER_OVERRIDE=zink
+GALLIUM_DRIVER=zink
+__GLX_VENDOR_LIBRARY_NAME=kestrel
+__EGL_VENDOR_LIBRARY_FILENAMES=/opt/kestrel/mesa/share/glvnd/egl_vendor.d/50_kestrel.json
+DRIRC_CONFIGDIR=/opt/kestrel/mesa/share/drirc.d
+# no linux-dmabuf global (the dma-heap main device breaks Mesa's EGL DRM path): Vulkan WSI presents through shm
+MESA_VK_WSI_DEBUG=sw
+# no render node: the Venus device has none (a nested KWin then composes in software)
+-KWIN_RENDER_NODES
+# the allocator socket is for the video driver, not a drawing path: Zink's allocations go through Venus
+-KESTREL_ALLOC_SOCKET

@@ -483,6 +483,13 @@ def theme_files(pal, dpi, prefix=""):
         section("Progress.%s" % part, *bar)
     for part in ("Fill", "FillVert", "Chunk", "ChunkVert"):
         section("Progress.%s" % part, *fill)
+    # status bars and toolbar buttons: Wine Mono paints a .NET program's status strip with the toolbar button's renderer
+    # and crashes without that part (KeePass)
+    section("Status", "BgType = BorderFill", "BorderSize = 0", "FillColor = %s" % c(p.bg), "TextColor = %s" % c(p.text))
+    section("Toolbar.Button", "BgType = None")
+    for st, f in (("Hot", 0.15), ("Pressed", 0.35), ("Checked", 0.25), ("HotChecked", 0.3)):
+        section("Toolbar.Button(%s)" % st, "BgType = BorderFill", "BorderSize = 1",
+                "BorderColor = %s" % c(mixc(p.field_border, p.sel, 0.5)), "FillColor = %s" % c(mixc(p.bg, p.sel, f)))
     return images, "\r\n".join(ini)
 
 

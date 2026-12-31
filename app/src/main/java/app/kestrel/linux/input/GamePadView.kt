@@ -1,5 +1,6 @@
 package app.kestrel.linux.input
 
+import app.kestrel.linux.pad.PadCode
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -403,6 +404,7 @@ class GamePadView(ctx: Context) : View(ctx) {
         is Action.Key -> key(a.code)
         is Action.Combo -> a.codes.joinToString("+") { key(it) }
         is Action.Mouse -> mouseName(a.button)
+        is Action.Pad -> PadCode.NAMES[a.code] ?: "?"
         null -> ""
     }
 
@@ -410,6 +412,7 @@ class GamePadView(ctx: Context) : View(ctx) {
         is Action.Key -> spokenKey(a.code)
         is Action.Combo -> a.codes.joinToString(" plus ") { spokenKey(it) }
         is Action.Mouse -> when (a.button) { 272 -> "left mouse button"; 273 -> "right mouse button"; else -> "middle mouse button" }
+        is Action.Pad -> PadCode.spoken(a.code)
         null -> ""
     }
 
@@ -647,7 +650,7 @@ class GamePadView(ctx: Context) : View(ctx) {
         val named = !editing && shortName(p.c) && !none
         val main = if (named) p.c.name else label
         val small = when {
-            named -> label
+            named -> if (label == main) "" else label
             assigns[p.c.id]?.action is Action.Combo -> "combo"
             else -> ""
         }
@@ -671,14 +674,17 @@ class GamePadView(ctx: Context) : View(ctx) {
         return out
     }
 
-    /** The stick's four key names (up, down, left, right) at its rim. */
+    /** The stick's four key names (up, down, left, right) at its rim, or a controller stick's side. */
     private fun stickLabels(p: PadRect): List<Label> {
         val arrows = assigns[p.c.id]?.stickArrows == true
+        val stick = assigns[p.c.id]?.stickPad ?: StickPad.NONE
         val names = if (arrows) listOf("↑", "↓", "←", "→") else GamePadStore.WASD.map { key(it) }
         val r = min(p.w, p.h) / 2
         val size = min(max(r * 0.14f, 11 * d), 15 * d)
         text.typeface = bold; text.textSize = size
         val ty = -(text.ascent() + text.descent()) / 2
+        // a controller's stick has no keys: its side at the rim
+        if (stick != StickPad.NONE) return listOf(label(if (stick == StickPad.LEFT) "L" else "R", p.cx, p.cy - r + r * 0.18f + ty, size, bold))
         return listOf(
             label(names[0], p.cx, p.cy - r + r * 0.18f + ty, size, bold),
             label(names[1], p.cx, p.cy + r - r * 0.18f + ty, size, bold),
@@ -798,7 +804,7 @@ class GamePadView(ctx: Context) : View(ctx) {
             val a = assigns[p.c.id]
             val hold = (a?.hold ?: Hold.HELD).name.lowercase()
             val label = when (p.c.kind) {
-                Kind.STICK -> if (a?.stickArrows == true) "arrows" else "wasd"
+                Kind.STICK -> when (a?.stickPad) { StickPad.LEFT -> "padl"; StickPad.RIGHT -> "padr"; else -> if (a?.stickArrows == true) "arrows" else "wasd" }
                 Kind.LOOK -> (a?.lookSpeed ?: 1f).toString()
                 Kind.BUTTON -> labelOf(p.c.id)
             }
@@ -826,7 +832,7 @@ class GamePadView(ctx: Context) : View(ctx) {
     private fun spokenFor(p: PadRect): String {
         val id = p.c.id
         return when (p.c.kind) {
-            Kind.STICK -> "${p.c.name}, ${if (assigns[id]?.stickArrows == true) "arrow keys" else "W A S D"}"
+            Kind.STICK -> "${p.c.name}, ${when (assigns[id]?.stickPad) { StickPad.LEFT -> "controller left stick"; StickPad.RIGHT -> "controller right stick"; else -> if (assigns[id]?.stickArrows == true) "arrow keys" else "W A S D" }}"
             Kind.LOOK -> "${p.c.name}, drag moves the mouse"
             Kind.BUTTON -> {
                 if (assigns[id]?.action == null) return "${p.c.name}, no action"

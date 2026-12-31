@@ -8,6 +8,8 @@
 #   kestrel-wine run HASH [ARGS...]   a program of programs.tsv or recent.tsv (menu entries, the manager); never asks
 #   kestrel-wine installer FILE [ARGS...]  an .exe or .msi chosen in the manager's "Run installer...", or a program's
 #                                     uninstaller with its arguments (Uninstall); never asks
+#   (open, run and installer: the first program for the .NET Framework asks to download Wine Mono, kestrel-wine-dotnet)
+#   kestrel-wine dotnet               the same question without a program ("Add .NET support" in the manager's Settings)
 #   kestrel-wine stop                 ends every Windows program of this user and Wine's background processes
 #   (open, run and installer show "Opening NAME..." (kestrel-windows-setup banner) once the program is to start: after
 #   Run in "Run this Windows program?", at once for run and installer; it closes when another window comes to the front
@@ -39,7 +41,8 @@
 # imported), .kestrel-dpi (the DPI written), .kestrel-look (a checksum of the look written from the desktop's theme: Kestrel's
 # Windows theme file drive_c/windows/resources/themes/kestrel/kestrel.msstyles, the colours, title bars and fonts),
 # .kestrel-layers (the programs whose Layers value is written: KEY, TAB, the word; a line with the key alone is DPIUNAWARE,
-# as folders set up before the Game size have it).
+# as folders set up before the Game size have it), .kestrel-dotnet (the version of Wine Mono in the folder, once it is
+# registered: programs then start with Wine's mscoree, which is off without it, as it would ask to download Mono itself).
 #
 # Set-up: the bundle's template/ is copied, then every file template/.copies lists is copied from wine/ (real copies, no
 # links), then the per-user fix-ups (the user's own folder name, the drive links, the Documents, Downloads, Music,
@@ -60,13 +63,16 @@ MANAGER=$KW/bin/kestrel-windows-apps
 # Kestrel's Windows theme in the desktop theme's look (run with python3), or in tests a program named by KESTREL_WINE_THEME_CMD
 THEME=$KW/bin/kestrel-wine-theme THEME_CMD=
 [ -z "${KESTREL_WINE_TEST:-}" ] || THEME_CMD=${KESTREL_WINE_THEME_CMD:-}
+# .NET programs and the download for them (run with python3), or in tests a program named by KESTREL_WINE_DOTNET_CMD
+DOTNET=$KW/bin/kestrel-wine-dotnet DOTNET_CMD=
+[ -z "${KESTREL_WINE_TEST:-}" ] || DOTNET_CMD=${KESTREL_WINE_DOTNET_CMD:-}
 TAB=$(printf '\t')
 NL='
 '
 # Wine's own programs that run beside the ones a person opened: the bundle's list (share/wine-services.list)
 SERVICES=" $(grep -v '^#' "$KW/share/wine-services.list" 2>/dev/null | tr '\n' ' ')"
 [ "$SERVICES" != " " ] || SERVICES=' wineserver '
-DLLS_D3D=d3d8,d3d9,d3d10core,d3d11,dxgi
+DLLS_D3D=d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core
 LAYERS_KEY='HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
 
 say_err() { printf 'kestrel-wine: %s\n' "$*" >&2; }
@@ -149,9 +155,11 @@ options_of() { # KEY
 env_for() { # RENDERER [THEME]
     printf 'WINEPREFIX=%s\n' "$PFX"
     printf 'PATH=%s\n' "$WINE_DIR/bin:${PATH:-/usr/bin:/bin}"
+    ef_off=mscoree,mshtml
+    [ ! -s "$PFX/.kestrel-dotnet" ] || ef_off=mshtml
     case $1 in
-        opengl) printf 'WINEDLLOVERRIDES=mscoree,mshtml=;%s=b\n' "$DLLS_D3D" ;;
-        *) printf 'WINEDLLOVERRIDES=mscoree,mshtml=;%s=n,b\n' "$DLLS_D3D" ;;
+        opengl) printf 'WINEDLLOVERRIDES=%s=;%s=b\n' "$ef_off" "$DLLS_D3D" ;;
+        *) printf 'WINEDLLOVERRIDES=%s=;%s=n,b\n' "$ef_off" "$DLLS_D3D" ;;
     esac
     printf 'WINEDEBUG=%s\n' "${KESTREL_WINEDEBUG:--all}"
     if [ "${2:-auto}" = light ]; then echo "WINE_THEME_COLOR=Light"; else echo "-WINE_THEME_COLOR"; fi
@@ -322,7 +330,7 @@ with_progress() { # CMD...
         wp_rc=$(mktemp) || return 1
         # (a start holding the lock names itself as the one showing the window, for the starts that wait)
         [ -z "${LOCK_HELD:-}" ] || echo "$$" > "$CONF/setup-ui" 2>/dev/null
-        { trap '' PIPE; "$@" 3>&1 >&2; echo $? > "$wp_rc"; } | "$SETUP_UI" progress "Setting up Windows apps" 9>&- >/dev/null 2>&1
+        { trap '' PIPE; "$@" 3>&1 >&2; echo $? > "$wp_rc"; } | "$SETUP_UI" progress "${PROGRESS_TITLE:-Setting up Windows apps}" 9>&- >/dev/null 2>&1
         [ -z "${LOCK_HELD:-}" ] || rm -f "$CONF/setup-ui"
         wp_s=$(cat "$wp_rc"); rm -f "$wp_rc"
         # the set-up window is gone: the banner again while the start goes on (settings, size, the program)
@@ -358,6 +366,15 @@ ui_error() {
 ui_ask() { # FILE
     if ui_ok; then "$SETUP_UI" ask "$1" 9>&- >/dev/null 2>&1; return $?; fi
     say_err "not started: $1 was never run before, and there is no display to ask on"
+    return 1
+}
+
+# 0 for Download, Try again
+ui_dotnet() { # MODE (dotnet|dotnet-failed) [NAME|DETAIL]
+    banner_stop
+    if ui_ok; then "$SETUP_UI" "$@" 9>&- >/dev/null 2>&1; return $?; fi
+    case $1 in dotnet) say_err "${2:-this} needs .NET support, and there is no display to ask on" ;;
+        *) say_err ".NET support could not be added: ${2:-}" ;; esac
     return 1
 }
 
@@ -481,6 +498,9 @@ settings_behind() {
 settings_sync() {
     ss_rev=$(settings_behind) || return 0
     w_bounded regedit /S "$(zpath "$KW/share/kestrel-settings.reg")" > /dev/null 2>&1 || return 1
+    # Wine writes the registry to disk when it ends, and its services read their settings when they start: wait for that end,
+    # but not long, as other programs may be open
+    if command -v timeout >/dev/null 2>&1; then timeout 10 "$WINE_DIR/bin/wineserver" -w 9>&- || :; fi
     echo "$ss_rev" > "$PFX/.kestrel-settings-rev"
 }
 # one round: set up, check, update, settings
@@ -490,9 +510,46 @@ folder_check() {
     if needs_update; then with_progress folder_update || return 1; fi
     settings_sync
 }
+# --- an installer's "continue at the next start" entry (RunOnce, "/burn.runonce": the installers made with WiX). Wine runs
+# those before anything else starts and waits for them, so one that hangs holds up every Windows program. With no Windows
+# program running, the launcher takes them out of the registry and starts them itself, beside the program, once: an entry
+# that comes back unchanged never finished and is dropped.
+runonce_take() {
+    ro_reg=$PFX/system.reg ro_tried=$PFX/.kestrel-runonce ro_p=$PFX/.kestrel-runonce-pending
+    [ -f "$ro_reg" ] && [ -z "$(wine_procs)" ] || return 0
+    # one pattern for what is read and what is removed: only an entry that can be started again here
+    ro_pat='^"[^"]*"="\\"[^"]*\\" /burn\.runonce"$'
+    ro_lines=$(sed -n "\\#$ro_pat#p" "$ro_reg")
+    if [ -z "$ro_lines" ]; then
+        # (entries taken and not started yet stay for the next start)
+        [ -s "$ro_p" ] || rm -f "$ro_tried"
+        return 0
+    fi
+    # the registry file is replaced only by a whole copy without those lines
+    ro_t=$(mktemp "$ro_reg.XXXXXX") || return 0
+    if sed "\\#$ro_pat#d" "$ro_reg" > "$ro_t" &&
+        [ $(($(wc -l < "$ro_t") + $(printf '%s\n' "$ro_lines" | wc -l))) -eq "$(wc -l < "$ro_reg")" ] &&
+        printf '%s\n' "$ro_lines" | while IFS= read -r ro_l; do
+            grep -qxF -e "$ro_l" "$ro_tried" 2>/dev/null || printf '%s\n' "$ro_l"
+        done | sed -n 's/^"[^"]*"="\\"\(.*\)\\" \/burn\.runonce"$/\1/p' | sed 's/\\\\/\\/g' >> "$ro_p" &&
+        mv -f "$ro_t" "$ro_reg"; then
+        printf '%s\n' "$ro_lines" > "$ro_tried"
+    else
+        rm -f "$ro_t"
+    fi
+}
+runonce_resume() {
+    ro_p=$PFX/.kestrel-runonce-pending
+    [ -s "$ro_p" ] || return 0
+    while IFS= read -r ro_c; do
+        ( w "$ro_c" /burn.runonce < /dev/null > /dev/null 2>&1 & )
+    done < "$ro_p"
+    rm -f "$ro_p"
+}
 # with the lock held: the folder exists, matches the bundle and has Kestrel's settings
 folder_ready() {
     fr_n=0
+    runonce_take
     while :; do
         folder_check && return 0
         fr_n=$((fr_n + 1))
@@ -508,10 +565,70 @@ folder_ready() {
     done
 }
 
+# --- .NET Framework programs (kestrel-wine-dotnet): Wine Mono in the folder's C:\windows\mono, downloaded when asked for
+dotnet_help() {
+    if [ -n "$DOTNET_CMD" ]; then "$DOTNET_CMD" "$@"; return; fi
+    command -v python3 >/dev/null 2>&1 && [ -f "$DOTNET" ] || return 1
+    python3 -I "$DOTNET" "$@"
+}
+dotnet_there() { [ -s "$PFX/.kestrel-dotnet" ]; }
+DOTNET_NDP='HKLM\Software\Microsoft\NET Framework Setup\NDP\v4\Full'
+dotnet_fetch() { dotnet_help fetch "$PFX" "$HOME/.cache/kestrel/dotnet" >&3 2> "$DOTNET_ERR"; }
+# with the lock held: unpacks and registers it. Other Windows programs may be open: nothing here ends them
+dotnet_add() {
+    da_v=$(dotnet_help version) && [ -n "$da_v" ] || return 1
+    # (files that are there from a try that only failed to register are used as they are)
+    if [ ! -f "$PFX/drive_c/windows/mono/mono-2.0/bin/libmono-2.0-arm64.dll" ]; then
+        dotnet_help unpack "$PFX" "$HOME/.cache/kestrel/dotnet" >&3 2> "$DOTNET_ERR" 9>&- || return 1
+    fi
+    step 90 "Adding .NET to the Windows folder"
+    # (without a display, as folder_update: nothing of Wine's shows. Wine's mscoree installs Mono's own small package)
+    (
+        WAYLAND_DISPLAY=/nonexistent/kestrel-no-display; WINEDLLOVERRIDES="mshtml=;$DLLS_D3D=n,b"
+        export WAYLAND_DISPLAY WINEDLLOVERRIDES
+        if command -v timeout >/dev/null 2>&1; then
+            timeout "$STEP_WAIT" "$WINE_DIR/bin/wine" rundll32 mscoree.dll,DllRegisterServer 9>&-
+        else
+            w rundll32 mscoree.dll,DllRegisterServer
+        fi
+        # (its status does not tell whether the package went in: the .NET version it registers does)
+        w reg query "$DOTNET_NDP" /v Release
+    ) > /dev/null 2>&1 || { echo "Wine Mono could not be registered." > "$DOTNET_ERR"; return 1; }
+    echo "$da_v" > "$PFX/.kestrel-dotnet"
+    step 100 "Done"
+}
+dotnet_try() {
+    with_progress dotnet_fetch || return 1
+    # (from here as every start: another one may have set up the folder, deleted it or added .NET meanwhile)
+    lock_take || { echo "Another Windows program is being set up." > "$DOTNET_ERR"; return 1; }
+    folder_ready || return 1
+    dotnet_there || with_progress dotnet_add
+}
+# asks and adds it, without the lock while it waits for the person or the network; 0 with the lock held, 1 without it when the
+# person said no or it failed
+dotnet_offer() { # [NAME]
+    lock_drop
+    do_name=${BANNER_NAME:-}
+    ui_dotnet dotnet "$@" || return 1
+    DOTNET_ERR=$(mktemp) || return 1
+    BANNER_NAME= PROGRESS_TITLE="Adding .NET support"
+    while :; do
+        : > "$DOTNET_ERR"
+        dotnet_try; do_rc=$?
+        [ "$do_rc" != 0 ] || break
+        lock_drop
+        ui_dotnet dotnet-failed "$(tail -n 1 "$DOTNET_ERR")" || break
+    done
+    BANNER_NAME=$do_name PROGRESS_TITLE=
+    rm -f "$DOTNET_ERR"
+    return "$do_rc"
+}
+
 # --- the size of Windows programs (DPI)
-# the scale the size setting asks for: a fixed size, else the desktop's (KDE: kscreen-doctor, GNOME: Mutter; XFCE and the
-# others, and KDE or GNOME when their tool is missing, fails or names no scale: the first line of Kestrel's /run/kestrel/scale),
-# else 1
+# the scale the size setting asks for: a fixed size, else the desktop's (KDE: the scale KWin gives X11 programs, which it
+# keeps in kwinrc, else kscreen-doctor's; GNOME: Mutter; XFCE and the others, and KDE or GNOME when their tools are missing,
+# fail or name no scale: the first line of Kestrel's /run/kestrel/scale), else 1. KWin 6.8 in Kestrel's window takes the
+# window's scale by itself and names 1 for its screen (kscreen-doctor), whatever it draws with
 wanted_scale() {
     ws_size=$(awk '$1 == "size" { v = $2 } END { print v }' "$CONF/settings" 2>/dev/null)
     case $ws_size in
@@ -519,7 +636,8 @@ wanted_scale() {
     esac
     ws_v=
     case ${XDG_CURRENT_DESKTOP:-} in
-        *KDE*) ! command -v kscreen-doctor >/dev/null 2>&1 || ws_v=$(scale_ok "$(kscreen-doctor -j 2>/dev/null | scale_kde)") ;;
+        *KDE*) ! command -v kreadconfig6 >/dev/null 2>&1 || ws_v=$(scale_ok "$(kreadconfig6 --file kwinrc --group Xwayland --key Scale 2>/dev/null)")
+            [ -n "$ws_v" ] || ! command -v kscreen-doctor >/dev/null 2>&1 || ws_v=$(scale_ok "$(kscreen-doctor -j 2>/dev/null | scale_kde)") ;;
         *GNOME*) ! command -v gdbus >/dev/null 2>&1 || ws_v=$(scale_ok "$(gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
                 --object-path /org/gnome/Mutter/DisplayConfig \
                 --method org.gnome.Mutter.DisplayConfig.GetCurrentState 2>/dev/null | scale_gnome)") ;;
@@ -699,6 +817,9 @@ menu_watch() {
 start_program() { # KEY WINPATH KIND (exe|msi) RUNHASH ARGFILE [ARGS...]
     sp_key=$1 sp_win=$2 sp_kind=$3 sp_hash=$4 sp_argf=$5
     shift 5
+    if [ "$sp_kind" = exe ] && ! dotnet_there && dotnet_help check "$(unix_path "$sp_win")" 2>/dev/null; then
+        dotnet_offer "${sp_win##*\\}" || { BANNER_NAME=; return 1; }
+    fi
     set -- $(options_of "$sp_key") "$@"
     sp_size=$1 sp_rend=$2 sp_theme=$3
     shift 3
@@ -724,6 +845,7 @@ start_program() { # KEY WINPATH KIND (exe|msi) RUNHASH ARGFILE [ARGS...]
     ) &
     sp_pid=$!
     exec 8<&-
+    runonce_resume
     # Wine's menu builder writes visible entries while an installer runs: the watcher hides them (and writes Kestrel's)
     # within seconds, not only after the installer ends
     menu_watch
@@ -853,6 +975,12 @@ cmd_restart() {
     done
     rm -rf "$cr_keep"
 }
+cmd_dotnet() {
+    ! dotnet_there || return 0
+    base_env
+    dotnet_offer || return 1
+    lock_drop
+}
 cmd_dpi() { echo "$(wanted_dpi) $(written_dpi)"; }
 cmd_status() {
     # (the manager asks every few seconds while it is shown: the files of programs that ended go)
@@ -870,11 +998,12 @@ main() {
         open) cmd_open "$@" ;;
         run) cmd_run "$@" ;;
         installer) cmd_installer "$@" ;;
+        dotnet) cmd_dotnet ;;
         stop) cmd_stop ;;
         restart) cmd_restart ;;
         dpi) cmd_dpi ;;
         status) cmd_status ;;
-        *) echo "usage: kestrel-wine open FILE [ARGS...] | run HASH [ARGS...] | installer FILE [ARGS...] | stop | restart | dpi | status" >&2
+        *) echo "usage: kestrel-wine open FILE [ARGS...] | run HASH [ARGS...] | installer FILE [ARGS...] | dotnet | stop | restart | dpi | status" >&2
            exit 2 ;;
     esac
 }

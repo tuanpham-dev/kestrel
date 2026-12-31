@@ -10,11 +10,15 @@ enum class Kind { STICK, BUTTON, LOOK }
 /** How a control is drawn and hit: the five shapes. */
 enum class Shape { CIRCLE, RECT, PILL, SHOULDER_L, SHOULDER_R }
 
-/** What a button does: a key, two to four different keys pressed in order, or a mouse button (evdev 272 left, 273 right, 274 middle). */
+/**
+ * What a button does: a key, two to four different keys pressed in order, a mouse button (evdev 272 left, 273 right, 274 middle), or a
+ * button of the virtual controller ([app.kestrel.linux.pad.PadCode]).
+ */
 sealed class Action {
     data class Key(val code: Int) : Action()
     data class Combo(val codes: List<Int>) : Action()
     data class Mouse(val button: Int) : Action()
+    data class Pad(val code: Int) : Action()
 }
 
 /** How a button holds its action. */
@@ -57,13 +61,23 @@ data class PadBox(val l: Float, val t: Float, val r: Float, val b: Float) {
     fun overlaps(o: PadBox, tol: Float = 0.5f) = l < o.r - tol && o.l < r - tol && t < o.b - tol && o.t < b - tol
 }
 
-/** What a control is set to: [action] (null for the stick and the look area), [hold], the stick's keys ([stickArrows]) and the look speed. */
+/** What a stick moves: four keys, or a stick of the virtual controller. */
+enum class StickPad { NONE, LEFT, RIGHT }
+
+/**
+ * What a control is set to: [action] (null for the stick and the look area), [hold], the stick's keys ([stickArrows]) or, instead of
+ * keys, the controller stick it is ([stickPad]), and the look speed.
+ */
 data class Assign(
     val action: Action? = null,
     val hold: Hold = Hold.HELD,
     val stickArrows: Boolean = false,
     val lookSpeed: Float = 1f,
-)
+    val stickPad: StickPad = StickPad.NONE,
+) {
+    /** It sends to the virtual controller. */
+    val usesPad: Boolean get() = action is Action.Pad || stickPad != StickPad.NONE
+}
 
 /** The default arrangements (tablet, phone landscape, portrait) and the 44 dp minimum. */
 object GamePadLayout {
@@ -88,10 +102,14 @@ object GamePadLayout {
         "l1", "l2", "r1", "r2", "select", "start", "combo", "look",
     )
 
+    /** The controls only the Game controller layout has ([PadDocs.controller]), at [extras]' places; it has no look area and no combination. */
+    val EXTRA_IDS = listOf("rstick", "l3", "r3")
+
     fun kindOf(id: String): Kind? = when (id) {
         "stick" -> Kind.STICK
         "look" -> Kind.LOOK
-        in IDS -> Kind.BUTTON
+        "rstick" -> Kind.STICK
+        in IDS, in EXTRA_IDS -> Kind.BUTTON
         else -> null
     }
 
@@ -265,6 +283,29 @@ object GamePadLayout {
             val (x, y) = if (arr == "portrait") inside(c.x * wDp, c.y * hDp, w, h, wDp, hDp) else c.x to c.y
             c.copy(x = x, y = y, size = h / short, aspect = w / h)
         }
+    }
+
+    /**
+     * The places of [EXTRA_IDS] among the default controls: the right stick between the D-pad and the face buttons (in portrait where
+     * the look area is), L3 and R3 above the D-pad and the right stick, each at the nearest place free of the others.
+     */
+    internal fun extras(arr: String, wDp: Int, hDp: Int, tablet: Boolean): List<Control> {
+        val b = Builder(wDp.toFloat(), hDp.toFloat())
+        val box = HashMap<String, PadBox>()
+        for (c in defaults(arr, wDp, hDp)) if (c.id != "combo") PadMove.rect(c, wDp, hDp).let { box[c.id] = it; if (c.id != "look") b.boxes += it }
+        val s = scaleOf(arr, wDp, hDp)
+        val top = PadMove.STRIP_TOP + PadMove.stripHeight(tablet)
+        val gap = 8f
+        val dUp = box.getValue("dpad_up"); val dRight = box.getValue("dpad_right"); val x = box.getValue("x"); val look = box.getValue("look")
+        val size = max(if (arr == "portrait") 130f * s else 160f * s, 88f)
+        val small = max((if (arr == "portrait") 46f else 52f) * s, MIN_DP)
+        val cx = if (arr == "portrait") (look.l + look.r) / 2 else x.l - gap * 2 - size / 2
+        val cy = if (arr == "portrait") (look.t + look.b) / 2 else (dRight.t + dRight.b) / 2
+        b.addFree("rstick", "Right stick", cx, cy, size, size, PadAnchor.RIGHT, top, gap)
+        val r = b.boxes.last()
+        b.addFree("l3", "L3", (dUp.l + dUp.r) / 2, dUp.t - gap - small / 2, small, small, PadAnchor.LEFT, top, gap)
+        b.addFree("r3", "R3", (r.l + r.r) / 2, r.t - gap - small / 2, small, small, PadAnchor.RIGHT, top, gap)
+        return b.out
     }
 
     // The centre nearest ([cx], [cy]) dp that keeps a [w] by [h] box EDGE_DP inside the frame (as fractions); on an axis the frame is
@@ -456,6 +497,9 @@ class GamePadState(
         data class KeyUp(val code: Int) : Effect()
         data class ButtonDown(val button: Int) : Effect()
         data class ButtonUp(val button: Int) : Effect()
+        data class PadButton(val code: Int, val down: Boolean) : Effect()
+        /** The controller's stick, [x] and [y] in -1..1 (right and down positive). */
+        data class PadStick(val right: Boolean, val x: Float, val y: Float) : Effect()
         data class Motion(val dx: Float, val dy: Float) : Effect()
         data class Tap(val x: Float, val y: Float) : Effect()
         object Repaint : Effect() { override fun toString() = "Repaint" }
@@ -485,6 +529,7 @@ class GamePadState(
         var rep: Rep? = null              // BUTTON + REPEAT
         var cx = 0f; var cy = 0f; var radius = 1f
         var stickKeys: List<Int> = emptyList()
+        var stickPad = StickPad.NONE
         var sector = -1
         var speed = 1f
         var lastX = x0; var lastY = y0
@@ -495,6 +540,7 @@ class GamePadState(
     private val ptrs = HashMap<Int, Ptr>()
     private val keyCount = HashMap<Int, Int>()
     private val buttonCount = HashMap<Int, Int>()
+    private val padCount = HashMap<Int, Int>()
     private val toggled = LinkedHashMap<String, Action>()
 
     fun isOn(id: String) = toggled.containsKey(id)
@@ -510,6 +556,7 @@ class GamePadState(
             is Action.Key -> pressKey(a.code)
             is Action.Combo -> a.codes.forEach { pressKey(it) }
             is Action.Mouse -> if (buttonCount.merge(a.button, 1, Int::plus) == 1) out(Effect.ButtonDown(a.button))
+            is Action.Pad -> if (padCount.merge(a.code, 1, Int::plus) == 1) out(Effect.PadButton(a.code, true))
         }
     }
 
@@ -520,6 +567,10 @@ class GamePadState(
             is Action.Mouse -> {
                 val n = (buttonCount[a.button] ?: 0) - 1
                 if (n <= 0) { buttonCount.remove(a.button); if (n == 0) out(Effect.ButtonUp(a.button)) } else buttonCount[a.button] = n
+            }
+            is Action.Pad -> {
+                val n = (padCount[a.code] ?: 0) - 1
+                if (n <= 0) { padCount.remove(a.code); if (n == 0) out(Effect.PadButton(a.code, false)) } else padCount[a.code] = n
             }
         }
     }
@@ -560,6 +611,8 @@ class GamePadState(
             Kind.STICK -> {
                 p.cx = cx; p.cy = cy; p.radius = max(radius, 1f)
                 p.stickKeys = if (a.stickArrows) GamePadStore.ARROWS else GamePadStore.WASD
+                p.stickPad = a.stickPad
+                if (a.stickPad != StickPad.NONE) out(Effect.Tick)
                 stickTo(p, x, y)
             }
             Kind.LOOK -> p.speed = a.lookSpeed
@@ -611,6 +664,7 @@ class GamePadState(
                 val changed = p.sector != -1
                 for (c in keysOf(p, p.sector).asReversed()) releaseKey(c)
                 p.sector = -1
+                centre(p)
                 if (changed) out(Effect.Repaint)
             }
             Kind.LOOK -> {}
@@ -634,7 +688,7 @@ class GamePadState(
         ptrs.clear()
         for (p in all) when (p.kind) {
             Kind.BUTTON -> { p.held?.let { release(it) }; p.rep?.let { if (it.isDown) release(it.action) } }
-            Kind.STICK -> { for (c in activeKeys(p).asReversed()) releaseKey(c); p.sector = -1 }
+            Kind.STICK -> { for (c in activeKeys(p).asReversed()) releaseKey(c); p.sector = -1; centre(p) }
             Kind.LOOK -> {}
         }
         for (a in toggled.values.toList()) release(a)
@@ -642,7 +696,8 @@ class GamePadState(
         // anything still counted (a shared key whose owner was already gone) must not stay down
         for (c in keyCount.keys.sorted()) out(Effect.KeyUp(c))
         for (b in buttonCount.keys.sorted()) out(Effect.ButtonUp(b))
-        keyCount.clear(); buttonCount.clear()
+        for (b in padCount.keys.sorted()) out(Effect.PadButton(b, false))
+        keyCount.clear(); buttonCount.clear(); padCount.clear()
         if (had) out(Effect.Repaint)
     }
 
@@ -683,7 +738,18 @@ class GamePadState(
 
     private fun activeKeys(p: Ptr): List<Int> = keysOf(p, p.sector)
 
+    private fun centre(p: Ptr) { if (p.stickPad != StickPad.NONE) out(Effect.PadStick(p.stickPad == StickPad.RIGHT, 0f, 0f)) }
+
+    // A controller's stick: the distance from the centre counts, full at PAD_FULL of the radius, from the edge of a small dead zone
+    private fun padTo(p: Ptr, x: Float, y: Float) {
+        val dx = (x - p.cx) / p.radius; val dy = (y - p.cy) / p.radius
+        val r = hypot(dx, dy)
+        val v = ((r - PAD_DEAD) / (PAD_FULL - PAD_DEAD)).coerceIn(0f, 1f)
+        out(if (v == 0f) Effect.PadStick(p.stickPad == StickPad.RIGHT, 0f, 0f) else Effect.PadStick(p.stickPad == StickPad.RIGHT, dx / r * v, dy / r * v))
+    }
+
     private fun stickTo(p: Ptr, x: Float, y: Float) {
+        if (p.stickPad != StickPad.NONE) { padTo(p, x, y); return }
         val next = sectorOf(p, x, y)
         if (next == p.sector) return
         val old = keysOf(p, p.sector)
@@ -700,5 +766,7 @@ class GamePadState(
         const val LONG_MS = 450L
         const val REPEAT_MS = 50L
         const val DEAD = 0.25f
+        const val PAD_DEAD = 0.08f
+        const val PAD_FULL = 0.85f
     }
 }

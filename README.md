@@ -40,7 +40,9 @@ desktop in an Android window, and a Mesa build that uses the device's Adreno GPU
 ## Supported devices
 
 - Android 12 (API 31) or later, on a 64-bit ARM (arm64) device.
-- GPU acceleration needs a Qualcomm Adreno GPU; elsewhere the desktop draws in software.
+- GPU acceleration: Qualcomm Adreno GPUs draw through Turnip. On Mali, Xclipse and PowerVR GPUs, Linux programs
+  draw through Android's own Vulkan driver (Venus, experimental and not yet tested on those chips; reports
+  welcome). If that driver fails its check at the start of a session, the desktop draws in software.
 - Checked on a Samsung Galaxy Note10+ (Android 12, kernel 4.14) and a Samsung Galaxy Tab S9 Ultra (Android 14).
 - Image signatures are checked by the app's own Ed25519 verifier on every Android version (no dependence on the
   platform's crypto provider).
@@ -195,7 +197,7 @@ with `tools/publish-mesa.sh` (it uploads both), and `mesa/package.lock` is then 
 ### Windows apps
 
 "Windows apps" in Install apps adds a bundle to a Linux system: an ARM64 build of Wine with FEX (x64 programs) and
-Box64 (x86 programs) as its emulators, DXVK for Direct3D 8 to 11, and Kestrel's helpers from `guest/windows/` (the
+Box64 (x86 programs) as its emulators, DXVK for Direct3D 8 to 11, VKD3D-Proton for Direct3D 12, and Kestrel's helpers from `guest/windows/` (the
 launcher `kestrel-wine`, the menu sync and the "Windows apps" window). It is unpacked to `/opt/kestrel-windows` and
 nothing of it is in the APK. Windows programs run as desktop windows on Wayland, sized to Kestrel's display scale.
 Without root they start more slowly than with it, as every Linux program does in that mode.
@@ -210,8 +212,12 @@ windows/build.sh --helpers-only OLD OUT      # repacks an existing bundle with t
 
 Bump `KESTREL_REVISION` in `windows/pins.sh` first; the bundle's values then go into `windows/package.lock` and the
 app catalog's `windows-apps.app` (`tools/catalog.sh bump`), and `tools/publish-windows.sh` uploads it. The licence
-texts of Wine, FEX, Box64, DXVK and the libraries in them travel with the bundle in
+texts of Wine, FEX, Box64, DXVK, VKD3D-Proton and the libraries in them travel with the bundle in
 `/opt/kestrel-windows/share/licenses` and are listed in `THIRD-PARTY-NOTICES.md`.
+
+Programs for Microsoft's .NET Framework need Wine Mono, which is not in the bundle: `kestrel-wine` offers to download it
+from winehq.org into the user's Windows folder when the first such program is opened (`guest/windows/kestrel-wine-dotnet`
+holds its version and checksum; change them with Wine's).
 
 Windows programs count towards Android's process limit like the rest of the desktop: with Android's defaults the
 whole Linux session, Windows programs included, is stopped (on Android 14, about a minute and a half after Notepad++
@@ -270,8 +276,8 @@ Google's Play libraries in the Google Play build.
 The runtime is a fork of Burrow (GPL-3.0) at
 [github.com/tuanpham-dev/kestrel-burrow](https://github.com/tuanpham-dev/kestrel-burrow); Kestrel's Mesa patches are
 under Mesa's MIT licence. The Windows apps bundle is not part of the APK; its components (Wine under
-LGPL-2.1-or-later with Kestrel's patches in `windows/patches/wine/`, FEX, Box64, DXVK and the libraries in them) and
-their licences are listed in the same notices file and shipped in the bundle.
+LGPL-2.1-or-later with Kestrel's patches in `windows/patches/wine/`, FEX, Box64, DXVK, VKD3D-Proton and the libraries in
+them) and their licences are listed in the same notices file and shipped in the bundle.
 
 ## Problems and changes
 

@@ -1,0 +1,65 @@
+egl, glx: keep Zink and kopper when there is no usable DRM device
+
+A Kestrel session on a phone GPU that Kestrel reaches through Venus has no render node
+and no DRI3 on the X server (Xwayland without glamor). Mesa then dropped Zink:
+
+ - EGL: eglInitialize()'s retry sequence went from "Zink on the DRM path" straight to
+   "Zink off, software forced", so the drisw swrast display used Zink as a plain gallium
+   driver; its back buffers are never presented (zink_flush_frontbuffer skips resources
+   that are not swapchain images), and every Wayland/X11 EGL window stayed zero-filled.
+   A step is added between the two: Zink on with ForceSoftware, which makes the
+   platform's software display path select kopper (dri2_detect_swrast_kopper), so frames
+   present through the Vulkan WSI (the shm/xcb software path), as vkcube's do. Skipped
+   when GALLIUM_DRIVER names another driver or LIBGL_KOPPER_DISABLE is set. A first
+   attempt that succeeds (a Turnip session with its render node) never reaches it.
+ - GLX: with Zink requested and no DRI3 multibuffer, __glXInitialize() failed with
+   "DRI3 not available" and glxgears found no visual. Kopper presents through the Vulkan
+   WSI and does not need DRI3, so Zink now stays on and the drisw screen creates it;
+   LIBGL_KOPPER_DISABLE keeps the old error.
+
+--- a/src/egl/main/eglapi.c
++++ b/src/egl/main/eglapi.c
+@@ -703,6 +703,18 @@
+                disp->Options.Zink = EGL_TRUE;
+                success = _eglDriver.Initialize(disp);
+             }
++            const char *gallium_driver = os_get_option("GALLIUM_DRIVER");
++            if (!success &&
++                (!gallium_driver || !strcmp(gallium_driver, "zink")) &&
++                !debug_get_bool_option("LIBGL_KOPPER_DISABLE", false)) {
++               /* No usable DRM device (a virtual or absent render node):
++                * keep Zink with ForceSoftware, which selects the platform's
++                * software display path where kopper presents through the
++                * Vulkan WSI, instead of dropping to the CPU renderer. */
++               disp->Options.Zink = EGL_TRUE;
++               disp->Options.ForceSoftware = EGL_TRUE;
++               success = _eglDriver.Initialize(disp);
++            }
+             if (!success) {
+                disp->Options.Zink = EGL_FALSE;
+                disp->Options.ForceSoftware = EGL_TRUE;
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -1028,12 +1028,17 @@
+ #if !defined(GLX_USE_APPLEGL)
+    if (!dpyPriv->has_multibuffer && glx_accel && !debug_get_bool_option("LIBGL_KOPPER_DRI2", false)) {
+       if (glx_driver & GLX_DRIVER_ZINK_YES) {
+-         /* only print error if zink was explicitly requested */
+-         CriticalErrorMessageF("DRI3 not available\n");
+-         goto init_fail;
++         /* Kestrel: kopper presents through the Vulkan WSI and does not need
++          * DRI3, so an explicitly requested Zink stays on (drisw screen). */
++         if (debug_get_bool_option("LIBGL_KOPPER_DISABLE", false)) {
++            /* only print error if zink was explicitly requested */
++            CriticalErrorMessageF("DRI3 not available\n");
++            goto init_fail;
++         }
++      } else {
++         /* if no dri3 and not using dri2, disable zink */
++         glx_driver &= ~GLX_DRIVER_ZINK_INFER;
+       }
+-      /* if no dri3 and not using dri2, disable zink */
+-      glx_driver &= ~GLX_DRIVER_ZINK_INFER;
+    }
+ #endif
+ 

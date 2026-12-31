@@ -176,6 +176,29 @@ fn activation_raises_window() {
     assert_eq!(srv.last_scene().layers.last().unwrap().surface.protocol_id(), a.surface.id().protocol_id());
 }
 
+/// In app windows (DeX) the window that asked comes to the front, not one that was open above it.
+#[test]
+fn activation_in_app_windows_brings_that_window_forward() {
+    use kestrel_compositor::backend::WindowEvent;
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    srv.run(|k| k.set_per_app(true));
+    let act: XdgActivationV1 = c.registry.bind(&c.qh, 1..=1, ()).unwrap();
+    let a = c.map_toplevel(100, 100, 1);
+    let _b = c.map_toplevel(100, 100, 2);
+    let _c = c.map_toplevel(100, 100, 3);
+    c.roundtrip();
+    let first = srv.window_events().iter().find_map(|e| if let WindowEvent::Open { id, .. } = e { Some(*id) } else { None }).unwrap();
+    let tok = act.get_activation_token(&c.qh, ());
+    tok.commit();
+    c.roundtrip();
+    let token = c.app.activation_tokens.last().cloned().expect("token");
+    act.activate(token, &a.surface);
+    c.roundtrip();
+    let forward: Vec<_> = srv.window_events().iter().filter(|e| matches!(e, WindowEvent::Activate { .. })).cloned().collect();
+    assert_eq!(forward, vec![WindowEvent::Activate { id: first }]);
+}
+
 #[test]
 fn input_protocol_objects_round_trip() {
     // pointer-constraints, relative-pointer, gestures, tablet, cursor-shape, text-input v3,

@@ -31,7 +31,7 @@
 #   tools/test-pc-keyboard.sh SERIAL card-tap KEY         taps a row or button of the open card (`row KEY ...` in `state`: button stick look dpad diamond row cancel; n2..n6 horizontal vertical back add)
 #   tools/test-pc-keyboard.sh SERIAL pad-add KIND [N h|v] Edit mode: Add, then KIND (button stick look dpad diamond row; a row with N keys, horizontal or vertical)
 #   tools/test-pc-keyboard.sh SERIAL name-type TEXT       types TEXT (letters, digits, space, hyphen) on the open name card's own keyboard
-#   tools/test-pc-keyboard.sh SERIAL layout-new NAME gamepad|copy|blank  the layout list's New layout (opens the list from the name pill if needed)
+#   tools/test-pc-keyboard.sh SERIAL layout-new NAME gamepad|controller|copy|blank  the layout list's New layout (opens the list from the name pill if needed)
 #   tools/test-pc-keyboard.sh SERIAL layout-use NAME      makes the layout NAME current from the list (opens it from the name pill if needed)
 #   tools/test-pc-keyboard.sh SERIAL pad-reset            removes the saved Game layouts (one layout "Gamepad" with the defaults, as a fresh install)
 #   tools/test-pc-keyboard.sh SERIAL pad-v1 FILE          FILE's text becomes the old v1 store (pc_kbd_pad) and is migrated as on the upgrade
@@ -274,7 +274,7 @@ case $CMD in
     done ;;
   layout-new|layout-use)
     if [ "$CMD" = layout-new ]; then
-      [ $# -eq 2 ] && [[ $2 =~ ^(gamepad|copy|blank)$ ]] || { echo "layout-new NAME gamepad|copy|blank" >&2; exit 2; }
+      [ $# -eq 2 ] && [[ $2 =~ ^(gamepad|controller|copy|blank)$ ]] || { echo "layout-new NAME gamepad|controller|copy|blank" >&2; exit 2; }
     else [ $# -eq 1 ] || { echo "layout-use NAME" >&2; exit 2; }; fi
     [[ $1 =~ ^[A-Za-z0-9\ -]+$ ]] || { echo "NAME: letters, digits, space, hyphen" >&2; exit 2; }
     state | grep -q '^card list' || { "$0" "$SERIAL" strip name; sleep 0.6; }
@@ -282,7 +282,7 @@ case $CMD in
     if [ "$CMD" = layout-new ]; then
       "$0" "$SERIAL" card-tap new; sleep 0.6
       "$0" "$SERIAL" name-type "$1"
-      # Gamepad defaults is chosen already, so only a choice that is not can fail the command
+      # Keys and mouse is chosen already, so only a choice that is not can fail the command
       if ! "$0" "$SERIAL" card-tap "start_$2" 2>/dev/null; then
         [ "$2" = gamepad ] || { echo "layout-new: the start choice start_$2 cannot be tapped" >&2; exit 1; }
       fi

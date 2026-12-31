@@ -83,6 +83,7 @@ pub struct Kestrel {
     _screencopy: (),
     pub xwayland: Option<crate::xwayland::XwaylandState>,
     pub xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState,
+    pub(crate) x11_grabs: crate::xwayland::X11Grabs,
     /// Bottom to top.
     pub windows: Vec<Window>,
     popups: Vec<Popup>,
@@ -140,6 +141,10 @@ pub struct Kestrel {
     pub(crate) ime_pending: Option<crate::ime::Field>,
     /// The field shown untapped because it came with neither text nor cursor (ime.rs).
     pub(crate) ime_bare: Option<crate::ime::Field>,
+    /// A field shown untapped whose app takes touch, with what is known of its text and caret (see `Kestrel::ime_tap`).
+    pub(crate) ime_untapped: Option<crate::ime::Untapped>,
+    /// When such a field that was tapped counts as tapped, unless the app answers before.
+    pub(crate) ime_tap_due: Option<(std::time::Instant, crate::ime::Field)>,
     /// The app of the last press or release (touch, click, pen tip) and when (ime.rs `note_press`).
     pub(crate) last_press: Option<(smithay::reexports::wayland_server::backend::ClientId, std::time::Instant, smithay::utils::Point<f64, smithay::utils::Logical>)>,
     /// Keycodes lent to X11 clients for typing characters the layout lacks (see `type_text`), and which typing call
@@ -220,6 +225,8 @@ pub struct Kestrel {
     pub(crate) touch_choices: std::collections::HashMap<String, crate::gesture::Handling>,
     /// The event loop's handle, for the gesture timer; None where the clock is synthetic (tests).
     pub(crate) loop_handle: Option<smithay::reexports::calloop::LoopHandle<'static, Kestrel>>,
+    /// A timer for [`Kestrel::watch_idle_rates`] is running.
+    rate_timer: bool,
     /// A pointer constraint went away: [`Kestrel::update_constraint`] runs after this dispatch.
     pub(crate) constraint_recheck: bool,
     /// CLOCK_MONOTONIC in ms, the clock of the events' times.
@@ -325,6 +332,7 @@ impl Kestrel {
             _screencopy: crate::screencopy::init(dh),
             xwayland: None,
             xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState::new::<Kestrel>(dh),
+            x11_grabs: crate::xwayland::X11Grabs::new(dh),
             windows: Vec::new(),
             popups: Vec::new(),
             excl_layer: None,
@@ -354,6 +362,8 @@ impl Kestrel {
             ime_on: false,
             ime_pending: None,
             ime_bare: None,
+            ime_untapped: None,
+            ime_tap_due: None,
             last_press: None,
             typing_x: None,
             typing_gen: 0,
@@ -393,6 +403,7 @@ impl Kestrel {
             gestures: crate::gesture::Recognizer::new(),
             touch_choices: Default::default(),
             loop_handle: None,
+            rate_timer: false,
             constraint_recheck: false,
             clock: Box::new(monotonic_ms),
             gesture_timer: None,
@@ -525,9 +536,27 @@ impl Kestrel {
     }
 
     /// A scene is waiting for the backend (it re-checks readiness on a timer, in case a latch
-    /// notification is lost).
+    /// notification is lost), a closed app window is about to be opened again, or a tapped field is about to count.
     pub fn waiting(&self) -> bool {
-        (self.dirty && self.backend.presenting() && !self.backend.ready()) || !self.pending_reopen.is_empty()
+        (self.dirty && self.backend.presenting() && !self.backend.ready()) || !self.pending_reopen.is_empty() || self.ime_tap_due.is_some()
+    }
+
+    /// A surface that stops drawing sends nothing more: a timer withdraws its frame rate request.
+    fn watch_idle_rates(&mut self) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        if self.rate_timer {
+            return;
+        }
+        let (Some(after), Some(handle)) = (self.backend.rate_check_after(), self.loop_handle.clone()) else { return };
+        self.rate_timer = handle
+            .insert_source(Timer::from_duration(after), |_, _, k: &mut Kestrel| match k.backend.drop_idle_rates() {
+                Some(next) => TimeoutAction::ToDuration(next),
+                None => {
+                    k.rate_timer = false;
+                    TimeoutAction::Drop
+                }
+            })
+            .is_ok();
     }
 
     /// Lets the backend handle its own events: buffer releases, latched transactions, vsync.
@@ -1041,6 +1070,7 @@ impl Kestrel {
             self.output.enter(s);
         }
         self.backend.present(&scene);
+        self.watch_idle_rates();
         self.scene_seq += 1;
         self.switcher_log_draw();
         if self.backend.reports_presentation() {
@@ -1553,9 +1583,21 @@ impl Kestrel {
     }
 }
 
-/// The surface's size from its current buffer (logical units), or zero.
+/// The size the surface is shown at (logical units): what its viewport asks for, else that of its current buffer; zero
+/// without a buffer.
 pub(crate) fn surface_size(surface: &WlSurface) -> Size<i32, Logical> {
+    if !surface_has_buffer(surface) {
+        return Size::default();
+    }
     with_states(surface, |s| {
+        let (src, dst) = {
+            let mut v = s.cached_state.get::<ViewportCachedState>();
+            let v = v.current();
+            (v.src, v.dst)
+        };
+        if let Some(size) = dst.or(src.map(|r| r.size.to_i32_round())) {
+            return size;
+        }
         let scale = s.cached_state.get::<SurfaceAttributes>().current().buffer_scale.max(1);
         s.data_map.get::<SurfaceBuffer>().and_then(|b| b.0.lock().unwrap().as_ref().map(|e| e.2)).map(|sz| sz.to_f64().downscale(scale as f64).to_i32_round()).unwrap_or_default()
     })

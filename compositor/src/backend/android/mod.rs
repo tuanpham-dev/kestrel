@@ -196,6 +196,8 @@ struct Surf {
     rate: i32,
     /// Shows decoded video (BT.709 YUV): its buffers' data space is set.
     video: bool,
+    /// How quickly its new buffers come: a game asks for the full rate.
+    pace: crate::pace::Pace,
 }
 
 /// A compositor-drawn bar (a window's server-side title bar) on its own layer.
@@ -209,6 +211,8 @@ struct DecoSurf {
 }
 
 pub struct AndroidBackend {
+    /// What draws the guest's graphics: decides the `linux-dmabuf` main device.
+    driver: crate::backend::Driver,
     /// Matches clients' dmabufs to AHardwareBuffers.
     pub allocator: Arc<Allocator<AhbBacking>>,
     /// Root layers by host window: 0 = the desktop Activity, others = per-app windows.
@@ -241,7 +245,7 @@ unsafe extern "C" fn on_commit(ctx: *mut c_void, _stats: *mut sys::ASurfaceTrans
 impl AndroidBackend {
     /// Fails (instead of aborting the process on an invalid descriptor) when the system refuses a
     /// descriptor, as a session that starts and ends at once can leave it short of them.
-    pub fn new(allocator: Arc<Allocator<AhbBacking>>) -> std::io::Result<Self> {
+    pub fn new(allocator: Arc<Allocator<AhbBacking>>, driver: crate::backend::Driver) -> std::io::Result<Self> {
         let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if wake < 0 {
             return Err(std::io::Error::last_os_error());
@@ -271,6 +275,7 @@ impl AndroidBackend {
             .unwrap();
         let clock = timing::Clock::start(wake.try_clone()?)?;
         Ok(AndroidBackend {
+            driver,
             clock,
             last_apply: std::time::Instant::now(),
             refresh: 60_000,
@@ -361,7 +366,7 @@ impl AndroidBackend {
         let s = self.surfaces.entry(id.clone()).or_insert_with(|| {
             let name = CString::new(format!("kestrel-{}", id.protocol_id())).unwrap();
             let sc = unsafe { sys::ASurfaceControl_create(parent, name.as_ptr()) };
-            Surf { sc, root, wl: wl.clone(), shown: None, ring: (0..RING).map(|_| None).collect(), hidden: false, props: None, rate: 0, video: false }
+            Surf { sc, root, wl: wl.clone(), shown: None, ring: (0..RING).map(|_| None).collect(), hidden: false, props: None, rate: 0, video: false, pace: Default::default() }
         });
         if s.root != root {
             unsafe { sys::ASurfaceTransaction_reparent(t, s.sc, parent) };
@@ -527,8 +532,14 @@ impl Backend for AndroidBackend {
     }
 
     fn dmabuf_device(&self) -> Option<u64> {
+        // the node is stat'd here, Android-side: a guest's view of /dev has neither device
+        let node = self.driver.dmabuf_node()?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        (unsafe { libc::stat(c"/dev/kgsl-3d0".as_ptr(), &mut st) } == 0).then_some(st.st_rdev as u64)
+        let ok = unsafe { libc::stat(node.as_ptr(), &mut st) } == 0;
+        if !ok {
+            log::warn!("linux-dmabuf: no {} ({}), no dmabuf global", node.to_string_lossy(), std::io::Error::last_os_error());
+        }
+        ok.then_some(st.st_rdev as u64)
     }
 
     fn wake_fd(&self) -> Option<RawFd> {
@@ -583,6 +594,26 @@ impl Backend for AndroidBackend {
             self.host_cursor = name;
             crate::android::host_cursor(name);
         }
+    }
+
+    fn rate_check_after(&self) -> Option<std::time::Duration> {
+        self.surfaces.values().any(|s| !s.video && s.rate != 0).then_some(crate::pace::PAUSE)
+    }
+
+    fn drop_idle_rates(&mut self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        let t = unsafe { sys::ASurfaceTransaction_create() };
+        for s in self.surfaces.values_mut() {
+            if !s.video && s.rate != 0 && s.pace.idle(now) {
+                s.rate = 0;
+                unsafe { sys::ASurfaceTransaction_setFrameRate(t, s.sc, 0.0, sys::FRAME_RATE_COMPATIBILITY_DEFAULT) };
+            }
+        }
+        unsafe {
+            sys::ASurfaceTransaction_apply(t);
+            sys::ASurfaceTransaction_delete(t);
+        }
+        self.rate_check_after()
     }
 
     fn want_vsync(&mut self, want: bool) {
@@ -864,11 +895,13 @@ impl Backend for AndroidBackend {
                 if old.map(|o| o.2) != Some(layer.opaque) {
                     sys::ASurfaceTransaction_setBufferTransparency(t, sc, if layer.opaque { sys::TRANSPARENCY_OPAQUE } else { sys::TRANSPARENCY_TRANSLUCENT });
                 }
-                // video shown directly asks for the panel's full rate (a multiple of any video's);
-                // other layers ask nothing, so SurfaceFlinger paces the panel by how often they
-                // change and lets it idle down (a vote on every layer kept a blinking cursor at
-                // the full rate)
-                let want = if s.video { self.refresh } else { 0 };
+                // video shown directly and a surface redrawing quickly (a game) ask for the panel's
+                // full rate: left to itself Android lowers it to 60 Hz under a game drawing fewer
+                // frames, which then gets only half through. Other layers ask nothing, so
+                // SurfaceFlinger paces the panel by how often they change and lets it idle down
+                // (a vote on every layer kept a blinking cursor at the full rate)
+                let quick = layer.new_buffer && s.pace.buffer(std::time::Instant::now());
+                let want = if s.video || quick { self.refresh } else { 0 };
                 if layer.new_buffer && s.rate != want {
                     s.rate = want;
                     sys::ASurfaceTransaction_setFrameRate(t, sc, want as f32 / 1000.0, sys::FRAME_RATE_COMPATIBILITY_DEFAULT);

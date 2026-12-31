@@ -150,6 +150,9 @@ object PadGeometry {
 
     // --- controls for a frame
 
+    private fun extrasOf(doc: PadDoc, arr: String, wDp: Int, hDp: Int, tablet: Boolean) =
+        if (doc.items.any { it.origin in GamePadLayout.EXTRA_IDS }) GamePadLayout.extras(arr, wDp, hDp, tablet) else emptyList()
+
     /**
      * The controls of [doc] on a frame of [wDp] by [hDp] dp ([tablet]: the display is a tablet). Default controls without a saved place
      * keep today's computed place; others take their saved place, size and shape, are raised to the minimum sizes, then settled in
@@ -158,7 +161,7 @@ object PadGeometry {
      */
     fun controls(doc: PadDoc, wDp: Int, hDp: Int, tablet: Boolean): Laid {
         val arr = GamePadLayout.arrangement(tablet, wDp, hDp)
-        val base = GamePadLayout.defaults(arr, wDp, hDp).associateBy { it.id }
+        val base = (GamePadLayout.defaults(arr, wDp, hDp) + extrasOf(doc, arr, wDp, hDp, tablet)).associateBy { it.id }
         val short = min(wDp, hDp).toFloat()
         val s = GamePadLayout.scaleOf(arr, wDp, hDp)
         val w = wDp.toFloat(); val h = hDp.toFloat()
@@ -582,7 +585,7 @@ object PadGeometry {
 
     /** [reset] with the item's saved place in [arr] set beside its default when [doc] has another control on that default on a [wDp] x [hDp] frame. */
     private fun besideDefault(doc: PadDoc, reset: PadDoc, item: PadItem, arr: String, wDp: Int, hDp: Int, tablet: Boolean, strip: PadBox?): PadDoc {
-        val def = GamePadLayout.defaults(arr, wDp, hDp).firstOrNull { it.id == item.origin } ?: return reset
+        val def = (GamePadLayout.defaults(arr, wDp, hDp) + extrasOf(doc, arr, wDp, hDp, tablet)).firstOrNull { it.id == item.origin } ?: return reset
         val own = PadMove.rect(def, wDp, hDp)
         val now = controls(doc, wDp, hDp, tablet).controls
         val others = now.filter { it.id != item.id }

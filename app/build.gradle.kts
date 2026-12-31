@@ -80,8 +80,8 @@ android {
         targetSdk = 37
         // both editions are built from this one tree, so they always share the version code (and name); the Play variant
         // counts its uploads on its own
-        versionCode = if (play) playVersionCode else 8
-        versionName = "0.2.4"
+        versionCode = if (play) playVersionCode else 11
+        versionName = "0.3.0"
         // the foreground service types of SessionService: the camera one only where the camera feature is
         manifestPlaceholders["sessionFgsTypes"] = if (play) "specialUse|microphone" else "specialUse|microphone|camera"
         buildConfigField("boolean", "PLAY", play.toString())
@@ -174,7 +174,7 @@ val checkNativeImports = tasks.register<Exec>("checkNativeImports") {
     val root = rootProject.projectDir.parentFile
     workingDir = root
     val main = root.resolve("app/src/main/jniLibs/arm64-v8a")
-    val expected = setOf("libburrow.so", "libkestrel_compositor.so", "libkestrel_run.so", "libkestrel_untar.so", "libzstd_cli.so")
+    val expected = setOf("libburrow.so", "libkestrel_compositor.so", "libkestrel_run.so", "libkestrel_untar.so", "libzstd_cli.so", "libkestrel_venus_server.so", "libkestrel_venus_render.so", "libkestrel_venus_probe.so")
     val debugLibs = root.resolve("app/src/debug/jniLibs")
     val privateMain = root.resolve("private/app/src/main/jniLibs/arm64-v8a")
     val privateDebug = root.resolve("private/app/src/debug/jniLibs/arm64-v8a")
@@ -246,6 +246,7 @@ val guestTools = tasks.register<Exec>("buildGuestTools") {
     inputs.files(root.resolve("guest/im/kestrel-im.c"), root.resolve("guest/xim/kestrel-xim.c"), root.resolve("guest/sysroot.lock"))
     inputs.files(root.resolve("tools/build-im.sh"), root.resolve("tools/build-xim.sh"), root.resolve("tools/guest-sysroot.sh"))
     inputs.files(root.resolve("runtime/out/kestrel-im"), root.resolve("runtime/out/kestrel-xim"))
+    inputs.files(root.resolve("runtime/venus/selftest.c"), root.resolve("runtime/out/kestrel-venus-selftest"))
     // the Flatpak bundle's driver and root-mode trampoline, built by tools/build-va-bundle.sh and the runtime build
     inputs.files(root.resolve("tools/build-va-bundle.sh"), root.resolve("guest/va-driver/kestrel_drv_video.c"), root.resolve("runtime/out/bundle/kestrel_drv_video.so"))
     inputs.files(root.resolve("runtime/launcher/kestrel-bwrap-cap.c"), root.resolve("runtime/Makefile"), root.resolve("runtime/out/kestrel-bwrap-cap"))

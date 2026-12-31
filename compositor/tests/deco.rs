@@ -460,3 +460,69 @@ fn x11_windows_get_the_bar_unless_they_draw_their_own_or_are_menus() {
     assert!(!bar_wanted(BarAsk::Wayland { server: false }, false));
     assert!(!bar_wanted(BarAsk::Wayland { server: true }, true));
 }
+
+/// A window whose buffer a viewport scales down (SuperTuxKart: 2240x1260 pixels shown at 1280x720) without a window
+/// geometry of its own has the shown size: its bar was as wide as its buffer.
+#[test]
+fn a_viewport_gives_the_window_its_size() {
+    let srv = TestServer::start();
+    let mut c = srv.connect();
+    let t = map_ssd(&mut c, 600, 400);
+    let vp = c.viewporter.get_viewport(&t.surface, &c.qh, ());
+    vp.set_destination(300, 200);
+    t.surface.commit();
+    c.roundtrip();
+    let (tx, rx) = std::sync::mpsc::channel();
+    srv.run(move |k| {
+        let s = k.windows[0].wl_surface().unwrap();
+        tx.send(k.window_rect(&s).unwrap().size).unwrap();
+    });
+    assert_eq!(rx.recv().unwrap(), (300, 200).into());
+    // only a source: that part's size
+    vp.set_destination(-1, -1);
+    vp.set_source(0.0, 0.0, 120.0, 80.0);
+    t.surface.commit();
+    c.roundtrip();
+    let (tx, rx) = std::sync::mpsc::channel();
+    srv.run(move |k| {
+        let s = k.windows[0].wl_surface().unwrap();
+        tx.send(k.window_rect(&s).unwrap().size).unwrap();
+    });
+    assert_eq!(rx.recv().unwrap(), (120, 80).into());
+}
+
+/// GTK 3 decides from the KDE protocol's default mode, once, whether it draws a window's frame. A window made in app
+/// windows (DeX) has none, and neither have the later ones of that program: back on the desktop they get Kestrel's bar. A
+/// program started on the desktop draws its own, and a window it leaves bare is meant to be so.
+#[test]
+fn a_window_made_without_a_frame_in_app_windows_gets_the_bar_on_the_desktop() {
+    use wayland_protocols_misc::server_decoration::client::{
+        org_kde_kwin_server_decoration::Mode as Kde, org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager as Manager,
+    };
+    fn map(c: &mut Client, m: &Manager, mode: Kde) -> Toplevel {
+        let t = c.map_toplevel(300, 200, 0xff);
+        m.create(&t.surface, &c.qh, ()).request_mode(mode);
+        c.roundtrip();
+        t
+    }
+    let srv = TestServer::start();
+    let bars = |srv: &TestServer| query(srv, |k| (0..k.windows.len()).map(|i| k.window_ssd(i)).collect::<Vec<_>>());
+    let mut desk = srv.connect();
+    let dm: Manager = desk.registry.bind(&desk.qh, 1..=1, ()).unwrap();
+    let _d = map(&mut desk, &dm, Kde::Client);
+    srv.run(|k| k.set_per_app(true));
+    let mut dex = srv.connect();
+    let xm: Manager = dex.registry.bind(&dex.qh, 1..=1, ()).unwrap();
+    let _a = map(&mut dex, &xm, Kde::Server);
+    let _bare = map(&mut desk, &dm, Kde::Server);
+    assert_eq!(bars(&srv), vec![false, false, false], "Android frames app windows");
+    srv.run(|k| k.set_per_app(false));
+    assert_eq!(bars(&srv), vec![false, true, false]);
+    // its bar is on the screen
+    assert!(geo(&srv, 1).1 >= BAR_H, "{:?}", geo(&srv, 1));
+    // the program's next window on the desktop
+    let _b = map(&mut dex, &xm, Kde::Server);
+    assert_eq!(bars(&srv).last(), Some(&true));
+    srv.run(|k| k.set_per_app(true));
+    assert!(bars(&srv).iter().all(|b| !b));
+}

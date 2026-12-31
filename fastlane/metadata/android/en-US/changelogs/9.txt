@@ -1,0 +1,1 @@
+Beta: With "Keep pointer in Linux" on, an external mouse now moves at Android's own pointer speed and acceleration instead of too slowly.

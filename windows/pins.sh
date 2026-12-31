@@ -1,7 +1,7 @@
 # Sources the Windows apps bundle is built from (windows/build.sh), each pinned by commit or sha256, and
 # Kestrel's revision of the bundle. Bump KESTREL_REVISION when patches, options or helpers change without a new
 # Wine release; the bundle's version is $WINE_VERSION-k$KESTREL_REVISION.
-KESTREL_REVISION=23
+KESTREL_REVISION=26
 
 # Wine: the WineHQ release tarball. The tag's commit is recorded to tell which source the tarball is.
 WINE_VERSION=11.16
@@ -30,6 +30,13 @@ DXVK_COMMIT=1011dd97474a1c8c2608f3466429e4df45b36b7c
 # x86_64 goes to dxvk/x64, the other to dxvk/arm64x). arm64x: it loads in x64 programs and draws as many frames or
 # more than the x86_64 build, and the x64 code of DXVK itself then needs no emulation.
 DXVK_X64_KIND=arm64x
+
+# VKD3D-Proton: Direct3D 12 on Vulkan, with DXVK's dxgi. Submodules are taken at the commits the tag names. x64 programs
+# get the ARM64X build (native code, as DXVK_X64_KIND), x86 programs the i686 one.
+VKD3D_VERSION=3.2
+VKD3D_URL=https://github.com/HansKristian-Work/vkd3d-proton.git
+VKD3D_TAG=v$VKD3D_VERSION
+VKD3D_COMMIT=16ff748bd71a8662ac993fdf66f79370357608c4
 
 # llvm-mingw: the PE compiler for Wine, FEX, Box64 and DXVK (clang with ARM64EC, ARM64X and i686 targets).
 # Two builds of the same release: the one matching the machine that runs the compiler is used.

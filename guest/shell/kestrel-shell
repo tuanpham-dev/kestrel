@@ -172,6 +172,12 @@ except OSError as e:
     print(f"kestrel-shell: gtk4-layer-shell is not installed ({e})", file=sys.stderr)
     sys.exit(1)
 
+# The Adreno driver (Turnip) on Android's kernel driver lets consecutive draws with different textures overlap now and then:
+# letters and icons miss blocks, with GTK's Vulkan and GL renderers alike. A flush between draws prevents it; the shell draws
+# little, so it can afford that. (Only the shell: the apps it starts do not get it, see start_app.)
+TU_DEBUG = os.environ.get("TU_DEBUG")
+os.environ["TU_DEBUG"] = ",".join(filter(None, (TU_DEBUG, "flushall")))
+
 import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
@@ -1338,7 +1344,12 @@ class Shell(Gtk.Application):
                 self.tops.activate(t)
                 return
         try:
-            a.launch([], Gdk.Display.get_default().get_app_launch_context())
+            ctx = Gdk.Display.get_default().get_app_launch_context()
+            if TU_DEBUG is None:
+                ctx.unsetenv("TU_DEBUG")
+            else:
+                ctx.setenv("TU_DEBUG", TU_DEBUG)
+            a.launch([], ctx)
         except GLib.Error as e:
             print(f"kestrel-shell: {a.get_id()}: {e.message}", file=sys.stderr)
 

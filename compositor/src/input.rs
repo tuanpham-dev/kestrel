@@ -5,6 +5,7 @@
 //! presented scene); a press or touch-down raises and keyboard-focuses the window it lands in, and
 //! dismisses open popups when it lands outside them.
 
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState, TouchSlot},
     input::{
@@ -209,7 +210,11 @@ impl Kestrel {
     pub(crate) fn key_input(&mut self, code: u32, pressed: bool, time: u32) {
         let Some(kb) = self.seat.get_keyboard() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        let own = handles_shortcuts(self.nested, self.per_app);
+        // a window that records a shortcut or shows another computer asks for every key (GTK's keyboard grab does)
+        let asked = kb.current_focus().is_some_and(|s| {
+            self.seat.keyboard_shortcuts_inhibitor_for_surface(&s).is_some_and(|i| i.is_active()) || self.x11_grabs.hold(&s)
+        });
+        let own = handles_shortcuts(self.nested, self.per_app) && !asked;
         let action = kb.input(self, Keycode::new(code + 8), state, SERIAL_COUNTER.next_serial(), InputTime::from_millis(time), |st, mods, sym| {
             use smithay::input::keyboard::keysyms as k;
             // the window switcher first: while a switch is on it has every key
@@ -241,9 +246,9 @@ impl Kestrel {
             match hit {
                 // the press runs it; its release is swallowed too
                 Some(sc) => FilterResult::Intercept(if pressed { Some(sc) } else { None }),
-                None if !own => FilterResult::Forward,
                 // the desktop's own shortcuts (user_shortcuts.rs): the helper runs the command
                 None if !pressed => if st.user_shortcuts.release(code) { FilterResult::Intercept(None) } else { FilterResult::Forward },
+                None if !own => FilterResult::Forward,
                 None if st.user_shortcuts.held(code) => FilterResult::Intercept(None),
                 None => {
                     let us = &mut st.user_shortcuts;
@@ -696,6 +701,7 @@ impl Kestrel {
                 self.gesture_pointer(double_at.unwrap_or(at).into(), now);
                 self.pointer_button(BTN_LEFT, true, now);
                 self.pointer_button(BTN_LEFT, false, now);
+                self.ime_tap(at.into());
             }
             Action::RightClick { at } => {
                 self.gesture_pointer(at.into(), now);
@@ -821,8 +827,11 @@ impl Kestrel {
                 if self.deco_release(Some(id)) {
                     return;
                 }
-                if let Some((_, at)) = self.app_touch.iter().find(|(i, _)| *i == id) {
-                    self.note_press(*at);
+                if let Some((_, at)) = self.app_touch.iter().find(|(i, _)| *i == id).copied() {
+                    if let ([_], Some((_, start))) = (&self.app_touch[..], self.app_touch_start.iter().find(|(i, _)| *i == id).copied()) {
+                        self.ime_touch_up(start, at);
+                    }
+                    self.note_press(at);
                 }
                 touch.up(self, &UpEvent { slot, serial: SERIAL_COUNTER.next_serial(), time: t });
                 self.touch_dirty = true;

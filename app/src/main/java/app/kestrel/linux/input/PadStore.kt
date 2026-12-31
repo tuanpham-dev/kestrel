@@ -11,14 +11,17 @@ import java.util.Locale
  * current|<docId>
  * layout|<docId>|<nextId>|<name>                      name last, `%`, `|` and line breaks percent-escaped
  * g|<groupId>|<dpad|diamond|row>|<origin or ->|<count>|<h|v>
- * c|<itemId>|<stick|button|look>|<origin or ->|<group or ->|<slot>|<shape>|<key|combo|mouse|none|stick|look>|<codes>|<hold>|<extra>
+ * c|<itemId>|<stick|button|look>|<origin or ->|<group or ->|<slot>|<shape>|<key|combo|mouse|pad|none|stick|look>|<codes>|<hold>|<extra>
  * p|<arrangement>|<item or group id>|<x>|<y>|<size or ->|<aspect or ->|<pitch or ->
+ * m|<shooter|racing|platform>                         the ready-made layout it was made from (no line: none)
  * ```
- * `g`, `c` and `p` lines belong to the `layout` line before them.
+ * `g`, `c`, `p` and `m` lines belong to the `layout` line before them.
  */
 object PadStore {
     const val PREF = "pc_kbd_pads"
     const val PREF_BAK = "pc_kbd_pads_bak"
+    /** Which Linux app opens which layout: a line `<layout id>\t<app id>\t<the app's name>` each. */
+    const val PREF_APPS = "pc_kbd_pad_apps"
     const val MAX_LAYOUTS = 20
     const val NAME_MAX = 24
     private const val VERSION = "v2"
@@ -76,13 +79,16 @@ object PadStore {
     private fun actionFields(i: PadItem): String {
         val a = i.assign
         return when (i.kind) {
-            Kind.STICK -> "stick||held|" + if (a.stickArrows) "arrows" else "wasd"
+            Kind.STICK -> "stick||held|" + when (a.stickPad) {
+                StickPad.LEFT -> "padl"; StickPad.RIGHT -> "padr"; StickPad.NONE -> if (a.stickArrows) "arrows" else "wasd"
+            }
             Kind.LOOK -> "look||held|" + speedText(a.lookSpeed)
             Kind.BUTTON -> {
                 val (tag, codes) = when (val act = a.action) {
                     is Action.Key -> "key" to listOf(act.code)
                     is Action.Combo -> "combo" to act.codes
                     is Action.Mouse -> "mouse" to listOf(act.button)
+                    is Action.Pad -> "pad" to listOf(act.code)
                     null -> "none" to emptyList()
                 }
                 tag + "|" + codes.joinToString(",") + "|" + a.hold.name.lowercase(Locale.ROOT) + "|"
@@ -97,6 +103,7 @@ object PadStore {
         sb.append("\ncurrent|").append(current)
         for (d in layouts) {
             sb.append("\nlayout|").append(d.id).append('|').append(d.nextId).append('|').append(esc(d.name))
+            d.made?.let { sb.append("\nm|").append(it.name.lowercase(Locale.ROOT)) }
             for (g in d.groups) {
                 sb.append("\ng|").append(g.id).append('|').append(GROUP_TAGS.getValue(g.type)).append('|').append(g.origin ?: "-")
                     .append('|').append(g.count).append('|').append(if (g.vertical) "v" else "h")
@@ -123,6 +130,7 @@ object PadStore {
         val groups = ArrayList<PadGroup>()
         val items = ArrayList<PadItem>()
         val geom = ArrayList<List<String>>()
+        var made: ReadyMade? = null
     }
 
     private fun foreignResult() = Loaded(listOf(PadDocs.gamepad("l1", "Gamepad")), "l1", true)
@@ -131,6 +139,13 @@ object PadStore {
         if (text.isNullOrBlank()) return Loaded(listOf(PadDocs.gamepad("l1", "Gamepad")), "l1", false)
         val lines = text.lines().map { it.trimEnd('\r') }
         if (lines.first().trim() != VERSION) return foreignResult()
+        val (docs, current) = read(lines)
+        if (docs.isEmpty()) return Loaded(listOf(PadDocs.gamepad("l1", "Gamepad")), "l1", false)
+        return Loaded(docs, current?.takeIf { c -> docs.any { it.id == c } } ?: docs.first().id, false)
+    }
+
+    /** The valid layouts in the [lines] of a v2 text (maybe none), and the id its `current` line names. */
+    private fun read(lines: List<String>): Pair<List<PadDoc>, String?> {
         var current: String? = null
         val drafts = ArrayList<Draft>()
         var open: Draft? = null // the layout whose lines are being read; null after a bad layout line
@@ -151,11 +166,10 @@ object PadStore {
                 "g" -> open?.let { d -> parseGroup(f)?.let { d.groups += it } }
                 "c" -> open?.let { d -> parseItem(f)?.let { d.items += it } }
                 "p" -> open?.geom?.add(f)
+                "m" -> open?.made = ReadyMade.entries.firstOrNull { it.name.lowercase(Locale.ROOT) == f.getOrNull(1) }
             }
         }
-        val docs = drafts.take(PadStore.MAX_LAYOUTS).map { build(it) }
-        if (docs.isEmpty()) return Loaded(listOf(PadDocs.gamepad("l1", "Gamepad")), "l1", false)
-        return Loaded(docs, current?.takeIf { c -> docs.any { it.id == c } } ?: docs.first().id, false)
+        return drafts.take(PadStore.MAX_LAYOUTS).map { build(it) } to current
     }
 
     private fun parseGroup(f: List<String>): PadGroup? {
@@ -185,7 +199,11 @@ object PadStore {
         val assign = when (kind) {
             Kind.STICK -> {
                 if (type != "stick" || codes.isNotEmpty() || hold != Hold.HELD) return null
-                Assign(stickArrows = when (f[10]) { "wasd" -> false; "arrows" -> true; else -> return null })
+                when (f[10]) {
+                    "wasd" -> Assign(); "arrows" -> Assign(stickArrows = true)
+                    "padl" -> Assign(stickPad = StickPad.LEFT); "padr" -> Assign(stickPad = StickPad.RIGHT)
+                    else -> return null
+                }
             }
             Kind.LOOK -> {
                 if (type != "look" || codes.isNotEmpty() || hold != Hold.HELD) return null
@@ -196,6 +214,7 @@ object PadStore {
                     "key" -> Action.Key(codes.singleOrNull()?.takeIf { it in GamePadStore.PICKABLE } ?: return null)
                     "combo" -> Action.Combo(codes.takeIf { it.size in 2..4 && it.distinct().size == it.size && it.all { c -> c in GamePadStore.PICKABLE } } ?: return null)
                     "mouse" -> Action.Mouse(codes.singleOrNull()?.takeIf { it in 272..274 } ?: return null)
+                    "pad" -> Action.Pad(codes.singleOrNull()?.takeIf { it in app.kestrel.linux.pad.PadCode.NAMES } ?: return null)
                     "none" -> if (codes.isEmpty()) null else return null
                     else -> return null
                 }
@@ -259,7 +278,32 @@ object PadStore {
         }
         // ids made by `add` end in numbers: a damaged next id must not hand one out twice
         val top = (okItems.map { it.id } + okGroups.map { it.id }).mapNotNull { Regex("^[cg](\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }.maxOrNull() ?: 0
-        return PadDoc(d.id, d.name, okItems, okGroups, geom, maxOf(d.nextId, top + 1))
+        return PadDoc(d.id, d.name, okItems, okGroups, geom, maxOf(d.nextId, top + 1), d.made)
+    }
+
+    // --- one layout as a file
+
+    const val FILE_MAX = 256 * 1024
+    private const val FILE_EXT = ".kestrel-layout"
+
+    /** The file's name for layout [name]: what no file system takes is left out. */
+    fun fileName(name: String): String =
+        name.map { if (it in "\\/:*?\"<>|%" || it < ' ') '_' else it }.joinToString("").trim('.', ' ').ifEmpty { "Layout" } + FILE_EXT
+
+    /** [doc] as a file: the saved text with this one layout. The apps it opens with stay here. */
+    fun toFile(doc: PadDoc): String = save(listOf(doc.copy(id = "l1")), "l1") + "\n"
+
+    /**
+     * The layout in a file's [text] (its first), or null when it is no layout file or nothing in it can be used. The text comes from
+     * anywhere: [read] drops what is not valid, and the name keeps no invisible characters.
+     */
+    fun fromFile(text: String): PadDoc? {
+        if (text.length > FILE_MAX) return null
+        val lines = text.removePrefix("\uFEFF").lines().map { it.trimEnd('\r') }
+        if (lines.first().trim() != VERSION) return null
+        val d = read(lines).first.firstOrNull()?.takeIf { it.items.isNotEmpty() } ?: return null
+        val name = d.name.filter { !it.isISOControl() && it.category != CharCategory.FORMAT }
+        return d.copy(name = cleanName(name) ?: "Layout")
     }
 
     // --- migration

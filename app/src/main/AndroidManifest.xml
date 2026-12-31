@@ -78,6 +78,13 @@
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- the file picker for game layouts, opened from a desktop's or a Linux app's window -->
+        <activity
+            android:name=".input.PadFileActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <activity
             android:name=".session.GuardStopActivity"
             android:exported="false"

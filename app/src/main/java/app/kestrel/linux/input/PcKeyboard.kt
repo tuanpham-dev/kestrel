@@ -1,5 +1,6 @@
 package app.kestrel.linux.input
 
+import app.kestrel.linux.pad.Pads
 import android.app.Activity
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -207,6 +208,7 @@ class PcKeyboard(
                 releaseHeld()
                 all -= this@PcKeyboard
                 PadRepo.removeListener(padListener)
+                PadRepo.hold(this@PcKeyboard, false)
                 ImeBridge.pcOpenChanged(root, false)
             }
         })
@@ -293,6 +295,7 @@ class PcKeyboard(
         bubble.visibility = if (state == PcKeyboardPolicy.S.BUBBLE && !suspendedNow()) View.VISIBLE else View.GONE
         placeBubble()
         row.update()
+        padWanted()
         onChange()
         ImeBridge.pcStateChanged()
     }
@@ -352,6 +355,7 @@ class PcKeyboard(
         }
         pad.editing = want
         refreshStrip()
+        PadRepo.hold(this, editing || covered())
         apply()
     }
 
@@ -380,6 +384,8 @@ class PcKeyboard(
      *, so only the card can be reached.
      */
     private fun coverChanged() {
+        // a layout must not change under an open card or while it is edited because another app came to the front
+        PadRepo.hold(this, editing || cards.isOpen || edit.isOpen)
         val v = if (covered()) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         pad.importantForAccessibility = v
         box.importantForAccessibility = v
@@ -405,6 +411,8 @@ class PcKeyboard(
             is GamePadState.Effect.KeyUp -> KeyRow.key(root, e.code, false)
             is GamePadState.Effect.ButtonDown -> padSend(Compositor.POINTER_BUTTON, e.button, 1)
             is GamePadState.Effect.ButtonUp -> padSend(Compositor.POINTER_BUTTON, e.button, 0)
+            is GamePadState.Effect.PadButton -> Pads.screenButton(e.code, e.down)
+            is GamePadState.Effect.PadStick -> Pads.screenStick(e.right, e.x, e.y)
             is GamePadState.Effect.Motion -> padSend(Compositor.POINTER_RELATIVE, x = e.dx, y = e.dy)
             is GamePadState.Effect.Tap -> padTap(e.x, e.y)
             GamePadState.Effect.Repaint -> pad.invalidate()
@@ -431,10 +439,22 @@ class PcKeyboard(
         padSend(Compositor.TOUCH_FRAME)
     }
 
+    /** The layout whose controller could not be made was told about ([padWanted]). */
+    private var padTold: String? = null
+
+    /** A shown layout with controller buttons has its controller in Linux before the first press, as games look for one at their start. */
+    private fun padWanted() {
+        if (!open() || !game() || !PadDocs.usesPad(pad.doc)) { padTold = null; return }
+        if (Pads.showScreen() || padTold == pad.doc.id) return
+        padTold = pad.doc.id
+        android.widget.Toast.makeText(activity, "Linux could not get a controller. Use a layout with keys, or restart Linux.", android.widget.Toast.LENGTH_LONG).show()
+    }
+
     /** [doc] is drawn and drives the touches. */
     private fun showDoc(doc: PadDoc) {
         pad.doc = doc
         padState.assigns = PadDocs.assigns(doc)
+        padWanted()
     }
 
     /**
@@ -521,6 +541,7 @@ class PcKeyboard(
 
     private fun openLayoutList() {
         val all = PadRepo.layouts
+        layoutActions.app() // starts the look-up of its name for the row menus
         cards.openList(all, PadRepo.current.id, all.size < PadStore.MAX_LAYOUTS, editing && strip.resetHidden, layoutActions)
     }
 
@@ -550,6 +571,23 @@ class PcKeyboard(
             try { PadRepo.delete(id) } finally { ownDelete = false }
             history.clear(id)
             refreshStrip()
+            reopen()
+        }
+
+        override fun saveFile(id: String) = PadFileActivity.save(activity, id)
+
+        override fun openFile() = PadFileActivity.open(activity)
+
+        override fun app(): Pair<String, String>? {
+            // the desktop itself (its panel, its icons) is no app
+            val f = app.kestrel.linux.Compositor.focusApp?.takeIf { it.appId.isNotEmpty() && !it.appId.startsWith("desktop:") } ?: return null
+            val sys = app.kestrel.linux.session.SessionService.stateSystem ?: app.kestrel.linux.session.Paths(activity).system
+            return f.appId to app.kestrel.linux.desktop.AppNames.short(activity, sys, f)
+        }
+
+        override fun ownLayout(id: String, on: Boolean) {
+            val (appId, name) = app() ?: return
+            PadRepo.assignApp(appId, name, if (on) id else null, this@PcKeyboard)
             reopen()
         }
 

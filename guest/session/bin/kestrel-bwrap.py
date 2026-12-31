@@ -31,6 +31,9 @@
 # driver into the app's tree, outside /usr and /app, and sets the graphics environment itself. Root mode
 # has no user namespaces on this kernel, so the launcher re-execs through a file-capped helper first;
 # bind sources that arrive as host paths are translated by the exact rootfs prefix in session-mode.
+# A session that draws through the Venus render server (session-mode driver=venus) gets the same tree plus
+# the render server's socket and the Venus Vulkan manifest instead of the allocator and Turnip; its missing
+# prerequisites mean software for that app, never Turnip.
 # Everything it adds can fail independently: that start then falls back to software drawing. An app whose
 # runtime fits neither Mesa tree draws in software and its first start shows one notification, once per
 # app. ~/.local/state/kestrel/flatpak-notice/ID says it was shown; without a notification service
@@ -466,6 +469,8 @@ def runtime_class(runtime_files):
 # by the root stage): this kernel has no user namespaces, so the mount phase needs real capabilities,
 # which the helper lends via ambient caps while uid, domain and fds stay the session's.
 
+VENUS_ICD = "/share/vulkan/icd.d/virtio_icd.aarch64.json"  # the Venus Vulkan driver's manifest in a tree
+VA_NODE = "/dev/dri/renderD128"  # the video entry's render node in Venus sessions (the dma-heap device, kestrel-run's va_bindings)
 SOCK_DIR = RUN  # both sockets' names inside the tree (no Flatpak entry sits at or above RUN)
 _HELPER = "/usr/local/libexec/kestrel-bwrap-cap"
 _HOOKS = {}       # KESTREL_FLATPAK_TEST hooks, parsed in main(): hide-lib:SONAME, fail-mount, no-video
@@ -524,7 +529,7 @@ def gpu_plan(ops, env, command):
 
     def software(reason, notify=False, cls="software"):
         return {"mode": "software", "tree": None, "video": False, "root": root,
-                "notify": notify, "cls": cls, "reason": reason}
+                "notify": notify, "cls": cls, "reason": reason, "driver": "software"}
 
     base = os.path.basename(command[0]) if command else ""
     if not env.get("FLATPAK_ID") or base in ("xdg-dbus-proxy", "ldconfig"):
@@ -538,7 +543,19 @@ def gpu_plan(ops, env, command):
         pass
     if env.get("KESTREL_FLATPAK_GPU") == "0":
         return software("app-opt-out")
-    if not os.path.exists(MESA + "/FLATPAK-NEEDS") or not _is_socket(RUN + "/kestrel-alloc"):
+    # the recorded driver: absent is the legacy Turnip reading; anything but turnip/venus is software
+    driver = sm.get("driver", "turnip")
+    if driver not in ("turnip", "venus"):
+        return software("driver-unknown")
+    venus = driver == "venus"
+    # the session's own Venus self-test failed (kestrel-init fell back to software): so do Flatpak apps
+    if venus and os.path.exists(RUN + "/venus-selftest-failed"):
+        return software("venus-selftest-failed")
+    if not os.path.exists(MESA + "/FLATPAK-NEEDS"):
+        return software("tree-or-socket-missing")
+    # Venus draws through the render server's socket (the allocator is only the video driver's, below);
+    # Turnip through the allocator
+    if not _is_socket(RUN + ("/venus-vtest" if venus else "/kestrel-alloc")):
         return software("tree-or-socket-missing")
     runtime_files = None
     for a, v, _p in ops:
@@ -562,13 +579,17 @@ def gpu_plan(ops, env, command):
     tree = MESA if cls == "current" else MESA + "/compat"
     if cls == "compat" and not os.path.exists(tree + "/FLATPAK-NEEDS"):
         return software("compat-missing")
+    if venus and not os.path.isfile(tree + VENUS_ICD):
+        return software("venus-manifest-missing")  # never Turnip: a Venus session has no kgsl to reach
     libdirs = (os.path.join(runtime_files, "lib/aarch64-linux-gnu"), os.path.join(runtime_files, "lib"))
     video = (os.path.isfile(TOOLS_LIB + "/dri/kestrel_drv_video.so")
              and _is_socket(RUN + "/kestrel-video")
+             and (not venus or (_is_socket(RUN + "/kestrel-alloc")  # the video driver's allocator
+                                and os.path.exists(VA_NODE)))  # libva opens the display node
              and not _HOOKS.get("no-video")
              and any(os.path.exists(os.path.join(d, "libva.so.2")) for d in libdirs))
     return {"mode": "gpu", "tree": tree, "video": video, "root": root, "notify": False,
-            "cls": cls, "reason": why if why else "-"}
+            "cls": cls, "reason": why if why else "-", "driver": driver}
 
 
 def _strip_paths(value, prefixes):
@@ -581,9 +602,9 @@ def env_software(env):
     """The software environment: Kestrel's folders and variables out, the app's own kept."""
     e = dict(env)
     e.pop("KESTREL_BWRAP_CAPPED", None)  # the launcher's own guard var never reaches the app
-    for k in ("VK_DRIVER_FILES", "__EGL_VENDOR_LIBRARY_FILENAMES", "DRIRC_CONFIGDIR",
+    for k in ("VTEST_SOCKET_NAME", "VN_PERF", "VK_DRIVER_FILES", "__EGL_VENDOR_LIBRARY_FILENAMES", "DRIRC_CONFIGDIR",
               "__GLX_VENDOR_LIBRARY_NAME", "MESA_LOADER_DRIVER_OVERRIDE", "KESTREL_ALLOC_SOCKET",
-              "LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET"):
+              "LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET", "MESA_VK_WSI_DEBUG"):
         e.pop(k, None)
     e["GALLIUM_DRIVER"] = "llvmpipe"
     e["LIBGL_ALWAYS_SOFTWARE"] = "1"
@@ -608,20 +629,29 @@ def env_gpu(env, plan):
     tree = plan["tree"]
     keep = _strip_paths(e.get("LD_LIBRARY_PATH"), (MESA,))
     e["LD_LIBRARY_PATH"] = ":".join([tree + "/lib/aarch64-linux-gnu", tree + "/lib"] + keep)
-    e["VK_DRIVER_FILES"] = tree + "/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    venus = plan.get("driver") == "venus"
+    e["VK_DRIVER_FILES"] = tree + (VENUS_ICD if venus else "/share/vulkan/icd.d/freedreno_icd.aarch64.json")
     e["__EGL_VENDOR_LIBRARY_FILENAMES"] = tree + "/share/glvnd/egl_vendor.d/50_kestrel.json"
     e["DRIRC_CONFIGDIR"] = tree + "/share/drirc.d"
     e["__GLX_VENDOR_LIBRARY_NAME"] = "kestrel"
     e["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
     e["GALLIUM_DRIVER"] = "zink"
     e.pop("LIBGL_ALWAYS_SOFTWARE", None)
-    e["KESTREL_ALLOC_SOCKET"] = SOCK_DIR + "/kestrel-alloc"
+    if venus:
+        # the render server's socket, no allocator for drawing, no render node (the Venus device has none)
+        e["VTEST_SOCKET_NAME"] = SOCK_DIR + "/venus-vtest"
+        e["VN_PERF"] = "no_fence_feedback"
+        e["MESA_VK_WSI_DEBUG"] = "sw"  # no linux-dmabuf global in a Venus session: Vulkan WSI presents through shm
+        e.pop("KESTREL_ALLOC_SOCKET", None)
+        e.pop("KWIN_RENDER_NODES", None)
+    else:
+        e["KESTREL_ALLOC_SOCKET"] = SOCK_DIR + "/kestrel-alloc"
     if plan["video"]:
         e["LIBVA_DRIVER_NAME"] = "kestrel"
         e["LIBVA_DRIVERS_PATH"] = TOOLS_LIB + "/dri"
         e["KESTREL_VIDEO_SOCKET"] = SOCK_DIR + "/kestrel-video"
     else:
-        for k in ("LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET"):
+        for k in ("LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET", "MESA_VK_WSI_DEBUG"):
             e.pop(k, None)
     if plan["root"]:
         pre = TOOLS_LIB + "/libkestrel-root.so"
@@ -778,21 +808,44 @@ def build():
     # child (the environment below is what execve runs with); the start itself never fails for it.
     global env, _BIND_MS
     _bt0 = time.monotonic()
-    if _PLAN and _PLAN["mode"] == "gpu":
+    if _PLAN and _PLAN["mode"] == "gpu" and _PLAN.get("driver") == "venus":
+        # Venus: the tree and the render server's socket are the prerequisites (either failing is
+        # software for this app, never Turnip); the allocator socket and the tools library serve only
+        # the video driver, so their failure drops only the video variables. Root mode needs the tools
+        # library for its preload, so there it stays a prerequisite.
+        ok = try_bind(_PLAN["tree"], _PLAN["tree"]) and try_bind(RUN + "/venus-vtest", SOCK_DIR + "/venus-vtest")
+        tok = True
+        if ok and (_PLAN["video"] or _PLAN["root"]):
+            tok = try_bind(TOOLS_LIB, TOOLS_LIB)
+        vok = ok and tok and _PLAN["video"]
+        if vok:  # the video group: the allocator, the video socket and the VA display node (same path in the app)
+            vok = try_bind(RUN + "/kestrel-alloc", SOCK_DIR + "/kestrel-alloc") \
+                and try_bind(RUN + "/kestrel-video", SOCK_DIR + "/kestrel-video") \
+                and try_bind(VA_NODE, VA_NODE)
+        if not ok or (_PLAN["root"] and not tok):
+            env = env_software(env)
+            _PLAN["video"] = False
+            _PLAN["reason"] = "bind-failed"
+        elif _PLAN["video"] and not vok:
+            for _k in ("LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET", "MESA_VK_WSI_DEBUG"):
+                env.pop(_k, None)
+            _PLAN["video"] = False
+            _PLAN["reason"] = "video-bind-failed"
+    elif _PLAN and _PLAN["mode"] == "gpu":
         ok = try_bind(_PLAN["tree"], _PLAN["tree"]) and try_bind(RUN + "/kestrel-alloc", SOCK_DIR + "/kestrel-alloc")
         tok = True
         if ok and (_PLAN["video"] or _PLAN["root"]):
             tok = try_bind(TOOLS_LIB, TOOLS_LIB)
         if ok and tok and _PLAN["video"]:
             if not try_bind(RUN + "/kestrel-video", SOCK_DIR + "/kestrel-video"):
-                for _k in ("LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET"):
+                for _k in ("LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET", "MESA_VK_WSI_DEBUG"):
                     env.pop(_k, None)
         if not ok or (_PLAN["root"] and not tok):
             env = env_software(env)
             _PLAN["video"] = False
             _PLAN["reason"] = "bind-failed"  # the debug line names why the start fell back
         elif _PLAN["video"] and not tok:
-            for _k in ("LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET"):
+            for _k in ("LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH", "KESTREL_VIDEO_SOCKET", "MESA_VK_WSI_DEBUG"):
                 env.pop(_k, None)
             _PLAN["video"] = False
             _PLAN["reason"] = "video-bind-failed"
@@ -1023,7 +1076,7 @@ def main():
     except Exception:
         # a plan failure must never stop the app from starting: software drawing instead
         _PLAN = {"mode": "software", "tree": None, "video": False, "root": _sm.get("backend") == "root",
-                 "notify": False, "cls": "software", "reason": "plan-error"}
+                 "notify": False, "cls": "software", "reason": "plan-error", "driver": "software"}
     _PLAN_MS = int((time.monotonic() - _t0) * 1000)
     env = env_gpu(env, _PLAN) if _PLAN["mode"] == "gpu" else env_software(env)
 
@@ -1072,8 +1125,8 @@ def main():
             sys.stderr.write("bwrap: %s\n" % e)
             os._exit(1)
         if env.get("KESTREL_FLATPAK_DEBUG") == "1" and _PLAN:
-            sys.stderr.write("kestrel-bwrap: class=%s tree=%s video=%s reason=%s added_ms=%d helper=%s\n" % (
-                _PLAN["cls"], _PLAN["tree"], _PLAN["video"], _PLAN["reason"],
+            sys.stderr.write("kestrel-bwrap: class=%s driver=%s tree=%s video=%s reason=%s added_ms=%d helper=%s\n" % (
+                _PLAN["cls"], _PLAN.get("driver", "software"), _PLAN["tree"], _PLAN["video"], _PLAN["reason"],
                 _PLAN_MS + _BIND_MS, "on" if os.environ.get("KESTREL_BWRAP_CAPPED") else "off"))
         prog = command[0]
         if "/" not in prog:

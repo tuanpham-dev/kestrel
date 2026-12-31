@@ -454,6 +454,14 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         fun rename(id: String, name: String)
         /** Delete, after the question. */
         fun delete(id: String)
+        /** Android's file picker saves layout [id]; the list is closed first. */
+        fun saveFile(id: String)
+        /** Android's file picker opens a layout file, which becomes a new layout; the card is closed first. */
+        fun openFile()
+        /** The Linux app in front (its id and what to call it), which can get a layout of its own; null: none is. */
+        fun app(): Pair<String, String>?
+        /** The app in front opens layout [id] from now on, or ([on] false) no longer does. */
+        fun ownLayout(id: String, on: Boolean)
         /** Reset all (offered here only when the Edit-mode strip had no room for it); the list is closed first. */
         fun resetAll()
     }
@@ -470,14 +478,14 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
     fun back() {
         when (which) {
             "menu" -> closeMenu()
-            "confirm", "name" -> backToList()
+            "confirm", "name", "starts" -> backToList()
             else -> close()
         }
     }
 
     private fun backToList() {
         val a = listArgs ?: run { close(); return }
-        frame.post { if (which == "confirm" || which == "name") openList(a.layouts, a.currentId, a.canCreate, a.showResetAll, a.cb) }
+        frame.post { if (which == "confirm" || which == "name" || which == "starts") openList(a.layouts, a.currentId, a.canCreate, a.showResetAll, a.cb) }
     }
 
     private fun disable(v: TextView, reason: String, label: String) {
@@ -540,7 +548,9 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
                 typeface = if (cur) android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, 600, false) else medium
                 maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
             })
-            if (cur) texts.addView(caption("current", t.muted).apply { textSize = 12f }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(3) })
+            val apps = PadRepo.appsOf(l.id).joinToString(", ") { it.name }
+            val sub = listOfNotNull(if (cur) "current" else null, if (apps.isEmpty()) null else "opens with $apps").joinToString(", ")
+            if (sub.isNotEmpty()) texts.addView(caption(sub, t.muted).apply { textSize = 12f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(3) })
             r.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
             val more = ImageView(activity).apply {
                 setImageDrawable(dots(t.text2))
@@ -551,7 +561,7 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
             }
             more.setOnClickListener { if (which == "list") openMenu(i, more) }
             r.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(4) })
-            r.contentDescription = if (cur) "${l.name}, current" else l.name
+            r.contentDescription = if (sub.isEmpty()) l.name else "${l.name}, $sub"
             r.isSelected = cur
             r.isClickable = true; r.isFocusable = true
             r.setOnClickListener { if (which == "list") { close(notify = false); cb.use(l.id); onClosed() } }
@@ -559,7 +569,7 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
             col.addView(r, LinearLayout.LayoutParams(-1, -2).apply { if (i > 0) topMargin = dp(4) })
         }
         val f = card.footer ?: return
-        val newBtn = kit.primaryButton("New layout") { if (which == "list") openName("New layout", "", true) { n, st -> cb.create(n, st) } }
+        val newBtn = kit.primaryButton("New layout") { if (which == "list") openStarts() }
         if (!canCreate) disable(newBtn, FULL_REASON, "New layout")
         val resetBtn = if (showResetAll) kit.outlineButton("Reset all") { if (which == "list") { close(notify = false); cb.resetAll(); onClosed() } } else null
         if (stack) {
@@ -576,12 +586,45 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         resetBtn?.let { rows["reset"] = it }
     }
 
+    /** New layout's first card: what it starts from, one row each, and a file. A row goes on to the name card with a name to keep or change. */
+    private fun openStarts() {
+        val a = listArgs ?: return
+        val s = begin("starts")
+        redo = { openStarts() }
+        val t = kit.t
+        val col = card.cardIn(kit, s, 460, pinned = true, outside = {}, padX = 8)
+        col.contentDescription = "New layout"
+        col.addView(title("New layout", padStart = 16))
+        fun row(key: String, label: String, sub: String, act: () -> Unit) {
+            val r = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(52)
+                setPadding(dp(16), dp(6), dp(16), dp(6))
+                background = kit.pressable(kit.shape(0, 12), 12)
+                contentDescription = if (sub.isEmpty()) label else "$label, $sub"
+                isClickable = true; isFocusable = true
+                setOnClickListener { if (which == "starts") act() }
+            }
+            r.addView(TextView(activity).apply { text = label; textSize = 16f; typeface = medium; setTextColor(t.text); includeFontPadding = false })
+            if (sub.isNotEmpty()) r.addView(caption(sub).apply { textSize = 12f }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(3) })
+            rows[key] = r
+            col.addView(r, LinearLayout.LayoutParams(-1, -2))
+        }
+        val current = a.layouts.firstOrNull { it.id == a.currentId }?.name ?: ""
+        for (st in STARTS) row("start_${st.start.name.lowercase(java.util.Locale.ROOT)}", st.label, if (st.start == PadRepo.Start.COPY) current else st.sub) {
+            openName("New layout", st.name ?: PadRepo.copyName(current)) { n -> a.cb.create(n, st.start) }
+        }
+        row("start_file", "From a file", "A layout saved with \"Save as a file\"") { close(notify = false); a.cb.openFile(); onClosed() }
+        footerButton("cancel", kit.outlineButton("Cancel") { if (which == "starts") backToList() }, 100)
+    }
+
     /** Three dots, 24 dp: the rows' "⋮". */
     private fun dots(color: Int) = LineIcon(24f, 24f, dp(24), dp(24), color, 0f) { i ->
         for (y in listOf(5.5f, 12f, 18.5f)) i.dots.addCircle(12f, y, 2f, android.graphics.Path.Direction.CW)
     }
 
-    /** Row [i]'s menu under its "⋮" ([anchor]; above it when there is no room): Duplicate, Rename, Delete, each disabled with its reason. */
+    /** Row [i]'s menu under its "⋮" ([anchor]; above it when there is no room): Duplicate, Rename, Save as a file, Delete, each disabled with its reason. */
     private fun openMenu(i: Int, anchor: View) {
         val a = listArgs ?: return
         val s = card.scrim ?: return
@@ -620,8 +663,13 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
             rows[key] = v
             m.addView(v, LinearLayout.LayoutParams(-1, -2))
         }
+        a.cb.app()?.let { (id, name) ->
+            val own = PadRepo.appsOf(l.id).any { it.appId == id }
+            item("app", if (own) "Do not open with $name" else "Open with $name", null, false) { close(notify = false); a.cb.ownLayout(l.id, !own); if (!isOpen) onClosed() }
+        }
         item("dup", "Duplicate", if (a.canCreate) null else FULL_REASON, false) { close(notify = false); a.cb.duplicate(l.id); if (!isOpen) onClosed() }
-        item("rename", "Rename", null, false) { openName("Rename", l.name, false) { n, _ -> a.cb.rename(l.id, n) } }
+        item("rename", "Rename", null, false) { openName("Rename", l.name) { n -> a.cb.rename(l.id, n) } }
+        item("save", "Save as a file", null, false) { close(notify = false); a.cb.saveFile(l.id); onClosed() }
         item("delete", "Delete", if (a.layouts.size > 1) null else "The only layout cannot be deleted", true) { openConfirm(l) }
         // under the "⋮", its right edge at the button's; above it when it would leave the frame
         val w = minOf(dp(248), s.width - dp(24))
@@ -640,7 +688,7 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         val sh = menuShade ?: return
         menuShade = null; menuAt = null
         card.scrim?.let { it.removeView(sh); it.getChildAt(0)?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO }
-        rows.remove("dup"); rows.remove("rename"); rows.remove("delete")
+        rows.remove("app"); rows.remove("dup"); rows.remove("rename"); rows.remove("save"); rows.remove("delete")
         if (which == "menu") which = "list"
     }
 
@@ -665,7 +713,6 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
     // the name card's state
     private val typed = StringBuilder()
     private var shift = false
-    private var start = 0
     private var nameKbd: PcKeyboardView? = null
     private var fieldText: TextView? = null
     private var fieldCount: TextView? = null
@@ -677,27 +724,24 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
     private fun saveOk() = PadStore.cleanName(typed.toString()) != null
 
     /**
-     * The name card: a name field with the count, for New the start choice, the card's own keyboard (letters, digits, space,
+     * The name card: a name field with the count, the card's own keyboard (letters, digits, space,
      * hyphen, Shift, Backspace; the rest dimmed) and Cancel / Save. Android's keyboard is never asked for: the window keeps its focus.
-     * Save is disabled while the name is empty after trimming. [onSave] gets the clean name and the start (Gamepad for a rename).
+     * Save is disabled while the name is empty after trimming. [onSave] gets the clean name.
      */
-    fun openName(title: String, initial: String, withStart: Boolean, onSave: (String, PadRepo.Start) -> Unit) {
+    fun openName(title: String, initial: String, onSave: (String) -> Unit) {
         val s = begin("name")
         val t = kit.t
         typed.setLength(0); typed.append(initial.take(PadStore.NAME_MAX))
-        shift = false; start = 0
+        shift = false
         redo = {
-            // the name typed so far, Shift and the start choice stay
-            val now = typed.toString(); val sh = shift; val st = start
-            openName(title, now, withStart, onSave)
-            shift = sh; start = st
-            if (withStart) renderStartRef?.invoke()
+            // the name typed so far and Shift stay
+            val now = typed.toString(); val sh = shift
+            openName(title, now, onSave)
+            shift = sh
             showTyped()
         }
         // beside the keyboard in phone landscape, and in any wide window too low for the stacked card (a tablet's per-app window)
-        val stackedDp = if (withStart) 640 else 550
-        val side = low() || (frame.width > frame.height && frame.width >= dp(700) && frame.height < dp(stackedDp + 24))
-        val portrait = !tablet() && !side
+        val side = low() || (frame.width > frame.height && frame.width >= dp(700) && frame.height < dp(574))
         val col = card.cardIn(kit, s, if (side) 820 else 560, pinned = !side, outside = {}, padX = if (side) 20 else 24)
         col.contentDescription = title
         // the field: the name, a caret at its end, "Shift" while the card's Shift is on, the count
@@ -725,50 +769,6 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         val hint = caption("Type a name to save it").apply { setPadding(0, dp(6), 0, 0) }
         fieldText = fText; fieldCount = count; shiftBadge = badge; emptyHint = hint; field = fieldV
         rows["field"] = fieldV
-        // the start choice: a segmented row, three radio rows in portrait
-        val startBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        fun renderStart() {
-            startBox.removeAllViews()
-            rows.remove("start_gamepad"); rows.remove("start_copy"); rows.remove("start_blank")
-            startBox.addView(caption("Start from").apply { typeface = medium }, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(if (portrait) 4 else 10) })
-            if (portrait) {
-                for ((i, label) in START_NAMES.withIndex()) {
-                    val on = i == start
-                    val r = LinearLayout(activity).apply {
-                        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                        minimumHeight = dp(48)
-                        background = kit.pressable(kit.shape(0, 10), 10)
-                        isClickable = true; isFocusable = true; isSelected = on
-                        contentDescription = label
-                        setOnClickListener { if (which == "name" && start != i) { start = i; frame.post { if (which == "name") renderStartRef?.invoke() } } }
-                    }
-                    val ring = android.graphics.drawable.LayerDrawable(arrayOf(
-                        android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setStroke(dp(2), if (on) t.accent else t.line2) },
-                        android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(if (on) t.accent else 0) },
-                    )).apply { setLayerInset(1, dp(5), dp(5), dp(5), dp(5)) }
-                    r.addView(View(activity).apply { background = ring; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
-                        LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(14) })
-                    r.addView(TextView(activity).apply {
-                        text = label; textSize = 15f; setTextColor(t.text); includeFontPadding = false
-                        typeface = if (on) android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, 600, false) else medium
-                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    })
-                    startBox.addView(r, LinearLayout.LayoutParams(-1, -2))
-                    rows[START_KEYS[i]] = r
-                }
-            } else {
-                val seg = kit.segmented(START_NAMES, start) { i -> if (which == "name" && start != i) { start = i; frame.post { if (which == "name") renderStartRef?.invoke() } } }
-                for (i in 0 until seg.childCount) {
-                    val c = seg.getChildAt(i)
-                    if (side) c.layoutParams = LinearLayout.LayoutParams(-2, -2)
-                    c.contentDescription = START_NAMES[i]
-                    rows[START_KEYS[i]] = c
-                }
-                startBox.addView(seg, LinearLayout.LayoutParams(if (side) -2 else -1, -2))
-            }
-        }
-        renderStartRef = { renderStart() }
-        if (withStart) renderStart()
         // the keyboard: the phone layout at the small height, its keys typing the fixed table (never the Linux key layout)
         val kb = PcKeyboardView(activity).apply {
             pickMode = true
@@ -780,7 +780,7 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
             retheme(t)
         }
         nameKbd = kb
-        val save = kit.primaryButton("Save") { if (which == "name" && saveOk()) onSave(PadStore.cleanName(typed.toString()) ?: return@primaryButton, START_VALUES[start]) }
+        val save = kit.primaryButton("Save") { if (which == "name" && saveOk()) onSave(PadStore.cleanName(typed.toString()) ?: return@primaryButton) }
         val cancel = kit.outlineButton("Cancel") { if (which == "name") backToList() }
         saveBtn = save
         if (side) {
@@ -790,7 +790,6 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
             left.addView(title(title, padStart = 0))
             left.addView(fieldV, LinearLayout.LayoutParams(-1, dp(52)))
             left.addView(hint)
-            if (withStart) left.addView(startBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
             left.addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
             val buttons = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
             buttons.addView(cancel, LinearLayout.LayoutParams(dp(100), dp(48)))
@@ -804,15 +803,12 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
             col.addView(title(title, padStart = 0))
             col.addView(fieldV, LinearLayout.LayoutParams(-1, dp(52)))
             col.addView(hint)
-            if (withStart) col.addView(startBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
             col.addView(kb, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16); bottomMargin = dp(8) })
             footerButton("cancel", cancel, 100)
             footerButton("save", save, 100, gapBefore = true)
         }
         showTyped()
     }
-
-    private var renderStartRef: (() -> Unit)? = null
 
     private fun nameLabel(code: Int): String? = nameKeyLabel(code, shift)
 
@@ -899,9 +895,17 @@ class PadCards(private val activity: Activity, private val frame: KeyboardFrame,
         private const val SHIFT = 42
         private const val SPACE = 57
         const val FULL_REASON = "20 layouts is the most. Delete one first."
-        private val START_NAMES = listOf("Gamepad defaults", "Copy of current", "Blank")
-        private val START_KEYS = listOf("start_gamepad", "start_copy", "start_blank")
-        private val START_VALUES = listOf(PadRepo.Start.GAMEPAD, PadRepo.Start.COPY, PadRepo.Start.BLANK)
+        /** The starts of a new layout: what the row says, what it says below, and the name it suggests (null: made from the current one's). */
+        private class StartRow(val start: PadRepo.Start, val label: String, val sub: String, val name: String?)
+        private val STARTS = listOf(
+            StartRow(PadRepo.Start.GAMEPAD, "Keys and mouse", "All the controls, set to common keys", "Keys and mouse"),
+            StartRow(PadRepo.Start.CONTROLLER, "Game controller", "For games that know controllers", "Controller"),
+            StartRow(PadRepo.Start.SHOOTER, "Shooter", "W A S D, look area, fire and aim", "Shooter"),
+            StartRow(PadRepo.Start.RACING, "Racing", "Arrows to steer, gas and brake", "Racing"),
+            StartRow(PadRepo.Start.PLATFORM, "Platform game", "Arrows to move, jump and action", "Platform game"),
+            StartRow(PadRepo.Start.COPY, "Copy of current", "", null),
+            StartRow(PadRepo.Start.BLANK, "Blank", "No controls yet", ""),
+        )
 
         /** What the name card's key [code] reads: the typing table's character (upper case with [shift]), Shift, Backspace, Space; null for the rest. */
         fun nameKeyLabel(code: Int, shift: Boolean): String? = when (code) {

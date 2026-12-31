@@ -3,6 +3,102 @@
 All notable changes to Kestrel are listed here, newest first. Releases and their APKs are on the
 [Releases](https://github.com/tuanpham-dev/kestrel/releases) page.
 
+## 0.3.0 — 2026-12-30
+
+The 0.3.0 betas become the regular release. Compared with 0.2.4:
+
+- **Game controllers**, Bluetooth, USB or on screen, in Linux games, Windows programs and web browsers.
+- **Windows apps:** Direct3D 12, .NET Framework programs, and Uninstall for `.msi` programs.
+- **GPU on Mali, Xclipse and PowerVR** (experimental, not yet tested on those chips).
+- A game layout per app, ready-made game layouts, and layouts as files.
+
+The full lists are in the three beta entries below, with their known limits.
+
+## 0.3.0-beta3 — 2026-12-30
+
+A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta2 with game controllers.
+
+### Added
+- **Game controllers.** A Bluetooth or USB controller connected to Android works in Linux games, Flatpak games and
+  Windows programs as an Xbox 360 controller, with vibration. It can be connected or disconnected while a game runs.
+  This works in normal mode and in root mode.
+- **On-screen game controller.** A new game layout can start from "Game controller": two analog sticks, D-pad, A, B, X, Y,
+  shoulder buttons and triggers that games see as a real controller. Any control of a layout can be set to a controller
+  button or stick.
+- **A game layout per app.** In the game layout list, a layout's menu has "Open with" the app in front. That app then always
+  brings its own layout, and the other apps keep the one picked last.
+- **Ready-made game layouts.** A new layout can start as Shooter, Racing or Platform game.
+- **Game layouts as files.** "Save as a file" in a layout's menu saves it anywhere Android's file picker reaches, and
+  "New layout" has "From a file" to open one, for example from another device.
+- **Direct3D 12 in Windows programs**, with VKD3D-Proton.
+- **.NET Framework programs.** The first time one is opened, Kestrel offers to download Wine Mono (43 MB), a free
+  replacement for Microsoft's .NET Framework. It can also be added in the settings of Windows apps.
+
+- **Uninstall for `.msi` programs** in the Windows apps window. It names the other programs that go with the package.
+
+### Changed
+- "New layout" first shows a list of what to start from, then asks for the name.
+- In "New layout", the start "Gamepad defaults" is now called "Keys and mouse".
+
+### Fixed
+- **Title bar wider than the window.** A game that draws at the screen's full resolution but asks for a smaller window
+  (SuperTuxKart) had a title bar across the whole screen and opened in the corner.
+- **Missing title bars after DeX.** Windows of GTK programs (Thunar, Mousepad) opened in DeX or as app windows had no title
+  bar back on the desktop.
+- **Chromium's address bar** did not open the keyboard on a tap when it had the focus since the window opened.
+- **Fedora XFCE:** the top-left desktop icon was partly under the panel.
+- **Recording a keyboard shortcut.** In XFCE's keyboard settings, pressing a shortcut that was already in use ran its
+  command instead of recording it.
+- **Touch shell:** letters and icons on the home screen could miss small pieces on Snapdragon devices.
+- **Windows programs too small in newer KDE Plasma** (seen on Fedora). They follow Kestrel's display scale again.
+- **Controllers in Firefox.** Firefox did not find a connected controller (without root), since Android does not let
+  apps list the folder it searches first. Connect the controller before opening the page that uses it.
+- **.NET programs with a status bar** (KeePass, for one) stopped with "Unhandled exception": Kestrel's Windows theme
+  now has the parts Wine Mono paints them with. Comes with a new Windows apps download.
+- **Windows .msi installers** opened small on high-resolution screens; they are now drawn at the screen's size. Comes with
+  a new Windows apps download.
+- **A Windows installer that stops responding** no longer holds up every other Windows program at the next start.
+- **.NET programs with a WPF window** (ILSpy, for one) ended while drawing their first text: Windows' common font names
+  now lead to the Liberation fonts. Both come with a new Windows apps download.
+- **Controllers in Chromium.** Each controller is now also a joystick device (`/dev/input/js0`), the only kind Chromium
+  reads. In root mode too, also on kernels without the joystick driver.
+- **Slow games with V-Sync.** Android lowered the screen to 60 Hz under a game, which then lost much of its speed. While
+  something redraws quickly, Kestrel now asks for the screen's full rate.
+- **App windows (DeX):** a program that asked for its window to come forward could bring another program's window instead.
+
+### Known limits
+- Windows programs see controllers, and the Windows fixes above arrive, after Windows apps is updated in Install apps
+  (11.16-k26).
+- The installer of Microsoft's newer .NET (6 and later) stops at "Processing". Programs made for .NET Framework work.
+- ILSpy 8 and other WPF programs on newer .NET sometimes end while starting.
+
+## 0.3.0-beta2 — 2026-12-22
+
+A beta from the `venus-beta` branch, on GitHub only: 0.3.0-beta1 with the fix of 0.2.4.
+
+### Fixed
+- **Slow mouse with "Keep pointer in Linux".** The pointer of an external mouse now moves at Android's own speed,
+  with the same pointer speed setting and acceleration. Fast movements were up to three times slower before.
+
+## 0.3.0-beta1 — 2026-12-14
+
+A beta from the `venus-beta` branch, on GitHub only. Adreno devices behave as in 0.2.3.
+
+### Added
+- **GPU on non-Snapdragon devices (experimental).** On Mali, Xclipse and PowerVR GPUs, Linux programs draw
+  through Android's own Vulkan driver (Venus), and OpenGL works on top of it (Zink). That covers native apps,
+  X11 apps and Flatpak apps, and hardware video decoding in those sessions. Nothing has been tested on those
+  chips yet. Each session draws a small test image before the desktop opens: if Android's driver fails it, that
+  session draws in software and later sessions stay in software until GPU rendering is switched off and on in
+  Settings → Display, which then says the GPU is paused.
+- KDE Plasma (Debian) and GNOME run on these devices with their own compositing in software and their apps on
+  the GPU. KDE Plasma on Fedora and Arch Linux ARM needs a Snapdragon GPU: a session on these devices starts
+  XFCE instead and says why in its log.
+
+### Known limits
+- Frames are copied once on their way to the screen; a faster direct route is not enabled yet.
+- A Linux program asking for more GPU memory than Kestrel's limit waits instead of getting an error.
+
 ## 0.2.4 — 2026-12-22
 
 ### Fixed

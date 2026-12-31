@@ -26,13 +26,16 @@ use std::{
 };
 
 use smithay::{
+    input::Seat,
     reexports::{
         calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction},
-        wayland_server::protocol::wl_surface::WlSurface,
+        wayland_protocols::xwayland::keyboard_grab::zv1::server::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1,
+        wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle, Resource},
     },
     utils::{Logical, Rectangle},
     wayland::{
         selection::SelectionTarget,
+        xwayland_keyboard_grab::{XWaylandKeyboardGrab, XWaylandKeyboardGrabHandler, XWaylandKeyboardGrabState},
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
@@ -52,9 +55,13 @@ pub struct GuestLaunch {
     pub run: PathBuf,
     /// The desktop user Xwayland runs as.
     pub user: String,
+    /// The unpacked guest tools bundle (host path; its `etc/environment.<driver>` overlays the guest environment); empty: none.
+    pub tools: PathBuf,
 }
 
 pub struct XwaylandState {
+    /// The usable area X11 programs were told last (`_NET_WORKAREA`).
+    work_area: Option<Rectangle<i32, Logical>>,
     pub child: Option<Child>,
     pub wm: Option<X11Wm>,
     /// The X display's socket on the host's side of the guest's /tmp (typing opens its own connection).
@@ -101,6 +108,29 @@ pub struct XFocus {
     net_wm_icon: u32,
 }
 
+impl XFocus {
+    /// Tells X11 programs the area the panels leave (`_NET_WORKAREA`; X and Kestrel's logical pixels are the same): an X11
+    /// xfdesktop (Fedora's) places its icons there, GTK its menus. GTK reads it only when `_NET_SUPPORTED` names it.
+    /// `first`: it is not named there yet.
+    fn set_work_area(&self, r: Rectangle<i32, Logical>, first: bool) -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::reexports::x11rb::{
+            connection::Connection,
+            protocol::xproto::{AtomEnum, ConnectionExt, PropMode},
+            wrapper::ConnectionExt as _,
+        };
+        let root = self.conn.setup().roots.first().ok_or("no screen")?.root;
+        let area = self.conn.intern_atom(false, b"_NET_WORKAREA")?.reply()?.atom;
+        if first {
+            let supported = self.conn.intern_atom(false, b"_NET_SUPPORTED")?.reply()?.atom;
+            self.conn.change_property32(PropMode::APPEND, root, supported, AtomEnum::ATOM, &[area])?;
+        }
+        let v = [r.loc.x, r.loc.y, r.size.w, r.size.h].map(|n| n.max(0) as u32);
+        self.conn.change_property32(PropMode::REPLACE, root, area, AtomEnum::CARDINAL, &v)?;
+        self.conn.flush()?;
+        Ok(())
+    }
+}
+
 fn no_cloexec(fd: RawFd) -> std::io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
@@ -120,8 +150,42 @@ fn guest_env(rootfs: &std::path::Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Applies an environment overlay (`NAME=VALUE` sets, `-NAME` removes, `#` comments) to `env`, in order: the merge
+/// kestrel-init's loader does for the files of the tools bundle.
+fn apply_overlay(mut env: Vec<(String, String)>, overlay: &str) -> Vec<(String, String)> {
+    for l in overlay.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if let Some(name) = l.strip_prefix('-') {
+            env.retain(|(k, _)| k != name);
+        } else if let Some((k, v)) = l.split_once('=') {
+            env.retain(|(n, _)| n != k);
+            env.push((k.to_string(), v.to_string()));
+        }
+    }
+    env
+}
+
+/// The environment of Xwayland in a Venus session: the guest's environment as the GPU launch reads it, then the Venus
+/// overlay (the tools bundle's `etc/environment.venus`, else the system's own copy) as kestrel-init applies it to services.
+/// No overlay anywhere: no environment at all, as a software session's Xwayland (never the Turnip environment, which
+/// names a render node and an allocator a Venus session does not have).
+fn venus_env(g: &GuestLaunch) -> Vec<(String, String)> {
+    let overlay = std::fs::read_to_string(g.tools.join("etc/environment.venus"))
+        .or_else(|_| std::fs::read_to_string(g.rootfs.join("etc/kestrel/environment.venus")));
+    match overlay {
+        Ok(o) => {
+            let base = guest_env(&g.rootfs).into_iter().filter(|(k, _)| k != "WAYLAND_DISPLAY").collect();
+            apply_overlay(base, &o)
+        }
+        Err(e) => {
+            log::error!("Xwayland: no Venus environment overlay ({e}): Xwayland starts with the software environment");
+            Vec::new()
+        }
+    }
+}
+
 /// Starts Xwayland on display :0 inside the guest. The window manager connects when it is ready.
-pub fn start_xwayland(state: &mut Kestrel, handle: &LoopHandle<'static, Kestrel>, g: &GuestLaunch, gpu: bool) -> std::io::Result<()> {
+pub fn start_xwayland(state: &mut Kestrel, handle: &LoopHandle<'static, Kestrel>, g: &GuestLaunch, driver: crate::backend::Driver) -> std::io::Result<()> {
+    use crate::backend::Driver;
     let xdir = g.rootfs.join("tmp/.X11-unix");
     std::fs::create_dir_all(&xdir)?;
     unsafe { libc::chmod(std::ffi::CString::new(xdir.as_os_str().as_encoded_bytes()).unwrap().as_ptr(), 0o1777) };
@@ -140,8 +204,13 @@ pub fn start_xwayland(state: &mut Kestrel, handle: &LoopHandle<'static, Kestrel>
 
     let mut cmd = Command::new(&g.launcher);
     cmd.args(["--backend", "trap"]).arg("--rootfs").arg(&g.rootfs).arg("--state").arg(&g.state).arg("--run").arg(&g.run);
-    if gpu {
+    // Turnip's GPU launch binds the render node and the allocator; Venus's socket arrives with the run-folder bind
+    if driver == Driver::Turnip {
         cmd.arg("--gpu");
+    }
+    // the video entry node (dma-heap as a render node): Venus sessions only, as the main launch
+    if driver == Driver::Venus {
+        cmd.arg("--va");
     }
     cmd.args(["--", "/usr/sbin/runuser", "-u", &g.user, "--", "/usr/bin/Xwayland", ":0", "-rootless", "-nolisten", "tcp", "-ac"])
         .arg("-wm").arg(fds[0].to_string())
@@ -152,8 +221,14 @@ pub fn start_xwayland(state: &mut Kestrel, handle: &LoopHandle<'static, Kestrel>
         .env("XDG_RUNTIME_DIR", "/run/kestrel")
         .env("WAYLAND_SOCKET", fds[1].to_string())
         .stdin(Stdio::null());
-    if gpu {
-        cmd.envs(guest_env(&g.rootfs).into_iter().filter(|(k, _)| k != "WAYLAND_DISPLAY"));
+    match driver {
+        Driver::Turnip => {
+            cmd.envs(guest_env(&g.rootfs).into_iter().filter(|(k, _)| k != "WAYLAND_DISPLAY"));
+        }
+        Driver::Venus => {
+            cmd.envs(venus_env(g));
+        }
+        Driver::Software => {}
     }
     // every other inherited descriptor (the app's pipes among them) closes on exec: a held write
     // end would keep a reader in the app from ever seeing end of file. The list is read here, not
@@ -186,7 +261,7 @@ pub fn start_xwayland(state: &mut Kestrel, handle: &LoopHandle<'static, Kestrel>
     }
 
     let client = state.dh.insert_client(wl_me, Arc::new(XWaylandClientData::new(Default::default()))).map_err(std::io::Error::other)?;
-    state.xwayland = Some(XwaylandState { child: Some(child), wm: None, sock: sock.clone(), override_redirect: Vec::new(), focus: None, focused: None, full_desktop: Vec::new(), early_state: Vec::new(), icon_due: Vec::new() });
+    state.xwayland = Some(XwaylandState { child: Some(child), wm: None, sock: sock.clone(), override_redirect: Vec::new(), focus: None, focused: None, full_desktop: Vec::new(), early_state: Vec::new(), icon_due: Vec::new(), work_area: None });
 
     // ready: Xwayland writes the display number to -displayfd
     let mut wm_me = Some(wm_me);
@@ -540,6 +615,19 @@ impl Kestrel {
         }
     }
 
+    /// After each dispatch: X11 programs hear of a changed usable area (a panel came, went or grew, the output changed).
+    pub(crate) fn sync_x11_work_area(&mut self) {
+        let area = self.usable_area();
+        let Some(x) = self.xwayland.as_mut().filter(|x| x.wm.is_some() && x.work_area != Some(area)) else { return };
+        // (noted before it is tried: a failure is not tried again on every dispatch)
+        let first = x.work_area.replace(area).is_none();
+        if x.connect() {
+            if let Some(Err(e)) = x.focus.as_ref().map(|f| f.set_work_area(area, first)) {
+                log::warn!("x11 work area: {e}");
+            }
+        }
+    }
+
     /// Override-redirect X11 windows to draw above everything, with their positions.
     pub(crate) fn x11_overlays(&self) -> Vec<(WlSurface, Rectangle<i32, Logical>)> {
         self.xwayland
@@ -831,6 +919,35 @@ impl XwmHandler for Kestrel {
     }
 }
 
+/// The keyboard grabs X11 programs hold (XGrabKeyboard), as Xwayland tells them. The focus is left alone, Xwayland hands the
+/// keys to the right program itself; they only keep the desktop's shortcuts off the keys (input.rs).
+pub(crate) struct X11Grabs {
+    _global: XWaylandKeyboardGrabState,
+    held: Vec<ZwpXwaylandKeyboardGrabV1>,
+}
+
+impl X11Grabs {
+    pub fn new(dh: &DisplayHandle) -> Self {
+        X11Grabs { _global: XWaylandKeyboardGrabState::new::<Kestrel>(dh), held: Vec::new() }
+    }
+
+    /// Whether an X11 program grabs the keys that go to `focus`.
+    pub fn hold(&mut self, focus: &WlSurface) -> bool {
+        self.held.retain(|g| g.is_alive());
+        self.held.iter().any(|g| g.id().same_client_as(&focus.id()))
+    }
+}
+
+impl XWaylandKeyboardGrabHandler for Kestrel {
+    fn grab(&mut self, _surface: WlSurface, _seat: Seat<Self>, grab: XWaylandKeyboardGrab<Self>) {
+        self.x11_grabs.held.retain(|g| g.is_alive());
+        self.x11_grabs.held.push(grab.grab().clone());
+    }
+    fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<WlSurface> {
+        Some(surface.clone())
+    }
+}
+
 impl XWaylandShellHandler for Kestrel {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
         &mut self.xwayland_shell
@@ -850,7 +967,7 @@ impl XWaylandShellHandler for Kestrel {
 
 #[cfg(test)]
 mod desktop_tests {
-    use super::{desktop_takes_output, desktop_to_bottom, early_state_wanted, EarlyState};
+    use super::{apply_overlay, desktop_takes_output, desktop_to_bottom, early_state_wanted, EarlyState};
 
     #[test]
     fn early_state_the_last_request_of_a_state_counts() {
@@ -893,5 +1010,33 @@ mod desktop_tests {
         let mut none = vec![("a", false), ("b", false)];
         desktop_to_bottom(&mut none, |w| w.1);
         assert_eq!(none, [("a", false), ("b", false)]);
+    }
+
+    #[test]
+    fn overlay_sets_replaces_and_removes() {
+        let base = vec![("A".to_string(), "1".to_string()), ("B".to_string(), "2".to_string()), ("C".to_string(), "3".to_string())];
+        let out = apply_overlay(base, "# comment\nA=9\n-B\n\nD=4\n-NOPE\n");
+        let names: Vec<_> = out.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(names, ["C=3", "A=9", "D=4"]);
+    }
+
+    #[test]
+    fn shipped_venus_overlay_leaves_the_venus_set() {
+        let overlay = include_str!("../../guest/session/environment.venus");
+        let base = include_str!("../../guest/session/environment");
+        let base: Vec<_> = base.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('-'))
+            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
+        let mut with_kwin = base.clone();
+        with_kwin.push(("KWIN_RENDER_NODES".into(), "/dev/dri/renderD128".into()));
+        let out = apply_overlay(with_kwin, overlay);
+        let get = |n: &str| out.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(get("VK_DRIVER_FILES"), Some("/opt/kestrel/mesa/share/vulkan/icd.d/virtio_icd.aarch64.json"));
+        assert_eq!(get("VTEST_SOCKET_NAME"), Some("/run/kestrel/venus-vtest"));
+        assert_eq!(get("VN_PERF"), Some("no_fence_feedback"));
+        assert_eq!(get("MESA_VK_WSI_DEBUG"), Some("sw"));
+        assert_eq!(get("KESTREL_ALLOC_SOCKET"), None);
+        assert_eq!(get("KWIN_RENDER_NODES"), None);
+        assert_eq!(get("GALLIUM_DRIVER"), Some("zink"));
+        assert!(get("LD_LIBRARY_PATH").unwrap().starts_with("/opt/kestrel/mesa/lib/aarch64-linux-gnu"));
     }
 }

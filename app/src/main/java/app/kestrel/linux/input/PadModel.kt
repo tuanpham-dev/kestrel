@@ -1,5 +1,7 @@
 package app.kestrel.linux.input
 
+import app.kestrel.linux.pad.PadCode
+
 /** What a group is: the D-pad's four buttons, four face buttons, or a row of 2 to 6 keys. */
 enum class GroupType { DPAD, DIAMOND, ROW }
 
@@ -54,7 +56,12 @@ data class PadDoc(
     val groups: List<PadGroup>,
     val geom: Map<String, Map<String, Geom>>,
     val nextId: Int,
+    /** The ready-made layout it was made from (Reset all goes back to it); null for the Gamepad's and the Game controller's defaults. */
+    val made: ReadyMade? = null,
 )
+
+/** The layouts for a kind of game, played with keys and the mouse. */
+enum class ReadyMade { SHOOTER, RACING, PLATFORM }
 
 /** Making and editing [PadDoc]s. Pure. */
 object PadDocs {
@@ -92,6 +99,66 @@ object PadDocs {
         )
         return PadDoc(id, name, items, groups, emptyMap(), 1)
     }
+
+    private val PAD_OF = mapOf(
+        "dpad_up" to PadCode.UP, "dpad_left" to PadCode.LEFT, "dpad_right" to PadCode.RIGHT, "dpad_down" to PadCode.DOWN,
+        "a" to PadCode.A, "b" to PadCode.B, "x" to PadCode.X, "y" to PadCode.Y,
+        "l1" to PadCode.L1, "l2" to PadCode.L2, "l3" to PadCode.L3, "r1" to PadCode.R1, "r2" to PadCode.R2, "r3" to PadCode.R3,
+        "select" to PadCode.SELECT, "start" to PadCode.START,
+    )
+
+    /** The Game controller layout: a controller's own buttons and its two sticks, for games that know controllers. */
+    fun controller(id: String, name: String): PadDoc {
+        val d = gamepad(id, name)
+        val items = d.items.filter { it.id != "look" && it.id != "combo" } +
+            GamePadLayout.EXTRA_IDS.map { PadItem(it, GamePadLayout.kindOf(it)!!, it, null, 0, if (it == "rstick") Shape.RECT else Shape.CIRCLE, Assign()) }
+        return d.copy(items = items.map {
+            it.copy(assign = when (it.id) {
+                "stick" -> Assign(stickPad = StickPad.LEFT)
+                "rstick" -> Assign(stickPad = StickPad.RIGHT)
+                else -> Assign(Action.Pad(PAD_OF.getValue(it.id)))
+            })
+        })
+    }
+
+    private const val C = 46; private const val E = 18; private const val G = 34; private const val N = 49; private const val R = 19
+    private const val V = 47; private const val X = 45; private const val Z = 44; private const val B = 48
+
+    /**
+     * A ready-made layout: some of the Gamepad's controls at their places, with the keys most games of the kind start with (the
+     * racing one's are SuperTuxKart's, the platform one's SuperTux's).
+     */
+    fun readyMade(id: String, name: String, made: ReadyMade): PadDoc {
+        fun key(c: Int, hold: Hold = Hold.HELD) = Assign(Action.Key(c), hold)
+        val arrows = mapOf(
+            "stick" to Assign(stickArrows = true),
+            "dpad_up" to key(PcLayouts.UP), "dpad_left" to key(PcLayouts.LEFT), "dpad_right" to key(PcLayouts.RIGHT), "dpad_down" to key(PcLayouts.DOWN),
+            "start" to key(PcLayouts.ESC),
+        )
+        val keys = when (made) {
+            // fire and aim under the right and left finger, Shift stays on (run) until it is tapped again
+            ReadyMade.SHOOTER -> GamePadStore.DEFAULTS - "combo" + mapOf(
+                "l1" to key(PcLayouts.SHIFT, Hold.TOGGLE), "l2" to Assign(Action.Mouse(273)), "r1" to key(G),
+                "x" to key(E), "y" to key(R),
+            )
+            ReadyMade.RACING -> arrows + mapOf(
+                "a" to key(PcLayouts.UP), "b" to key(PcLayouts.DOWN), "x" to key(PcLayouts.SPACE), "y" to key(N),
+                "l1" to key(V), "r1" to key(B), "select" to key(PcLayouts.ENTER),
+            )
+            ReadyMade.PLATFORM -> arrows + mapOf(
+                "a" to key(PcLayouts.SPACE), "b" to key(PcLayouts.CTRL), "x" to key(X), "y" to key(Z),
+                "l1" to key(PcLayouts.SHIFT), "r1" to key(C), "select" to key(PcLayouts.ENTER),
+            )
+        }
+        val d = gamepad(id, name)
+        return d.copy(items = d.items.filter { it.id in keys }.map { it.copy(assign = keys.getValue(it.id)) }, made = made)
+    }
+
+    /** [doc] sends to the virtual controller. */
+    fun usesPad(doc: PadDoc) = doc.items.any { it.assign.usesPad }
+
+    // the defaults [doc] was made from: a ready-made one's, else the Game controller's while any of its controls is a controller's
+    private fun defaultsOf(doc: PadDoc) = if (doc.made != null) readyMade(doc.id, doc.name, doc.made) else if (usesPad(doc)) controller(doc.id, doc.name) else gamepad(doc.id, doc.name)
 
     fun blank(id: String, name: String): PadDoc = PadDoc(id, name, emptyList(), emptyList(), emptyMap(), 1)
 
@@ -202,13 +269,13 @@ object PadDocs {
         val item = doc.items.firstOrNull { it.id == itemId } ?: return doc
         val origin = item.origin ?: return doc
         if (item.group != null) return doc
-        val def = gamepad(doc.id, doc.name).items.firstOrNull { it.id == origin } ?: return doc
+        val def = defaultsOf(doc).items.firstOrNull { it.id == origin } ?: return doc
         val reset = mapItem(doc, itemId) { it.copy(assign = def.assign, shape = def.shape) }
         return reset.copy(geom = dropGeom(reset.geom, setOf(itemId)))
     }
 
-    /** The Gamepad defaults again, keeping the layout's id and name. */
-    fun resetAll(doc: PadDoc): PadDoc = gamepad(doc.id, doc.name)
+    /** The defaults it was made from (the Gamepad's, the Game controller's or a ready-made one's) again, keeping the layout's id and name. */
+    fun resetAll(doc: PadDoc): PadDoc = defaultsOf(doc)
 
     fun assigns(doc: PadDoc): Map<String, Assign> = doc.items.associate { it.id to it.assign }
 }

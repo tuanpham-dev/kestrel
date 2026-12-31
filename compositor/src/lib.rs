@@ -14,6 +14,7 @@ pub mod desktop_mode;
 pub mod dmabuf_cpu;
 pub mod ime;
 pub mod nested;
+pub mod pace;
 pub mod foreign_toplevel;
 pub mod gesture;
 pub mod input;
@@ -99,9 +100,9 @@ impl Server {
     }
 
     /// Starts Xwayland inside the guest; X11 apps can connect to :0 once it is ready.
-    pub fn start_xwayland(&mut self, guest: &xwayland::GuestLaunch, gpu: bool) -> std::io::Result<()> {
+    pub fn start_xwayland(&mut self, guest: &xwayland::GuestLaunch, driver: backend::Driver) -> std::io::Result<()> {
         let handle = self.event_loop.handle();
-        xwayland::start_xwayland(&mut self.state, &handle, guest, gpu)
+        xwayland::start_xwayland(&mut self.state, &handle, guest, driver)
     }
 
     pub fn signal(&self) -> LoopSignal {
@@ -119,6 +120,7 @@ impl Server {
         self.event_loop.dispatch(timeout, &mut self.state)?;
         // a text field enabled bare in this dispatch is shown now (ime.rs)
         self.state.ime_flush();
+        self.state.sync_x11_work_area();
         // a pointer constraint removed in this dispatch (pointer_lock.rs)
         self.state.constraint_flush();
         // the window bookkeeping reads every window's title and state: at once when windows come

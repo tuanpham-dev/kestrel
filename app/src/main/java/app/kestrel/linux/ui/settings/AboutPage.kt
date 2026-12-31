@@ -9,6 +9,7 @@ import app.kestrel.linux.Sources
 import app.kestrel.linux.create.ImageIndex
 import app.kestrel.linux.desktop.Warnings
 import app.kestrel.linux.ui.LogExport
+import app.kestrel.linux.session.GpuDriver
 import java.io.File
 import kotlin.concurrent.thread
 
@@ -86,6 +87,14 @@ class AboutPage(c: SettingsCtx) : Page(c) {
                 addView(c.kit.textButton("Use the default") { input.setText(""); prefs.edit().remove("url").apply() },
                     LinearLayout.LayoutParams(-2, -2).apply { leftMargin = c.dp(8) })
             }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(c.dp(4), c.dp(10), 0, 0) })
+            // hidden Venus switch: Adreno devices only (elsewhere Venus is already the driver); applies from the next session start
+            if (java.io.File("/dev/kgsl-3d0").exists()) {
+                val gpuPrefs = c.host.getSharedPreferences("desktop", android.content.Context.MODE_PRIVATE)
+                c.ui.switch(dev, "Use Android's graphics driver", "Experimental. Draws with the phone's own Vulkan driver instead of Turnip, for comparison and troubleshooting. Applies the next time Linux starts",
+                    gpuPrefs.getBoolean(GpuDriver.PREF_HIDDEN, false)) { on ->
+                    gpuPrefs.edit().putBoolean(GpuDriver.PREF_HIDDEN, on).apply()
+                }
+            }
         }
         c.ui.page.addView(dev)
     }
